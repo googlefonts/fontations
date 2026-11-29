@@ -3,14 +3,15 @@
 use super::super::{Font, Kind};
 use crate::{
     ps::{
-        cff::{charset, CffFontRef},
+        cff::{charset, index::Index, CffFontRef},
         type1::Type1Font,
+        Sid,
     },
     tables::{cff::Cff, post},
     types::GlyphId16,
     TableProvider,
 };
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
 use core::{fmt, iter::Peekable, ops::Deref};
 use types::GlyphId;
 
@@ -61,7 +62,10 @@ impl GlyphName {
     }
 
     fn from_bytes(bytes: &[u8], source: GlyphNameSource) -> Option<Self> {
-        let value = core::str::from_utf8(bytes).ok()?;
+        Self::from_str(core::str::from_utf8(bytes).ok()?, source)
+    }
+
+    fn from_str(value: &str, source: GlyphNameSource) -> Option<Self> {
         if value.is_empty() {
             return None;
         }
@@ -202,7 +206,7 @@ pub(crate) struct GlyphNameIndex {
     names: Box<[u8]>,
     // The start and end of a name in `names`, and its glyph, sorted by name
     // and then glyph.
-    entries: Box<[(u32, u32, u32)]>,
+    entries: Box<[(usize, usize, u32)]>,
 }
 
 impl GlyphNameIndex {
@@ -212,15 +216,24 @@ impl GlyphNameIndex {
         // Index the names as the font stores them, so a name longer than a
         // `GlyphName` holds is found by its full spelling.
         let mut iter = name_iter(font);
+        // Repeated SIDs and post indices refer to the same borrowed spelling.
+        // Only the first (lowest) glyph is ever returned for that spelling.
+        let mut seen = BTreeSet::new();
+        if matches!(font.kind(), Kind::Sfnt(..)) {
+            iter.count = iter.count.min(u32::from(u16::MAX) + 1);
+        }
         while let Some((glyph, name)) = iter.next_stored() {
             let Some((name, _)) = name else {
                 continue;
             };
-            let start = names.len() as u32;
+            if !seen.insert((name.as_ptr(), name.len())) {
+                continue;
+            }
+            let start = names.len();
             names.extend_from_slice(name.as_bytes());
-            entries.push((start, names.len() as u32, glyph.to_u32()));
+            entries.push((start, names.len(), glyph.to_u32()));
         }
-        let name = |entry: &(u32, u32, u32)| &names[entry.0 as usize..entry.1 as usize];
+        let name = |entry: &(usize, usize, u32)| &names[entry.0..entry.1];
         entries.sort_unstable_by(|a, b| name(a).cmp(name(b)).then(a.2.cmp(&b.2)));
         Self {
             names: names.into_boxed_slice(),
@@ -235,18 +248,48 @@ impl GlyphNameIndex {
         (self.name(entry) == key).then(|| GlyphId::new(entry.2))
     }
 
-    fn name(&self, entry: &(u32, u32, u32)) -> &[u8] {
-        &self.names[entry.0 as usize..entry.1 as usize]
+    fn name(&self, entry: &(usize, usize, u32)) -> &[u8] {
+        &self.names[entry.0..entry.1]
     }
 }
 
 enum NameIterSource<'a> {
     /// Names read from the `post` table, skipping any that cannot be read.
     Post(Peekable<post::GlyphNames<'a>>),
-    SfntCff(Cff<'a>, charset::Iter<'a>),
-    StandaloneCff(CffFontRef<'a>, charset::Iter<'a>),
+    Cff(CffNames<'a>, charset::Iter<'a>),
     Type1(&'a Type1Font),
     Synthesized,
+}
+
+/// Custom strings in SID order. Validate each string once, even when an
+/// entire charset shares its SID. A decreasing INDEX offset is malformed;
+/// ignore overlapping ranges to bound validation by the data they occupy.
+struct CffNames<'a>(Vec<Option<&'a str>>);
+
+impl<'a> CffNames<'a> {
+    fn new(index: Index<'a>) -> Self {
+        let mut end = 0;
+        Self(
+            (0..index.count() as usize)
+                .map(|i| {
+                    let start = index.get_offset(i)?;
+                    if start < end {
+                        return None;
+                    }
+                    let bytes = index.get(i)?;
+                    end = start.checked_add(bytes.len())?;
+                    core::str::from_utf8(bytes).ok()
+                })
+                .collect(),
+        )
+    }
+
+    fn get(&self, sid: Sid) -> Option<&'a str> {
+        match sid.resolve_standard() {
+            Ok(bytes) => core::str::from_utf8(bytes).ok(),
+            Err(index) => self.0.get(index).copied().flatten(),
+        }
+    }
 }
 
 struct NameIter<'a> {
@@ -262,10 +305,13 @@ pub(crate) fn glyph_names(font: &Font) -> impl ExactSizeIterator<Item = (GlyphId
 fn name_iter(font: &Font) -> NameIter<'_> {
     let source = match source(font) {
         NameSource::Post(post) => NameIterSource::Post(post.glyph_names().peekable()),
-        NameSource::SfntCff(cff, charset) => NameIterSource::SfntCff(cff, charset.iter()),
-        NameSource::StandaloneCff(cff, charset) => {
-            NameIterSource::StandaloneCff(cff, charset.iter())
+        NameSource::SfntCff(cff, charset) => {
+            NameIterSource::Cff(CffNames::new(cff.strings().into()), charset.iter())
         }
+        NameSource::StandaloneCff(cff, charset) => NameIterSource::Cff(
+            CffNames::new(cff.strings().cloned().unwrap_or(Index::Empty)),
+            charset.iter(),
+        ),
         NameSource::Type1(type1) => NameIterSource::Type1(type1),
         NameSource::Synthesized => NameIterSource::Synthesized,
     };
@@ -285,21 +331,15 @@ impl<'a> NameIter<'a> {
         }
         let glyph = GlyphId::new(self.next);
         self.next += 1;
-        let cff_string = |cff_string: Option<&'a [u8]>| {
-            cff_string
-                .and_then(|value| core::str::from_utf8(value).ok())
-                .map(|value| (value, GlyphNameSource::Cff))
-        };
         let name = match &mut self.source {
             NameIterSource::Post(names) => names
                 .next_if(|(id, _)| *id == glyph)
                 .map(|(_, value)| (value, GlyphNameSource::Post)),
-            NameIterSource::SfntCff(cff, names) => names
+            NameIterSource::Cff(strings, names) => names
                 .next()
-                .and_then(|(id, sid)| cff_string((id == glyph).then(|| cff.string(sid)).flatten())),
-            NameIterSource::StandaloneCff(cff, names) => names
-                .next()
-                .and_then(|(id, sid)| cff_string((id == glyph).then(|| cff.string(sid)).flatten())),
+                .filter(|(id, _)| *id == glyph)
+                .and_then(|(_, sid)| strings.get(sid))
+                .map(|name| (name, GlyphNameSource::Cff)),
             NameIterSource::Type1(type1) => type1
                 .glyph_name(glyph)
                 .map(|value| (value, GlyphNameSource::Type1)),
@@ -319,7 +359,7 @@ impl Iterator for NameIter<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let (glyph, name) = self.next_stored()?;
-        let name = name.and_then(|(value, source)| GlyphName::from_bytes(value.as_bytes(), source));
+        let name = name.and_then(|(value, source)| GlyphName::from_str(value, source));
         Some((glyph, name.unwrap_or_else(|| GlyphName::synthesized(glyph))))
     }
 }
@@ -332,6 +372,17 @@ mod tests {
     use crate::{model::Blob, FontRef};
     use alloc::sync::Arc;
     use types::Tag;
+
+    #[test]
+    fn custom_cff_strings_resolve_by_sid() {
+        let index = Index::new(b"\x00\x03\x01\x01\x04\x05\x08one\xfftwo", false).unwrap();
+        let names = CffNames::new(index);
+        assert_eq!(names.get(Sid::new(0)), Some(".notdef"));
+        assert_eq!(names.get(Sid::new(391)), Some("one"));
+        assert_eq!(names.get(Sid::new(392)), None);
+        assert_eq!(names.get(Sid::new(393)), Some("two"));
+        assert_eq!(names.get(Sid::new(394)), None);
+    }
 
     #[test]
     fn post_names_agree_between_lookup_and_iteration() {

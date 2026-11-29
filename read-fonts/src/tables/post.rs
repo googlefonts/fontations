@@ -1,5 +1,7 @@
 //! the [post (PostScript)](https://docs.microsoft.com/en-us/typography/opentype/spec/post#header) table
 
+use alloc::vec::Vec;
+
 include!("../../generated/generated_post.rs");
 
 impl<'a> Post<'a> {
@@ -42,11 +44,8 @@ impl<'a> Post<'a> {
             Version16Dot16::VERSION_2_0 => GlyphNameIterKind::V2 {
                 post: self.clone(),
                 idx: 0,
-                checkpoint_stride: (num_names as usize).div_ceil(NUM_CHECKPOINTS + 1).max(1),
-                checkpoints: [UNSET_CHECKPOINT; NUM_CHECKPOINTS],
-                last_actual_idx: None,
-                last_offset: 0,
-                strings_end: usize::MAX,
+                offsets: Vec::new(),
+                next_offset: Some(0),
             },
             _ => GlyphNameIterKind::None,
         };
@@ -108,21 +107,6 @@ impl VarSize for PString<'_> {
     type Size = u8;
 }
 
-const NUM_CHECKPOINTS: usize = 16;
-const UNSET_CHECKPOINT: u32 = u32::MAX;
-
-/// Returns the array slot that holds the offset of `index`, if `index` is one
-/// of the checkpoints we keep.
-///
-/// Slot `n` is read back as the start of index `(n + 1) * stride`, so an index
-/// past the last checkpoint has to be dropped rather than clamped into it.
-fn checkpoint_slot(index: usize, stride: usize) -> Option<usize> {
-    (index % stride == 0)
-        .then(|| index / stride)
-        .filter(|slot| (1..=NUM_CHECKPOINTS).contains(slot))
-        .map(|slot| slot - 1)
-}
-
 /// Iterator over the glyph names in a post table.
 #[derive(Clone)]
 pub struct GlyphNames<'a> {
@@ -137,17 +121,10 @@ enum GlyphNameIterKind<'a> {
     V2 {
         post: Post<'a>,
         idx: u32,
-        // The number of indices between checkpoints
-        checkpoint_stride: usize,
-        // The offset of each checkpoint; checkpoint 0 is implicit
-        checkpoints: [u32; NUM_CHECKPOINTS],
-        // The last actual index and that was scanned, for monotonic fast path
-        last_actual_idx: Option<usize>,
-        // The offset associated with the last scanned index
-        last_offset: usize,
-        // The first string index the data cannot reach. Strings are read in
-        // order, so no later one can be read either.
-        strings_end: usize,
+        // Offsets of the strings reached so far, populated on demand.
+        // A name index is 16 bits, so this directory has a bounded size.
+        offsets: Vec<u32>,
+        next_offset: Option<usize>,
     },
 }
 
@@ -185,16 +162,12 @@ impl<'a> GlyphNames<'a> {
             GlyphNameIterKind::V2 {
                 post,
                 idx,
-                checkpoint_stride,
-                checkpoints,
-                last_actual_idx,
-                last_offset,
-                strings_end,
+                offsets,
+                next_offset,
             } => {
                 if *idx >= self.num_names {
                     return None;
                 }
-                let stride = *checkpoint_stride;
                 let gid = GlyphId16::new(*idx as u16);
                 let index = *idx as usize;
                 *idx += 1;
@@ -204,63 +177,17 @@ impl<'a> GlyphNames<'a> {
                         DEFAULT_GLYPH_NAMES.get(actual_idx).copied()?
                     } else {
                         actual_idx -= DEFAULT_GLYPH_NAMES.len();
-                        if actual_idx >= *strings_end {
-                            return None;
+                        let data = post.offset_data().slice(post.string_data_byte_range())?;
+                        while offsets.len() <= actual_idx {
+                            let start = (*next_offset)?;
+                            *next_offset = PString::read_len_at(data, start)
+                                .and_then(|len| start.checked_add(len))
+                                .filter(|&end| end <= data.len());
+                            (*next_offset)?;
+                            offsets.push(u32::try_from(start).ok()?);
                         }
-                        let string_data =
-                            post.offset_data().slice(post.string_data_byte_range())?;
-                        // Checkpoint 0 is implicit and always at offset 0; the
-                        // array stores logical checkpoints 1..=NUM_CHECKPOINTS.
-                        let target_slot = (actual_idx / stride).min(NUM_CHECKPOINTS);
-                        // Find the the starting location for our scan
-                        let (mut scan_idx, mut offset) = {
-                            // Search backward from the target slot to find the
-                            // nearest checkpoint that has been set
-                            let mut slot = target_slot;
-                            while slot > 0 && checkpoints[slot - 1] == UNSET_CHECKPOINT {
-                                slot -= 1;
-                            }
-                            if slot == 0 {
-                                // Fallback to implicit checkpoint 0
-                                (0, 0)
-                            } else {
-                                // Otherwise, start scanning from the nearest
-                                // checkpoint
-                                (slot * stride, checkpoints[slot - 1] as usize)
-                            }
-                        };
-                        // See if we can use the monotonic fast path.
-                        if let Some(last_idx) = *last_actual_idx {
-                            // Start scanning from the last index if that provides
-                            // a smaller search space than the nearest checkpoint
-                            if last_idx <= actual_idx && last_idx > scan_idx {
-                                scan_idx = last_idx;
-                                offset = *last_offset;
-                            }
-                        }
-                        // Now do the linear scan over the string data
-                        while scan_idx < actual_idx {
-                            let Some(next) = PString::read_len_at(string_data, offset)
-                                .and_then(|len| offset.checked_add(len))
-                            else {
-                                *strings_end = scan_idx;
-                                return None;
-                            };
-                            offset = next;
-                            scan_idx += 1;
-                            // If this index is a checkpoint, record the offset
-                            // for future scans
-                            if let Some(slot) = checkpoint_slot(scan_idx, stride) {
-                                checkpoints[slot] = u32::try_from(offset).ok()?;
-                            }
-                        }
-                        if let Some(slot) = checkpoint_slot(actual_idx, stride) {
-                            checkpoints[slot] = u32::try_from(offset).ok()?;
-                        }
-                        // Record the last index and offset for future scans
-                        *last_actual_idx = Some(actual_idx);
-                        *last_offset = offset;
-                        PString::read(string_data.split_off(offset)?).ok()?.0
+                        let offset = offsets[actual_idx] as usize;
+                        PString::read(data.split_off(offset)?).ok()?.0
                     })
                 };
                 Some((gid, name()))
@@ -461,15 +388,9 @@ mod tests {
         assert!(elapsed.as_millis() < 2000, "{elapsed:?}");
     }
 
-    /// A post table may hold more strings than it has glyphs, which puts a
-    /// name index past the last checkpoint the iterator keeps. Clamping such
-    /// an index into the final slot makes a later scan resume from the wrong
-    /// offset.
+    /// A table may have more custom strings than glyphs.
     #[test]
-    fn glyph_names_matches_naive_past_the_last_checkpoint() {
-        // Two glyphs give a stride of one, so only the first NUM_CHECKPOINTS
-        // string indices get a checkpoint of their own. The higher index is
-        // read first, so the clamped slot is written before it is read back.
+    fn glyph_names_handle_sparse_out_of_order_indices() {
         let indices = [258u16 + 50, 258 + 30];
         let mut buf = BeBuffer::new()
             .push(Version16Dot16::VERSION_2_0)
