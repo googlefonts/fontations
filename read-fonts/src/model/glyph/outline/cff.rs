@@ -19,6 +19,7 @@ use crate::{
 /// its subfont.
 #[derive(Clone, Copy)]
 pub struct CffGlyph<'a> {
+    pub(super) budget: Option<&'a crate::ps::charstring::CharstringBudget>,
     pub(super) cff: &'a CffFontRef<'a>,
     pub(super) coords: &'a [F2Dot14],
     pub(super) glyph: GlyphId,
@@ -73,11 +74,12 @@ impl<'a> CffGlyph<'a> {
         let mut filter = NopFilterSink::new(&mut sink);
         let transform = self.cff.transform(&self.subfont, options.ppem);
         let mut transformer = TransformSink::new(&mut filter, transform);
-        let width = self.cff.evaluate_charstring(
+        let width = self.cff.evaluate_charstring_with_budget(
             &self.subfont,
             self.glyph,
             self.coords,
             &mut transformer,
+            self.budget,
         )?;
         Ok(DrawnMetrics {
             h_advance: width.map(|width| transform.transform_h_metric(width).to_f32()),

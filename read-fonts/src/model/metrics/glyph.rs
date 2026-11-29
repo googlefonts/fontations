@@ -474,7 +474,14 @@ impl<'a> GlyphMetrics<'a> {
     ) -> Option<GlyphExtents<F48Dot16>> {
         let index = cff.subfont_index(glyph)?;
         let subfont = self.font.cff_subfont(source, index)?;
-        let bounds = cff.evaluate_extents(&subfont, glyph, self.coords).ok()?;
+        let bounds = cff
+            .evaluate_extents_with_budget(
+                &subfont,
+                glyph,
+                self.coords,
+                self.font.charstring_budget(),
+            )
+            .ok()?;
         Some(bounds.map(extents_from_bounds).unwrap_or_default())
     }
 
@@ -867,9 +874,14 @@ impl<'a> GlyphMetrics<'a> {
                 .flatten()
                 .and_then(|index| self.font.cff_subfont(OutlineSource::Cff, index))
                 .and_then(|subfont| {
-                    cff.evaluate_width(&subfont, glyph, self.coords)
-                        .ok()
-                        .flatten()
+                    cff.evaluate_width_with_budget(
+                        &subfont,
+                        glyph,
+                        self.coords,
+                        self.font.charstring_budget(),
+                    )
+                    .ok()
+                    .flatten()
                 })
                 .map(|width| width.to_f48dot16())
                 .unwrap_or(F48Dot16::ZERO)

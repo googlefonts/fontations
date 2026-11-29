@@ -406,6 +406,7 @@ impl Type1Font {
     /// position in the blend space.
     pub fn instance<'a>(&'a self, weights: &'a [Fixed]) -> Type1Instance<'a> {
         Type1Instance {
+            budget: None,
             font: self,
             weights,
         }
@@ -552,10 +553,13 @@ impl<'a> Type1Instance<'a> {
     pub fn evaluate_width(&self, gid: GlyphId) -> Result<Option<Fixed>, Error> {
         let charstring_data = self.font.charstring(gid).ok_or(Error::Malformed)?;
         let transform = self.font.glyph_transform(gid, None)?;
-        Ok(
-            charstring::evaluate_width(&self.context(gid)?, None, charstring_data)?
-                .map(|width| transform.transform_h_metric(width)),
-        )
+        Ok(charstring::evaluate_width_with_budget(
+            &self.context(gid)?,
+            None,
+            charstring_data,
+            self.budget,
+        )?
+        .map(|width| transform.transform_h_metric(width)))
     }
 
     /// As [`Type1Font::evaluate_charstring`], with this instance's blend.
@@ -565,17 +569,26 @@ impl<'a> Type1Instance<'a> {
         sink: &mut impl CommandSink,
     ) -> Result<Option<Fixed>, Error> {
         let charstring_data = self.font.charstring(gid).ok_or(Error::Malformed)?;
-        charstring::evaluate(&self.context(gid)?, None, charstring_data, sink)
+        charstring::evaluate_with_budget(
+            &self.context(gid)?,
+            None,
+            charstring_data,
+            sink,
+            self.budget,
+        )
     }
 
     /// As [`Type1Font::advance`], with this instance's blend.
     pub fn advance(&self, gid: GlyphId, ppem: Option<f32>) -> Result<Option<f32>, Error> {
         let charstring_data = self.font.charstring(gid).ok_or(Error::Malformed)?;
         let transform = self.font.glyph_transform(gid, ppem)?;
-        Ok(
-            charstring::evaluate_width(&self.context(gid)?, None, charstring_data)?
-                .map(|width| transform.transform_h_metric(width).to_f32()),
-        )
+        Ok(charstring::evaluate_width_with_budget(
+            &self.context(gid)?,
+            None,
+            charstring_data,
+            self.budget,
+        )?
+        .map(|width| transform.transform_h_metric(width).to_f32()))
     }
 
     /// As [`Type1Font::evaluate_extents`], with this instance's blend.
@@ -1139,6 +1152,7 @@ impl MultipleMaster {
 /// blend space. A font with no masters takes empty weights.
 #[derive(Clone, Copy)]
 pub struct Type1Instance<'a> {
+    pub(crate) budget: Option<&'a charstring::CharstringBudget>,
     font: &'a Type1Font,
     weights: &'a [Fixed],
 }

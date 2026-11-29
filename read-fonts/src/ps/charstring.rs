@@ -31,6 +31,45 @@ pub const NESTING_DEPTH_LIMIT: u32 = 10;
 /// FreeType only limits depth, not number of operations.
 const MAX_OPERATIONS: u32 = 1_000_000;
 
+/// An optional shared allowance for numbers and operators interpreted by
+/// Type 1 and Type 2 charstrings. Each individual glyph also retains the
+/// interpreter's per-charstring limit.
+#[derive(Debug)]
+pub struct CharstringBudget(core::sync::atomic::AtomicUsize);
+
+impl CharstringBudget {
+    /// Creates a budget containing `operations` steps.
+    pub fn new(operations: usize) -> Self {
+        Self(operations.into())
+    }
+
+    /// Returns the available steps, excluding any reserved by active evaluators.
+    pub fn remaining(&self) -> usize {
+        self.0.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Restricts the remaining steps to a caller's current allowance.
+    pub fn limit_to(&self, operations: usize) {
+        self.0
+            .fetch_min(operations, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn take(&self, requested: u32) -> u32 {
+        use core::sync::atomic::Ordering::Relaxed;
+        let mut available = self.remaining();
+        loop {
+            let count = available.min(requested as usize);
+            match self
+                .0
+                .compare_exchange_weak(available, available - count, Relaxed, Relaxed)
+            {
+                Ok(_) => return count as u32,
+                Err(current) => available = current,
+            }
+        }
+    }
+}
+
 /// Size of the transient array that `put` and `get` address.
 ///
 /// <https://gitlab.freedesktop.org/freetype/freetype/-/blob/80a507a6b8e3d2906ad2c8ba69329bd2fb2a85ef/src/psaux/psfont.h#L59>
@@ -263,8 +302,18 @@ pub fn evaluate<'a>(
     charstring_data: &[u8],
     sink: &'a mut impl CommandSink,
 ) -> Result<Option<Fixed>, Error> {
+    evaluate_with_budget(context, blend_state, charstring_data, sink, None)
+}
+
+pub(crate) fn evaluate_with_budget<'a>(
+    context: &'a impl CharstringContext,
+    blend_state: Option<BlendState<'a>>,
+    charstring_data: &[u8],
+    sink: &'a mut impl CommandSink,
+    budget: Option<&CharstringBudget>,
+) -> Result<Option<Fixed>, Error> {
     let mut evaluator = Evaluator::new(context, blend_state, sink);
-    evaluator.evaluate(charstring_data)?;
+    evaluator.run_with_budget(charstring_data, budget)?;
     let width = evaluator.have_read_width.then_some(evaluator.wx);
     sink.finish();
     Ok(width)
@@ -286,12 +335,21 @@ pub fn evaluate_width<'a>(
     blend_state: Option<BlendState<'a>>,
     charstring_data: &[u8],
 ) -> Result<Option<Fixed>, Error> {
+    evaluate_width_with_budget(context, blend_state, charstring_data, None)
+}
+
+pub(crate) fn evaluate_width_with_budget<'a>(
+    context: &'a impl CharstringContext,
+    blend_state: Option<BlendState<'a>>,
+    charstring_data: &[u8],
+    budget: Option<&CharstringBudget>,
+) -> Result<Option<Fixed>, Error> {
     let mut sink = NullSink;
     let mut evaluator = Evaluator::new(context, blend_state, &mut sink);
     evaluator.width_only = true;
     // A charstring that ends before saying anything is not an error; it
     // simply states no width.
-    evaluator.evaluate(charstring_data)?;
+    evaluator.run_with_budget(charstring_data, budget)?;
     Ok(evaluator.have_read_width.then_some(evaluator.wx))
 }
 
@@ -361,6 +419,8 @@ struct Evaluator<'a> {
     in_seac: bool,
     /// Number of operators or numbers processed so far
     ops_done: u32,
+    ops_limit: u32,
+    budget: Option<&'a CharstringBudget>,
     /// The transient array that `put` and `get` address.
     storage: [Fixed; STORAGE_SIZE],
     /// The `BuildCharArray` of a multiple master font, sized on first use.
@@ -393,9 +453,44 @@ impl<'a> Evaluator<'a> {
             stack_ix: 0,
             in_seac: false,
             ops_done: 0,
+            ops_limit: MAX_OPERATIONS,
+            budget: None,
             storage: [Fixed::ZERO; STORAGE_SIZE],
             build_char: smallvec::SmallVec::new(),
         }
+    }
+
+    fn run_with_budget(
+        &mut self,
+        data: &[u8],
+        budget: Option<&'a CharstringBudget>,
+    ) -> Result<(), Error> {
+        self.budget = budget;
+        if budget.is_some() {
+            self.ops_limit = 0;
+        }
+        let result = self.evaluate(data);
+        if let Some(budget) = budget {
+            let unused = self.ops_limit - self.ops_done;
+            if unused != 0 {
+                budget
+                    .0
+                    .fetch_add(unused as usize, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        result
+    }
+
+    // Reserve in batches so the bytecode loop keeps a single local limit check.
+    #[cold]
+    fn extend_limit(&mut self) -> Result<(), Error> {
+        let budget = self.budget.ok_or(Error::LimitExceeded)?;
+        let grant = budget.take((MAX_OPERATIONS - self.ops_limit).min(256));
+        if grant == 0 {
+            return Err(Error::LimitExceeded);
+        }
+        self.ops_limit += grant;
+        Ok(())
     }
 
     fn evaluate(&mut self, charstring_data: &[u8]) -> Result<(), Error> {
@@ -422,10 +517,10 @@ impl<'a> Evaluator<'a> {
         let mut cursor = crate::FontData::new(charstring_data).cursor();
         let mut seen_endchar = false;
         while cursor.remaining_bytes() != 0 {
-            self.ops_done += 1;
-            if self.ops_done > MAX_OPERATIONS {
-                return Err(Error::LimitExceeded);
+            if self.ops_done == self.ops_limit {
+                self.extend_limit()?;
             }
+            self.ops_done += 1;
             let b0 = cursor.read::<u8>()?;
             match b0 {
                 // See "3.2 Charstring Number Encoding" <https://adobe-type-tools.github.io/font-tech-notes/pdfs/5177.Type2.pdf#page=12>

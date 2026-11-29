@@ -188,6 +188,7 @@ impl<'a> OutlineGlyphs<'a> {
                 let subfont_index = cff.subfont_index(glyph)?;
                 let subfont = self.font.cff_subfont(source, subfont_index)?;
                 Some(OutlineGlyph::Cff(CffGlyph {
+                    budget: self.font.charstring_budget(),
                     cff,
                     coords: self.font.normalized_coords(),
                     glyph,
@@ -562,6 +563,31 @@ mod tests {
         assert!(!pen.as_ref().is_empty());
         // A CFF charstring states its width.
         assert!(metrics.h_advance.is_some());
+    }
+
+    #[test]
+    fn charstring_allowance_follows_instances_and_is_local_to_the_handle() {
+        use crate::ps::charstring::CharstringBudget;
+        use alloc::sync::Arc;
+
+        let original = font(font_test_data::NOTO_SERIF_DISPLAY_TRIMMED);
+        let budget = Arc::new(CharstringBudget::new(10_000));
+        let metered = original.clone().with_charstring_budget(budget.clone());
+        let gid = GlyphId::new(1);
+        let expected = original.glyph_metrics().extents(gid).unwrap();
+        assert_eq!(metered.glyph_metrics().extents(gid), Some(expected));
+        let cost = 10_000 - budget.remaining();
+        assert!(cost > 0);
+        budget.limit_to(cost);
+        let instance = metered.instance_builder().build();
+        assert_eq!(instance.glyph_metrics().extents(gid), Some(expected));
+        assert_eq!(budget.remaining(), 0);
+        let glyphs = metered.outline_glyphs();
+        let glyph = glyphs.get(gid).unwrap();
+        assert!(glyph
+            .draw(&DrawOptions::default(), DrawMemory::Scratch, &mut NullSink)
+            .is_err());
+        assert_eq!(original.glyph_metrics().extents(gid), Some(expected));
     }
 
     // A standalone CFF font draws from its charstrings as an SFNT font draws

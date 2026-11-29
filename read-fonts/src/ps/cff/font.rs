@@ -354,9 +354,19 @@ impl<'a> CffFontRef<'a> {
         gid: GlyphId,
         coords: &[F2Dot14],
     ) -> Result<Option<Fixed>, Error> {
+        self.evaluate_width_with_budget(subfont, gid, coords, None)
+    }
+
+    pub(crate) fn evaluate_width_with_budget(
+        &self,
+        subfont: &Subfont,
+        gid: GlyphId,
+        coords: &[F2Dot14],
+        budget: Option<&charstring::CharstringBudget>,
+    ) -> Result<Option<Fixed>, Error> {
         let transform = self.transform(subfont, None);
         Ok(self
-            .charstring_width(subfont, gid, coords)?
+            .charstring_width(subfont, gid, coords, budget)?
             .map(|width| transform.transform_h_metric(width)))
     }
 
@@ -369,6 +379,7 @@ impl<'a> CffFontRef<'a> {
         subfont: &Subfont,
         gid: GlyphId,
         coords: &[F2Dot14],
+        budget: Option<&charstring::CharstringBudget>,
     ) -> Result<Option<Fixed>, Error> {
         let charstrings = self.top_dict.charstrings.clone();
         let blend = self.blend_state(subfont.vs_index, coords);
@@ -386,7 +397,7 @@ impl<'a> CffFontRef<'a> {
             .ok_or(Error::Malformed)?;
         let ctx = (self.data, &charstrings, &self.global_subrs, &subrs);
         Ok(
-            match charstring::evaluate_width(&ctx, blend, charstring_data)? {
+            match charstring::evaluate_width_with_budget(&ctx, blend, charstring_data, budget)? {
                 Some(width) => Some(width + subfont.nominal_width),
                 None => subfont.default_width,
             },
@@ -406,6 +417,17 @@ impl<'a> CffFontRef<'a> {
         coords: &[F2Dot14],
         sink: &mut impl CommandSink,
     ) -> Result<Option<Fixed>, Error> {
+        self.evaluate_charstring_with_budget(subfont, gid, coords, sink, None)
+    }
+
+    pub(crate) fn evaluate_charstring_with_budget(
+        &self,
+        subfont: &Subfont,
+        gid: GlyphId,
+        coords: &[F2Dot14],
+        sink: &mut impl CommandSink,
+        budget: Option<&charstring::CharstringBudget>,
+    ) -> Result<Option<Fixed>, Error> {
         let charstrings = self.top_dict.charstrings.clone();
         let blend = self.blend_state(subfont.vs_index, coords);
         let subrs = if subfont.subrs_offset != 0 {
@@ -421,7 +443,9 @@ impl<'a> CffFontRef<'a> {
             .get(gid.to_u32() as usize)
             .ok_or(Error::Malformed)?;
         let ctx = (self.data, &charstrings, &self.global_subrs, &subrs);
-        if let Some(width) = charstring::evaluate(&ctx, blend, charstring_data, sink)? {
+        if let Some(width) =
+            charstring::evaluate_with_budget(&ctx, blend, charstring_data, sink, budget)?
+        {
             Ok(Some(width + subfont.nominal_width))
         } else {
             Ok(subfont.default_width)
@@ -442,7 +466,7 @@ impl<'a> CffFontRef<'a> {
     ) -> Result<Option<f32>, Error> {
         let transform = self.transform(subfont, ppem);
         Ok(self
-            .charstring_width(subfont, gid, coords)?
+            .charstring_width(subfont, gid, coords, None)?
             .map(|width| transform.transform_h_metric(width).to_f32().max(0.0)))
     }
 
@@ -473,11 +497,21 @@ impl<'a> CffFontRef<'a> {
         gid: GlyphId,
         coords: &[F2Dot14],
     ) -> Result<Option<BoundingBox<Fixed>>, Error> {
+        self.evaluate_extents_with_budget(subfont, gid, coords, None)
+    }
+
+    pub(crate) fn evaluate_extents_with_budget(
+        &self,
+        subfont: &Subfont,
+        gid: GlyphId,
+        coords: &[F2Dot14],
+        budget: Option<&charstring::CharstringBudget>,
+    ) -> Result<Option<BoundingBox<Fixed>>, Error> {
         let mut bounds = charstring::ControlBoundsSink::new();
         let mut nop_filter = charstring::NopFilterSink::new(&mut bounds);
         let transform = self.transform(subfont, None);
         let mut transformer = charstring::TransformSink::new(&mut nop_filter, transform);
-        self.evaluate_charstring(subfont, gid, coords, &mut transformer)?;
+        self.evaluate_charstring_with_budget(subfont, gid, coords, &mut transformer, budget)?;
         Ok(bounds.bounding_box())
     }
 

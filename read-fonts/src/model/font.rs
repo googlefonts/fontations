@@ -32,6 +32,7 @@ use super::metrics::{empty_glyph_metrics, GlyphMetrics, Metrics, StyleMetrics};
 use super::name::{self, GlyphName, Names};
 use super::once::Once;
 use super::variation::{Axes, NamedInstances, NormalizedCoord, Variation};
+use crate::ps::charstring::CharstringBudget;
 use crate::tables::glyf::outline::OutlineContext;
 use crate::tables::loca::LocaGlyph;
 use crate::tables::{
@@ -75,7 +76,7 @@ use yoke::Yoke;
 ///
 /// Cloning is cheap: clones share one instance rather than copying it.
 #[derive(Clone)]
-pub struct Font(Repr);
+pub struct Font(Repr, Option<Arc<CharstringBudget>>);
 
 #[derive(Clone)]
 enum Repr {
@@ -98,7 +99,7 @@ impl Font {
     /// Returns `None` if the source holds no font in a supported format, or
     /// none at `index`. Type 1 fonts require the `type1` feature.
     pub fn new(source: impl Into<Source>, index: u32) -> Option<Self> {
-        Some(Font(Repr::Default(SharedFont::new(source, index)?)))
+        Some(Font(Repr::Default(SharedFont::new(source, index)?), None))
     }
 
     /// Returns the font's variation axes, which are empty if the font is not
@@ -118,6 +119,7 @@ impl Font {
     /// instance from another costs no more than reading the tables once.
     pub fn instance_builder(&self) -> InstanceBuilder {
         InstanceBuilder {
+            budget: self.1.clone(),
             font: self.shared().clone(),
             coords: CoordStorage::default(),
             type1_blend: SmallVec::new(),
@@ -127,7 +129,19 @@ impl Font {
     /// Returns this font at its default location.
     #[inline]
     pub fn default_instance(&self) -> Font {
-        Font(Repr::Default(self.shared().clone()))
+        Font(Repr::Default(self.shared().clone()), self.1.clone())
+    }
+
+    /// Returns this font handle with a shared allowance for interpreting
+    /// charstrings during model outline and metric operations. Other handles
+    /// keep their own settings. Derived instances inherit the allowance.
+    pub fn with_charstring_budget(mut self, budget: Arc<CharstringBudget>) -> Self {
+        self.1 = Some(budget);
+        self
+    }
+
+    pub(crate) fn charstring_budget(&self) -> Option<&CharstringBudget> {
+        self.1.as_deref()
     }
 
     /// Returns the normalized variation coordinates for this font instance.
@@ -453,13 +467,15 @@ impl Font {
         let Kind::Type1(font) = self.shared().kind() else {
             return None;
         };
-        Some(match &self.0 {
+        let mut instance = match &self.0 {
             Repr::Varied(varied) => match &varied.kind {
                 VariedKind::Type1(type1) => font.instance(&type1.weights),
                 VariedKind::Sfnt(_) => font.default_instance(),
             },
             Repr::Default(_) => font.default_instance(),
-        })
+        };
+        instance.budget = self.charstring_budget();
+        Some(instance)
     }
 
     /// Returns the horizontal glyph metrics, from `HMTX` or `hmtx`.
@@ -825,6 +841,7 @@ pub enum Kind<'a> {
 
 /// Builder for configuring a font instance.
 pub struct InstanceBuilder {
+    budget: Option<Arc<CharstringBudget>>,
     font: SharedFont,
     coords: CoordStorage,
     /// The blend coordinates of a Type 1 multiple master location, which
@@ -895,7 +912,7 @@ impl InstanceBuilder {
         // An all-default location is just the font, so nothing needs owning.
         // This is what keeps `VariedInstance::coords` non-empty.
         if self.coords.as_slice().is_empty() {
-            return Font(Repr::Default(self.font));
+            return Font(Repr::Default(self.font), self.budget);
         }
         let kind = match &self.font.0.kind {
             KindRepr::Sfnt(_) => VariedKind::Sfnt(VariedSfnt {
@@ -907,7 +924,7 @@ impl InstanceBuilder {
             }),
             KindRepr::Type1(type1) => {
                 let Some(mm) = type1.font.multiple_master() else {
-                    return Font(Repr::Default(self.font));
+                    return Font(Repr::Default(self.font), self.budget);
                 };
                 let mut weights = SmallVec::from_elem(Fixed::ZERO, mm.num_masters());
                 mm.blend_to_weights(&self.type1_blend, &mut weights);
@@ -915,14 +932,17 @@ impl InstanceBuilder {
             }
             // A standalone CFF font has no axes, so no coordinates reach
             // here; it is at its default location.
-            KindRepr::StandaloneCff(_) => return Font(Repr::Default(self.font)),
+            KindRepr::StandaloneCff(_) => return Font(Repr::Default(self.font), self.budget),
         };
-        Font(Repr::Varied(Arc::new(VariedInstance {
-            font: self.font,
-            coords: self.coords,
-            location: LocationCaches::new(),
-            kind,
-        })))
+        Font(
+            Repr::Varied(Arc::new(VariedInstance {
+                font: self.font,
+                coords: self.coords,
+                location: LocationCaches::new(),
+                kind,
+            })),
+            self.budget,
+        )
     }
 }
 
