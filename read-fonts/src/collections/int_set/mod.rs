@@ -2933,6 +2933,7 @@ mod test {
 
     #[cfg(feature = "std")]
     #[test]
+    #[allow(clippy::reversed_empty_ranges)]
     fn insert_range_from() {
         let mut src = IntSet::<u32>::empty();
         src.insert_range(10..=20);
