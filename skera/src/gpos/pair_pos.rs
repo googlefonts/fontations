@@ -9,7 +9,10 @@ use extended::{PairSetArray, PairSetData};
 
 use crate::{
     gpos::value_record::{compute_effective_format, compute_record_len},
-    layout::{map_gsub_glyph, ClassDefSubsetStruct, ClassMap},
+    layout::{
+        for_each_intersected_coverage_index, for_each_intersected_glyph_and_index, map_gsub_glyph,
+        ClassDefSubsetStruct, ClassMap,
+    },
     offset::{SerializeSerialize, SerializeSubset},
     offset_array::SubsetOffsetArray,
     serialize::{SerializeErrorFlags, SerializeResultEmpty, Serializer},
@@ -115,56 +118,34 @@ fn compute_effective_pair_formats_1(
         pair_set_info.value_format1,
         pair_set_info.value_format2,
     );
-    let bit_storage = 32 - pair_set_count.leading_zeros() as u64;
-
-    if pair_set_count as u64 > glyph_set.len() * bit_storage {
-        for g in glyph_set.iter() {
-            if let Some(idx) = coverage.get(g) {
-                let pair_set = match pair_sets.get(idx as usize) {
-                    Err(ReadError::NullOffset) => continue,
-                    other => other,
-                }?;
-
-                compute_pair_set_effective_formats(
-                    &pair_set,
-                    glyph_set,
-                    pair_set_info,
-                    strip_hints,
-                    strip_empty,
-                )?;
-                if pair_set_info.new_format1 == value_format1
-                    && pair_set_info.new_format2 == value_format2
-                {
-                    break;
-                }
-            }
-        }
-    } else {
-        for idx in coverage
-            .iter()
-            .enumerate()
-            .filter_map(|(i, g)| glyph_set.contains(g).then_some(i))
-        {
-            let pair_set = match pair_sets.get(idx) {
-                Err(ReadError::NullOffset) => continue,
-                other => other,
-            }?;
+    match for_each_intersected_coverage_index::<Option<ReadError>>(
+        coverage,
+        glyph_set,
+        pair_set_count,
+        |idx| {
+            let pair_set = match pair_sets.get(idx as usize) {
+                Err(ReadError::NullOffset) => return Ok(()),
+                other => other.map_err(Some)?,
+            };
             compute_pair_set_effective_formats(
                 &pair_set,
                 glyph_set,
                 pair_set_info,
                 strip_hints,
                 strip_empty,
-            )?;
+            )
+            .map_err(Some)?;
             if pair_set_info.new_format1 == value_format1
                 && pair_set_info.new_format2 == value_format2
             {
-                break;
+                return Err(None);
             }
-        }
+            Ok(())
+        },
+    ) {
+        Ok(()) | Err(None) => Ok(()),
+        Err(Some(e)) => Err(e),
     }
-
-    Ok(())
 }
 
 macro_rules! subset_pair_set {
@@ -366,37 +347,21 @@ macro_rules! subset_glyph_pairs {
                 let mut retained_glyphs =
                     Vec::with_capacity((pair_set_count as usize).min(glyph_set.len() as usize));
 
-                let bit_storage = 32 - pair_set_count.leading_zeros() as u64;
-                if pair_set_count as u64 > glyph_set.len() * bit_storage {
-                    for g in glyph_set.iter() {
-                        let Some(pair_set_idx) = coverage.get(g) else {
-                            continue;
-                        };
-
+                for_each_intersected_glyph_and_index(
+                    &coverage,
+                    glyph_set,
+                    glyph_map,
+                    pair_set_count,
+                    |pair_set_idx, new_g| {
                         if !pair_sets
                             .subset_offset(pair_set_idx as usize, s, plan, &pair_set_info)
                             .is_empty()?
                         {
-                            let new_g = map_gsub_glyph(glyph_map, g).ok_or_else(|| {
-                                s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)
-                            })?;
                             retained_glyphs.push(new_g);
                         }
-                    }
-                } else {
-                    for (i, g) in coverage
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, g)| map_gsub_glyph(glyph_map, g).map(|new_g| (i, new_g)))
-                    {
-                        if !pair_sets
-                            .subset_offset(i, s, plan, &pair_set_info)
-                            .is_empty()?
-                        {
-                            retained_glyphs.push(g);
-                        }
-                    }
-                }
+                        Ok(())
+                    },
+                )?;
 
                 if retained_glyphs.is_empty() {
                     return Err(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY);
@@ -783,40 +748,24 @@ macro_rules! collect_glyph_pair_variations {
                     new_format2: ValueFormat::empty(),
                 };
 
-                let bit_storage = 32 - pair_set_count.leading_zeros() as u64;
-                if pair_set_count as u64 > glyph_set.len() * bit_storage {
-                    for g in glyph_set.iter() {
-                        if let Some(idx) = coverage.get(g) {
-                            let pair_set = match pair_sets.get(idx as usize) {
-                                Ok(pair_set) => pair_set,
-                                Err(ReadError::NullOffset) => continue,
-                                Err(_) => return,
-                            };
-                            collect_pairset_variation_indices(
-                                &PairSetData::from(&pair_set),
-                                &pair_set_info,
-                                c,
-                            );
-                        }
-                    }
-                } else {
-                    for idx in coverage
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, g)| glyph_set.contains(g).then_some(i))
-                    {
-                        let pair_set = match pair_sets.get(idx) {
+                let _ = for_each_intersected_coverage_index::<()>(
+                    &coverage,
+                    glyph_set,
+                    pair_set_count,
+                    |idx| {
+                        let pair_set = match pair_sets.get(idx as usize) {
                             Ok(pair_set) => pair_set,
-                            Err(ReadError::NullOffset) => continue,
-                            Err(_) => return,
+                            Err(ReadError::NullOffset) => return Ok(()),
+                            Err(_) => return Err(()),
                         };
                         collect_pairset_variation_indices(
                             &PairSetData::from(&pair_set),
                             &pair_set_info,
                             c,
                         );
-                    }
-                }
+                        Ok(())
+                    },
+                );
             }
         }
     };
@@ -1250,5 +1199,77 @@ mod test {
     fn test_collect_variation_indices_pairpos_format2_classes_past_counts() {
         let bytes = one_class_per_glyph_pairpos2(32000, 1, 32000);
         assert_eq!(collect_one_class_per_glyph_varidx(&bytes), [0x00010002]);
+    }
+
+    /// PairPosFormat1/3 stops walking a range Coverage at pair_set_count
+    /// during subsetting, effective format computation and variation index
+    /// collection, skipping covered glyphs past the PairSet array.
+    #[test]
+    fn test_pairpos_format3_caps_range_coverage_at_pair_set_count() {
+        use font_test_data::bebuffer::BeBuffer;
+        use read_fonts::{
+            types::{GlyphId24, Offset24, Uint24},
+            FontData, FontRead,
+        };
+
+        // PairPosFormat3: posFormat=3, covOff=16, vf1=X_ADVANCE_DEVICE (0x40),
+        // vf2=0, pairSetCount=1, pairSetOffsets=[30];
+        // @16 CoverageFormat4(1 range: 0..=0xFFFFFF, startCoverageIndex=0);
+        // @30 PairSet2(count=1, secondGlyph=0, xAdvDeviceOffset=8);
+        // @38 VariationIndex(1, 2, 0x8000) (offset 8 from PairSet2 at 30).
+        let raw = BeBuffer::new()
+            .push(3u16)
+            .push(16u32)
+            .push(0x0040u16)
+            .push(0u16)
+            .push(Uint24::new(1))
+            .push(Offset24::new(Uint24::new(30)))
+            .push(4u16)
+            .push(Uint24::new(1))
+            .push(GlyphId24::new(0))
+            .push(GlyphId24::new(0xffffff))
+            .push(Uint24::new(0))
+            .push(Uint24::new(1))
+            .push(GlyphId24::new(0))
+            .push(8u16)
+            .extend([1u16, 2, 0x8000])
+            .to_vec();
+        let pairpos = PairPosFormat3::read(FontData::new(&raw)).unwrap();
+
+        let mut plan = Plan {
+            glyph_map_gsub: vec![GlyphId::new(0), GlyphId::new(1)],
+            subset_flags: SubsetFlags::SUBSET_FLAGS_NO_HINTING,
+            ..Default::default()
+        };
+        plan.glyphset_gsub.insert(GlyphId::new(0));
+        plan.glyphset_gsub.insert(GlyphId::new(1));
+
+        let mut varidx_set = IntSet::empty();
+        pairpos.collect_variation_indices(&mut CollectVariationIndicesContext::new(
+            &plan,
+            &mut varidx_set,
+        ));
+        assert_eq!(varidx_set.iter().collect::<Vec<_>>(), [0x00010002]);
+
+        let dummy_font = FontRef::new(include_bytes!(
+            "../../test-data/fonts/Roboto-Regular.abc.ttf"
+        ))
+        .unwrap();
+        let state = SubsetState::default();
+        let mut s = Serializer::new(1024).unwrap();
+        s.start_serialize().unwrap();
+        pairpos
+            .subset(&plan, &mut s, (&state, &dummy_font))
+            .unwrap();
+        assert!(!s.in_error());
+        s.end_serialize();
+
+        let out = s.copy_bytes();
+        let out = PairPosFormat3::read(FontData::new(&out)).unwrap();
+        assert_eq!(out.pair_set_count().to_u32(), 1);
+        assert_eq!(
+            out.coverage().unwrap().iter().collect::<Vec<_>>(),
+            [GlyphId::new(0)]
+        );
     }
 }
