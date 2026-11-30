@@ -1482,14 +1482,15 @@ impl CollectUnicodes for Cmap4<'_> {
                 }
             } else {
                 for cp in first..=end {
-                    let index = range_offset / 2 + (cp - start) + i as u32 - seg_count as u32;
-                    if index as usize >= glyph_id_array.len() {
-                        out.remove_range(cp..=end);
-                        break;
-                    }
-                    let Some(gid) = glyph_id_array.get(index as usize) else {
+                    let Some(index) =
+                        (range_offset / 2 + (cp - start) + i as u32).checked_sub(seg_count as u32)
+                    else {
                         out.remove(cp);
                         continue;
+                    };
+                    let Some(gid) = glyph_id_array.get(index as usize) else {
+                        out.remove_range(cp..=end);
+                        break;
                     };
 
                     if gid.get() == 0 {
@@ -1605,6 +1606,35 @@ mod collect_unicodes_tests {
         // The second segment only adds 0x44, which maps to glyph 0, and does
         // not take away the codepoints the first one maps, as for lookups.
         assert_eq!(unicodes.iter().collect::<Vec<_>>(), [0x41, 0x42, 0x43]);
+    }
+
+    #[test]
+    fn cmap4_range_offset_before_glyph_id_array() {
+        // Segment 0 has idRangeOffset = 2 with segCount = 2:
+        // 0x41 lands before glyphIdArray (2 / 2 + 0 + 0 - 2 = -1),
+        // 0x42 lands at glyphIdArray[0] = 5,
+        // 0x43 lands at glyphIdArray[1] = 0 (unmapped),
+        // 0x44 lands past glyphIdArray.
+        let data = be_buffer! {
+            4u16, 36u16, 0u16, // format, length, language
+            4u16, 4u16, 1u16, 0u16, // segCountX2, searchRange, entrySelector, rangeShift
+            [0x44u16, 0xFFFF], // endCode
+            0u16, // reservedPad
+            [0x41u16, 0xFFFF], // startCode
+            [0u16, 1], // idDelta
+            [2u16, 0], // idRangeOffset
+            [5u16, 0] // glyphIdArray
+        };
+        let cmap4 = Cmap4::read(FontData::new(data.data())).unwrap();
+        let mut unicodes = IntSet::empty();
+        cmap4.collect_unicodes(10, &mut unicodes);
+        let iter_unicodes: Vec<_> = cmap4
+            .iter()
+            .filter(|&(_, gid)| gid != GlyphId::NOTDEF)
+            .map(|(cp, _)| cp)
+            .collect();
+        assert_eq!(unicodes.iter().collect::<Vec<_>>(), [0x42]);
+        assert_eq!(iter_unicodes, [0x42]);
     }
 }
 
