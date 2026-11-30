@@ -13,25 +13,32 @@ production tasks. For an overview of the motivations, see
 
 ## Structure
 
-Currently, this repo contains four main library crates: [`font-types`][], [`read-fonts`][],
-[`write-fonts`][], and [`skrifa`][]:
+Currently, this repo contains five main crates: [`font-types`][], [`read-fonts`][],
+[`write-fonts`][], [`skrifa`][], and [`skera`][]:
 
-- [`font-types`][] contains common definitions of the core types used in the
+- [`font-types`][] [![Crates.io](https://img.shields.io/crates/v/font-types.svg)](https://crates.io/crates/font-types) contains common definitions of the core types used in the
   OpenType spec. This is a small crate, and is intended as a basic dependency
   for any project reading or manipulating font data.
-- [`read-fonts`][] contains code for parsing and accessing font files. It is
+- [`read-fonts`][] [![Crates.io](https://img.shields.io/crates/v/read-fonts.svg)](https://crates.io/crates/read-fonts) contains code for parsing and accessing font files. It is
   intended to be a high performance parser, suitable for shaping. In particular
   this means that it performs no allocation and no copying.
-- [`write-fonts`][] contains code for modifying and writing font data. It contains
+- [`write-fonts`][] [![Crates.io](https://img.shields.io/crates/v/write-fonts.svg)](https://crates.io/crates/write-fonts) contains code for modifying and writing font data. It contains
   owned types representing the various tables and records in the specification,
   as well as code for compiling these and writing out font files. It has an
   optional dependency on `read-fonts`, in which case it can also parse font
   data, which can then be modified and written back out to disk.
-- [`skrifa`][] is a mid level library that provides access to various types of
+- [`skrifa`][] [![Crates.io](https://img.shields.io/crates/v/skrifa.svg)](https://crates.io/crates/skrifa) is a mid level library that provides access to various types of
   metadata contained in a font as well as support for loading glyph outlines.
     - It's primary purpose is to replace FreeType in Google applications.
     - See https://developer.chrome.com/blog/memory-safety-fonts
     - It is also used for tasks such as produce assets for https://fonts.google.com/icons
+- [`skera`][] [![Crates.io](https://img.shields.io/crates/v/skera.svg)](https://crates.io/crates/skera) is a library and CLI tool for subsetting font files according to provided input (such as Unicode characters, glyph IDs, and layout features).
+
+Other published crates in this workspace:
+
+- [`incremental-font-transfer`][] [![Crates.io](https://img.shields.io/crates/v/incremental-font-transfer.svg)](https://crates.io/crates/incremental-font-transfer) provides a client-side implementation of the [Incremental Font Transfer](https://www.w3.org/TR/IFT/) specification for parsing patch mappings and applying incremental font patches.
+- [`shared-brotli-patch-decoder`][] [![Crates.io](https://img.shields.io/crates/v/shared-brotli-patch-decoder.svg)](https://crates.io/crates/shared-brotli-patch-decoder)
+- [`font-test-data`][] [![Crates.io](https://img.shields.io/crates/v/font-test-data.svg)](https://crates.io/crates/font-test-data)
 
 ## depgraph
 
@@ -199,6 +206,10 @@ OR build and run in one command:
 [`font-types`]: ./font-types
 [`write-fonts`]: ./write-fonts
 [`skrifa`]: ./skrifa
+[`skera`]: ./skera
+[`incremental-font-transfer`]: ./incremental-font-transfer
+[`shared-brotli-patch-decoder`]: ./shared-brotli-patch-decoder
+[`font-test-data`]: ./font-test-data
 [oxidize]: https://github.com/googlefonts/oxidize
 [codegen-tour]: ./docs/codegen-tour.md
 [release-docs]: ./docs/RELEASE.md
