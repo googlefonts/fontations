@@ -61,16 +61,33 @@ impl<'a> SubsetTable<'a> for ClassDef<'a> {
         if !args.remap_class {
             return ClassDef::serialize(s, &pairs).map(|()| None);
         }
-        let glyph_count = if let Some(filter) = args.glyph_filter {
-            s.check_ops(glyph_set.len() as usize)?;
-            glyph_set
-                .iter()
-                .filter(|&gid| filter.get(gid).is_some())
-                .count()
+        let use_class_zero = if !args.use_class_zero {
+            false
+        } else if let Some(filter) = args.glyph_filter {
+            // Count retained glyphs that pass the filter, walking whichever side
+            // is smaller and stopping as soon as we know class 0 is used.
+            let filter_cost = (filter.population() as u64).max(filter.record_count() as u64);
+            let glyph_set_cost = glyph_set.len().saturating_mul(u64::from(filter.cost()));
+            let work = filter_cost.min(glyph_set_cost);
+            s.check_ops(usize::try_from(work).unwrap_or(usize::MAX))?;
+            let limit = pairs.len() + 1;
+            let glyph_count = if filter_cost > glyph_set_cost {
+                glyph_set
+                    .iter()
+                    .filter(|&gid| filter.get(gid).is_some())
+                    .take(limit)
+                    .count()
+            } else {
+                filter
+                    .iter()
+                    .filter(|&gid| glyph_set.contains(gid))
+                    .take(limit)
+                    .count()
+            };
+            glyph_count <= pairs.len()
         } else {
-            glyph_set.len() as usize
+            glyph_set.len() as usize <= pairs.len()
         };
-        let use_class_zero = args.use_class_zero && glyph_count <= pairs.len();
         // one entry per retained class, plus class 0
         let mut class_map = ClassMap::with_capacity_and_hasher(
             retained_classes.len() as usize + 1,
@@ -542,5 +559,128 @@ mod tests {
                 Err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR)
             );
         }
+    }
+
+    #[test]
+    fn classdef_glyph_filter_walks_smaller_side() {
+        // ClassDefFormat2: glyphs 1..=1 -> class 5.
+        let classdef_bytes = BeBuffer::new()
+            .push(2u16)
+            .push(1u16)
+            .extend([1u16, 1, 5])
+            .to_vec();
+        let classdef = ClassDef::read(FontData::new(&classdef_bytes)).unwrap();
+
+        // Small filter, large glyph_set (65535 glyphs): walks filter.
+        let mut large_plan = Plan {
+            glyph_map_gsub: (0..=65534u32).map(GlyphId::new).collect(),
+            ..Default::default()
+        };
+        large_plan
+            .glyphset_gsub
+            .insert_range(GlyphId::new(0)..=GlyphId::new(65534));
+        let cov_only_1 = BeBuffer::new().extend([1u16, 1, 1]).to_vec();
+        let cov_only_1 = CoverageTable::read(FontData::new(&cov_only_1)).unwrap();
+        let cov_0_and_1 = BeBuffer::new().extend([1u16, 2, 0, 1]).to_vec();
+        let cov_0_and_1 = CoverageTable::read(FontData::new(&cov_0_and_1)).unwrap();
+
+        let (_, map) = subset(
+            &classdef_bytes,
+            &large_plan,
+            &ClassDefSubsetStruct {
+                use_class_zero: true,
+                glyph_filter: Some(&cov_only_1),
+                ..args()
+            },
+        )
+        .unwrap();
+        let map = map.unwrap();
+        assert_eq!(map.get(&0), None);
+        assert_eq!(map.get(&5), Some(&0));
+
+        let (_, map) = subset(
+            &classdef_bytes,
+            &large_plan,
+            &ClassDefSubsetStruct {
+                use_class_zero: true,
+                glyph_filter: Some(&cov_0_and_1),
+                ..args()
+            },
+        )
+        .unwrap();
+        let map = map.unwrap();
+        assert_eq!(map.get(&0), Some(&0));
+        assert_eq!(map.get(&5), Some(&1));
+
+        // 5000 calls with a 1-glyph filter and 65535 retained glyphs stay within
+        // the per-table ops budget (charging glyph_set.len() would exceed 2^28).
+        let filter_args = ClassDefSubsetStruct {
+            use_class_zero: true,
+            glyph_filter: Some(&cov_only_1),
+            ..args()
+        };
+        let mut s = Serializer::new(1024).unwrap();
+        for _ in 0..5000 {
+            s.reset_size(1024).unwrap();
+            s.start_serialize().unwrap();
+            classdef.subset(&large_plan, &mut s, &filter_args).unwrap();
+            s.end_serialize();
+        }
+        assert!(!s.in_error());
+
+        // Large filter (65535 glyphs), small glyph_set: walks glyph_set.
+        let cov_all = BeBuffer::new().extend([2u16, 1, 0, 65534, 0]).to_vec();
+        let cov_all = CoverageTable::read(FontData::new(&cov_all)).unwrap();
+        let (_, map) = subset(
+            &classdef_bytes,
+            &plan(&[(1, 1)]),
+            &ClassDefSubsetStruct {
+                use_class_zero: true,
+                glyph_filter: Some(&cov_all),
+                ..args()
+            },
+        )
+        .unwrap();
+        assert_eq!(map.unwrap().get(&5), Some(&0));
+
+        let (_, map) = subset(
+            &classdef_bytes,
+            &plan(&[(1, 1), (2, 2)]),
+            &ClassDefSubsetStruct {
+                use_class_zero: true,
+                glyph_filter: Some(&cov_all),
+                ..args()
+            },
+        )
+        .unwrap();
+        let map = map.unwrap();
+        assert_eq!(map.get(&0), Some(&0));
+        assert_eq!(map.get(&5), Some(&1));
+
+        // A malformed filter of reversed/empty ranges (population == 0) still
+        // charges its record count against the ops budget.
+        let mut cov_empty_ranges = BeBuffer::new().extend([2u16, 500]);
+        for _ in 0..500 {
+            cov_empty_ranges = cov_empty_ranges.extend([2u16, 1, 0]);
+        }
+        let cov_empty_ranges = cov_empty_ranges.to_vec();
+        let cov_empty_ranges = CoverageTable::read(FontData::new(&cov_empty_ranges)).unwrap();
+        assert_eq!(cov_empty_ranges.population(), 0);
+        let mut s = Serializer::new(1024).unwrap();
+        s.check_ops((1 << 28) - 100).unwrap();
+        s.start_serialize().unwrap();
+        let err = classdef
+            .subset(
+                &large_plan,
+                &mut s,
+                &ClassDefSubsetStruct {
+                    keep_empty_table: true,
+                    use_class_zero: true,
+                    glyph_filter: Some(&cov_empty_ranges),
+                    ..args()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err, SerializeErrorFlags::SERIALIZE_ERROR_OTHER);
     }
 }
