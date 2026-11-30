@@ -4,8 +4,8 @@ use font_types::GlyphId;
 use crate::{collections::IntSet, tables::variations::NO_VARIATION_INDEX, ResolveOffset};
 
 use super::{
-    Clip, ClipBox, ClipBoxFormat2, ClipList, ColorLine, ColorStop, Colr, Paint, PaintColrGlyph,
-    PaintColrLayers, PaintComposite, PaintGlyph, PaintGlyph2, PaintLinearGradient,
+    BaseGlyph, Clip, ClipBox, ClipBoxFormat2, ClipList, ColorLine, ColorStop, Colr, Layer, Paint,
+    PaintColrGlyph, PaintColrLayers, PaintComposite, PaintGlyph, PaintGlyph2, PaintLinearGradient,
     PaintRadialGradient, PaintRotate, PaintRotateAroundCenter, PaintScale, PaintScaleAroundCenter,
     PaintScaleUniform, PaintScaleUniformAroundCenter, PaintSkew, PaintSkewAroundCenter, PaintSolid,
     PaintSweepGradient, PaintTransform, PaintTranslate, PaintVarLinearGradient,
@@ -23,46 +23,9 @@ impl Colr<'_> {
         glyph_set: &IntSet<GlyphId>,
         palette_indices: &mut IntSet<u16>,
     ) {
-        let Some(Ok(records)) = self.base_glyph_records() else {
-            return;
-        };
-
-        let Some(Ok(layers)) = self.layer_records() else {
-            return;
-        };
-        let num_records = records.len() as u32;
-        let bit_storage = u32::BITS - num_records.leading_zeros();
-        if glyph_set.is_inverted() || num_records <= glyph_set.len() as u32 * bit_storage {
-            for record in records {
-                if !glyph_set.contains(GlyphId::from(record.glyph_id())) {
-                    continue;
-                }
-                let start = record.first_layer_index() as usize;
-                let end = start + record.num_layers() as usize;
-                for layer_index in start..end {
-                    if let Some(layer) = layers.get(layer_index) {
-                        palette_indices.insert(layer.palette_index());
-                    }
-                }
-            }
-        } else {
-            for glyph_id in glyph_set.iter() {
-                let Ok(glyph_id) = glyph_id.try_into() else {
-                    continue;
-                };
-                let record = match records.binary_search_by(|rec| rec.glyph_id().cmp(&glyph_id)) {
-                    Ok(idx) => records[idx],
-                    _ => continue,
-                };
-                let start = record.first_layer_index() as usize;
-                let end = start + record.num_layers() as usize;
-                for layer_index in start..end {
-                    if let Some(layer) = layers.get(layer_index) {
-                        palette_indices.insert(layer.palette_index());
-                    }
-                }
-            }
-        }
+        self.v0_closure_layers(glyph_set, |layer| {
+            palette_indices.insert(layer.palette_index());
+        });
     }
 
     /// Collect the transitive closure of v1 glyphs,layer/paletted indices and variation/delta set indices for COLRv1
@@ -131,25 +94,47 @@ impl Colr<'_> {
         glyphset_colrv0: &mut IntSet<GlyphId>,
     ) {
         glyphset_colrv0.union(glyph_set);
+        self.v0_closure_layers(glyph_set, |layer| {
+            glyphset_colrv0.insert(GlyphId::from(layer.glyph_id()));
+        });
+    }
+
+    /// Calls `f` once for each v0 layer used by the base glyphs in the input glyph set.
+    ///
+    /// Base glyph records can be repeated and can share layers, so the layer ranges are
+    /// merged (and clipped to the layer array) before any layer is read. Otherwise the
+    /// cost is records * layers, up to 65535 * 65535 for a hostile font.
+    /// ref: <https://github.com/harfbuzz/harfbuzz/blob/c5dedbef338fd9300a38603b24a6137c397c70ec/src/OT/Color/COLR/COLR.hh#L2684-L2729>
+    fn v0_closure_layers(&self, glyph_set: &IntSet<GlyphId>, mut f: impl FnMut(&Layer)) {
         let Some(Ok(records)) = self.base_glyph_records() else {
             return;
         };
         let Some(Ok(layers)) = self.layer_records() else {
             return;
         };
+        let num_layers = layers.len() as u64;
+        let Some(last_layer) = (layers.len() as u32).checked_sub(1) else {
+            return;
+        };
+        let mut layer_indices = IntSet::<u32>::empty();
+        let mut add_layer_range = |record: &BaseGlyph| -> bool {
+            let start = record.first_layer_index() as u32;
+            if let Some(end) = compute_inclusive_end(start, record.num_layers() as u32) {
+                layer_indices.insert_range(start..=end.min(last_layer));
+            }
+            layer_indices.len() == num_layers
+        };
         let num_records = records.len() as u32;
-        let bit_storage = u32::BITS - num_records.leading_zeros();
-        if glyph_set.is_inverted() || num_records <= glyph_set.len() as u32 * bit_storage {
+        let bit_storage = (u32::BITS - num_records.leading_zeros()) as u64;
+        if glyph_set.is_inverted()
+            || (num_records as u64) <= glyph_set.len().saturating_mul(bit_storage)
+        {
             for record in records {
                 if !glyph_set.contains(GlyphId::from(record.glyph_id())) {
                     continue;
                 }
-                let start = record.first_layer_index() as usize;
-                let end = start + record.num_layers() as usize;
-                for layer_index in start..end {
-                    if let Some(layer) = layers.get(layer_index) {
-                        glyphset_colrv0.insert(GlyphId::from(layer.glyph_id()));
-                    }
+                if add_layer_range(record) {
+                    break;
                 }
             }
         } else {
@@ -158,15 +143,18 @@ impl Colr<'_> {
                     continue;
                 };
                 let record = match records.binary_search_by(|rec| rec.glyph_id().cmp(&glyph_id)) {
-                    Ok(idx) => records[idx],
+                    Ok(idx) => &records[idx],
                     _ => continue,
                 };
-                let start = record.first_layer_index() as usize;
-                let end = start + record.num_layers() as usize;
-                for layer_index in start..end {
-                    if let Some(layer) = layers.get(layer_index) {
-                        glyphset_colrv0.insert(GlyphId::from(layer.glyph_id()));
-                    }
+                if add_layer_range(record) {
+                    break;
+                }
+            }
+        }
+        for range in layer_indices.iter_ranges() {
+            if let Some(slice) = layers.get(*range.start() as usize..=*range.end() as usize) {
+                for layer in slice {
+                    f(layer);
                 }
             }
         }
@@ -734,6 +722,36 @@ mod tests {
         assert!(palette_indices.contains(5));
         assert!(palette_indices.contains(6));
         assert!(palette_indices.contains(10));
+    }
+
+    #[test]
+    fn test_colr_v0_closure_shared_layers() {
+        // 100 records for glyph 1 that each claim 0xFFFF layers from index 0, 1 record
+        // for glyph 9 that only has out of bounds layers, and 3 layers.
+        let mut data = vec![0, 0, 0, 101, 0, 0, 0, 14, 0, 0, 2, 108, 0, 3];
+        data.extend([0, 1, 0, 0, 0xFF, 0xFF].repeat(100));
+        data.extend([0, 9, 0xFF, 0xFF, 0xFF, 0xFF]);
+        data.extend([0, 2, 0, 5, 0, 3, 0, 6, 0, 4, 0, 7]);
+        let colr = Colr::read(FontData::new(&data)).unwrap();
+        let input_glyph_set = IntSet::from([GlyphId::new(1), GlyphId::new(9)]);
+
+        // 101 records > 2 glyphs * 7 bits does the binary search, the inverted set the scan.
+        for glyph_set in [input_glyph_set.clone(), IntSet::all()] {
+            let mut num_layers_read = 0;
+            colr.v0_closure_layers(&glyph_set, |_| num_layers_read += 1);
+            assert_eq!(num_layers_read, 3);
+
+            let mut palette_indices = IntSet::empty();
+            colr.v0_closure_palette_indices(&glyph_set, &mut palette_indices);
+            assert_eq!(palette_indices.iter().collect::<Vec<_>>(), [5, 6, 7]);
+        }
+
+        let mut glyph_set_colred = IntSet::empty();
+        colr.v0_closure_glyphs(&input_glyph_set, &mut glyph_set_colred);
+        assert_eq!(
+            glyph_set_colred.iter().collect::<Vec<_>>(),
+            [1, 2, 3, 4, 9].map(GlyphId::new)
+        );
     }
 
     #[test]
