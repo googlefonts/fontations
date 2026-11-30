@@ -34,7 +34,7 @@ impl SubsetTable<'_> for SingleSubstFormat3<'_> {
         let coverage = self
             .coverage()
             .map_err(|_| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR))?;
-        let glyphs = coverage.intersect_set(&plan.glyphset_gsub);
+        let glyphs = intersect_coverage(s, &coverage, &plan.glyphset_gsub)?;
         let delta = self.delta_glyph_id().to_i32();
         subset_pairs(
             glyphs.iter().map(|gid| {

@@ -6,7 +6,7 @@ mod extended_tests;
 use crate::FastHashMap;
 use crate::{
     gpos::value_record::{compute_effective_format, compute_record_len},
-    layout::{for_each_intersected_glyph_and_index, map_gsub_glyph},
+    layout::{for_each_intersected_glyph_and_index, intersect_coverage, map_gsub_glyph},
     offset::SerializeSerialize,
     serialize::{SerializeErrorFlags, Serializer},
     CollectVariationIndices, CollectVariationIndicesContext, Plan, Serialize, SubsetFlags,
@@ -65,11 +65,11 @@ macro_rules! single_value_position {
                 let coverage = self
                     .coverage()
                     .map_err(|_| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR))?;
-                let retained_glyphs: Vec<GlyphId> = coverage
-                    .intersect_set(&plan.glyphset_gsub)
-                    .iter()
-                    .filter_map(|g| map_gsub_glyph(&plan.glyph_map_gsub, g))
-                    .collect();
+                let retained_glyphs: Vec<GlyphId> =
+                    intersect_coverage(s, &coverage, &plan.glyphset_gsub)?
+                        .iter()
+                        .filter_map(|g| map_gsub_glyph(&plan.glyph_map_gsub, g))
+                        .collect();
                 if retained_glyphs.is_empty() {
                     return Err(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY);
                 }
