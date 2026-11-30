@@ -29,6 +29,13 @@ pub(crate) fn subset_data(
         Tag::new(b"CFF ")
     };
     (|| {
+        // CFF1 and CFF2 require .notdef at GID 0, matching HarfBuzz
+        // (hb-subset-cff1.cc / hb-subset-cff2.cc).
+        if plan.num_output_glyphs == 0
+            || plan.reverse_glyph_map.get(&GlyphId::NOTDEF) != Some(&GlyphId::NOTDEF)
+        {
+            return Err(Error);
+        }
         let data = font.data_for_tag(tag).ok_or(Error)?;
         let source = source::Source::new(data.as_bytes())?;
         if cff2 {

@@ -741,10 +741,9 @@ pub(super) fn assemble<F: CffFlavor>(
                 ),
             ]);
         } else {
-            replacements.push((
-                18,
-                Some(dict::replacement(18, &[private_sizes[0], offsets[0]])?),
-            ));
+            let private_size = *private_sizes.first().ok_or(Error)?;
+            let offset = *offsets.first().ok_or(Error)?;
+            replacements.push((18, Some(dict::replacement(18, &[private_size, offset])?)));
         }
         if !F::CFF2 {
             replacements.push((15, Some(dict::replacement(15, &[charset_pos])?)));
@@ -988,5 +987,66 @@ mod tests {
 
         let plan = identity_plan(source.font.num_glyphs());
         assert!(all_source_programs_reachable::<Cff1>(&source, &plan).unwrap());
+    }
+
+    #[test]
+    fn empty_output_glyphs_fails_instead_of_panicking() {
+        use crate::{subset_font, SubsetError};
+        use read_fonts::types::Tag;
+        use write_fonts::FontBuilder;
+
+        for (font_bytes, tag, cff2) in [
+            (
+                include_bytes!("../../test-data/fonts/SourceSansPro-Regular.otf").as_slice(),
+                Tag::new(b"CFF "),
+                false,
+            ),
+            (
+                include_bytes!("../../test-data/fonts/AdobeVFPrototype.otf").as_slice(),
+                Tag::new(b"CFF2"),
+                true,
+            ),
+        ] {
+            let font = FontRef::new(font_bytes).unwrap();
+            let empty_plan = Plan::default();
+            assert!(matches!(
+                crate::cff::subset_data(&font, &empty_plan, cff2),
+                Err(SubsetError::SubsetTableError(t)) if t == tag
+            ));
+        }
+
+        // End-to-end with a CFF1 font whose maxp declares 0 glyphs:
+        let src = FontRef::new(include_bytes!(
+            "../../test-data/fonts/SourceSansPro-Regular.otf"
+        ))
+        .unwrap();
+        let mut builder = FontBuilder::new();
+        builder.add_raw(
+            Tag::new(b"CFF "),
+            src.data_for_tag(Tag::new(b"CFF "))
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+        );
+        builder.add_raw(Tag::new(b"maxp"), vec![0, 0, 0x50, 0, 0, 0]);
+        let bytes = builder.build();
+        let font = FontRef::new(&bytes).unwrap();
+        let empty_tags = read_fonts::collections::IntSet::empty();
+        let plan = Plan::new(
+            &read_fonts::collections::IntSet::empty(),
+            &read_fonts::collections::IntSet::empty(),
+            &font,
+            SubsetFlags::default(),
+            &empty_tags,
+            &empty_tags,
+            &empty_tags,
+            &read_fonts::collections::IntSet::empty(),
+            &read_fonts::collections::IntSet::empty(),
+        );
+        assert_eq!(plan.num_output_glyphs, 0);
+        assert!(matches!(
+            subset_font(&font, &plan),
+            Err(SubsetError::SubsetTableError(t)) if t == Tag::new(b"CFF ")
+        ));
     }
 }
