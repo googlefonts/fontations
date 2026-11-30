@@ -214,7 +214,13 @@ fn serialize_v0(
                 .collect()
         };
 
-    if retained_record_idxes.is_empty() {
+    // Base glyphs sharing layers each get their own copy in the output.
+    // Drop v0 instead of overflowing the 16-bit numLayerRecords field.
+    // ref: <https://github.com/harfbuzz/harfbuzz/blob/c5dedbef338fd9300a38603b24a6137c397c70ec/src/OT/Color/COLR/COLR.hh#L3001-L3009>
+    let total_layers = retained_record_idxes.iter().try_fold(0u16, |acc, &idx| {
+        acc.checked_add(base_glyph_records[idx].num_layers())
+    });
+    if retained_record_idxes.is_empty() || total_layers.is_none() {
         if subset_to_v0 {
             return Err(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY);
         }
@@ -269,7 +275,9 @@ impl<'a> SubsetTable<'a> for &[BaseGlyph] {
             let record_num_layers = record.num_layers();
             s.embed(record_num_layers)?;
 
-            *num_layers += record_num_layers;
+            *num_layers = num_layers
+                .checked_add(record_num_layers)
+                .ok_or_else(|| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER))?;
         }
         Ok(())
     }
@@ -2086,6 +2094,75 @@ mod test {
         assert_eq!(s.start_serialize(), Ok(()));
         let ret = colr.subset(&plan, &font, &mut s, &mut builder);
         assert!(ret.is_err());
+        assert!(!s.in_error());
+        s.end_serialize();
+    }
+
+    #[test]
+    fn test_subset_colr_v0_shared_layers_overflow() {
+        use read_fonts::{FontData, FontRead};
+
+        // 256 base glyphs (gids 1..=256) all sharing 256 layers (gid 257, palette 0).
+        // 255 * 256 = 65280 fits in u16; 256 * 256 = 65536 overflows u16.
+        let num_base: u16 = 256;
+        let num_layers: u16 = 256;
+        let layer_off: u32 = 14 + u32::from(num_base) * 6;
+        let mut data = Vec::with_capacity(layer_off as usize + usize::from(num_layers) * 4);
+        data.extend_from_slice(&0u16.to_be_bytes());
+        data.extend_from_slice(&num_base.to_be_bytes());
+        data.extend_from_slice(&14u32.to_be_bytes());
+        data.extend_from_slice(&layer_off.to_be_bytes());
+        data.extend_from_slice(&num_layers.to_be_bytes());
+        for gid in 1..=num_base {
+            data.extend_from_slice(&gid.to_be_bytes());
+            data.extend_from_slice(&0u16.to_be_bytes());
+            data.extend_from_slice(&num_layers.to_be_bytes());
+        }
+        for _ in 0..num_layers {
+            data.extend_from_slice(&257u16.to_be_bytes());
+            data.extend_from_slice(&0u16.to_be_bytes());
+        }
+        let colr = Colr::read(FontData::new(&data)).unwrap();
+        let font = FontRef::new(include_bytes!(
+            "../test-data/fonts/TwemojiMozilla.subset.ttf"
+        ))
+        .unwrap();
+
+        let make_plan = |retained_base: u16| {
+            let mut plan = Plan::default();
+            for gid in 1..=retained_base {
+                plan.glyphset_colred.insert(GlyphId::from(gid));
+                plan.glyph_map
+                    .insert(GlyphId::from(gid), GlyphId::from(gid));
+            }
+            plan.glyphset_colred.insert(GlyphId::from(257_u32));
+            plan.glyph_map
+                .insert(GlyphId::from(257_u32), GlyphId::from(257_u32));
+            plan.colr_palettes.insert(0, 0);
+            plan
+        };
+
+        // 255 base glyphs -> 65280 layers: subsets cleanly.
+        let plan_ok = make_plan(255);
+        let mut builder = FontBuilder::new();
+        let mut s = Serializer::new(300_000).unwrap();
+        assert_eq!(s.start_serialize(), Ok(()));
+        assert!(colr.subset(&plan_ok, &font, &mut s, &mut builder).is_ok());
+        assert!(!s.in_error());
+        s.end_serialize();
+        let out_bytes = s.copy_bytes();
+        let out = Colr::read(FontData::new(&out_bytes)).unwrap();
+        assert_eq!(out.num_base_glyph_records(), 255);
+        assert_eq!(out.num_layer_records(), 255 * 256);
+
+        // 256 base glyphs -> 65536 layers: dropped cleanly as empty (no panic/wrap).
+        let plan_overflow = make_plan(256);
+        let mut builder = FontBuilder::new();
+        let mut s = Serializer::new(300_000).unwrap();
+        assert_eq!(s.start_serialize(), Ok(()));
+        assert!(colr
+            .subset(&plan_overflow, &font, &mut s, &mut builder)
+            .is_err());
         assert!(!s.in_error());
         s.end_serialize();
     }
