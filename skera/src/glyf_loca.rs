@@ -262,7 +262,7 @@ struct SimpleSubsetGlyph<'a> {
 
 impl<'a> SimpleSubsetGlyph<'a> {
     fn new(g: &SimpleGlyph<'a>, plan: &Plan) -> Option<Self> {
-        let num_coords = g.end_pts_of_contours().last()?.get() + 1;
+        let num_coords = g.end_pts_of_contours().last()?.get() as usize + 1;
         let glyph_data = g.glyph_data();
         let glyph_data = glyph_data.get(..trim_simple_glyph_padding(glyph_data, num_coords))?;
         if glyph_data.is_empty() {
@@ -487,12 +487,11 @@ fn component_gid(bytes: &[u8], flags: CompositeGlyphFlags) -> Option<(GlyphId, u
 }
 
 // trim padding bytes for simple glyphs, return trimmed length of the raw data for flags & x/y coordinates
-fn trim_simple_glyph_padding(glyph_data: &[u8], num_coords: u16) -> usize {
+fn trim_simple_glyph_padding(glyph_data: &[u8], num_coords: usize) -> usize {
     const REPEAT: u8 = SimpleGlyphFlags::REPEAT_FLAG.bits();
     // Flags are processed in runs of up to this many bytes.
     const RUN: usize = 64;
 
-    let num_coords = num_coords as usize;
     let length = glyph_data.len();
     let mut coord_bytes: usize = 0;
     let mut coords_with_flags: usize = 0;
@@ -562,7 +561,7 @@ mod test {
     use super::*;
 
     /// The original, flag-at-a-time implementation, kept as a reference.
-    fn reference_trim_simple_glyph_padding(glyph_data: &[u8], num_coords: u16) -> usize {
+    fn reference_trim_simple_glyph_padding(glyph_data: &[u8], num_coords: usize) -> usize {
         const COORD_BYTES: [u8; 256] = {
             let mut table = [0u8; 256];
             let mut i = 0;
@@ -672,7 +671,7 @@ mod test {
                 1 => points + 1,
                 _ => points,
             }
-            .min(u16::MAX as u32) as u16;
+            .min(u16::MAX as u32 + 1) as usize;
             assert_eq!(
                 trim_simple_glyph_padding(&data, num_coords),
                 reference_trim_simple_glyph_padding(&data, num_coords),
@@ -765,6 +764,40 @@ mod test {
                 0x33, 0x15, 0x23, 0xfa, 0x7d, 0x7d, 0x64, 0x32
             ]
         );
+    }
+
+    #[test]
+    fn test_subset_simple_glyph_max_end_pt() {
+        use read_fonts::{FontData, FontRead};
+
+        let plan = Plan::default();
+
+        // Truncated simple glyph declaring endPtsOfContours[0] = 0xFFFF (65536 points):
+        // must become empty rather than overflow u16 on `last + 1`.
+        let truncated = [
+            0x00, 0x01, // numberOfContours = 1
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // bbox
+            0xff, 0xff, // endPtsOfContours[0] = 65535
+            0x00, 0x00, // instructionLength = 0
+            0x01, 0x00, // truncated flags/coords
+        ];
+        let glyph = Glyph::Simple(SimpleGlyph::read(FontData::new(&truncated)).unwrap());
+        assert_eq!(SubsetGlyph::new(&glyph, &plan).len(), 0);
+
+        // Complete 65536-point simple glyph (256 repeat runs of 256 zero-byte points)
+        // followed by 3 trailing padding bytes: padding is trimmed and the glyph is kept.
+        let mut full = vec![
+            0x00, 0x01, // numberOfContours = 1
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // bbox
+            0xff, 0xff, // endPtsOfContours[0] = 65535
+            0x00, 0x00, // instructionLength = 0
+        ];
+        // REPEAT_FLAG | X_IS_SAME | Y_IS_SAME = 0x38, repeat count 255 => 256 points per pair
+        full.extend([0x38, 0xff].repeat(256));
+        let expected_len = full.len();
+        full.extend([0x00, 0x00, 0x00]); // trailing padding
+        let glyph = Glyph::Simple(SimpleGlyph::read(FontData::new(&full)).unwrap());
+        assert_eq!(SubsetGlyph::new(&glyph, &plan).len(), expected_len);
     }
 
     #[test]
