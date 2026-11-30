@@ -365,19 +365,7 @@ impl<'a> CoverageTable<'a> {
                 .map(|g| GlyphId::from(g.get()))
                 .filter(|g| glyphs.contains(*g))
                 .collect(),
-            Self::Format4(t) => {
-                let mut covered = IntSet::empty();
-                for range in t.range_records() {
-                    if range.start_glyph_id() <= range.end_glyph_id() {
-                        covered.insert_range(
-                            GlyphId::from(range.start_glyph_id())
-                                ..=GlyphId::from(range.end_glyph_id()),
-                        );
-                    }
-                }
-                covered.intersect(glyphs);
-                covered
-            }
+            Self::Format4(t) => t.intersect_set(glyphs),
         }
     }
 
@@ -509,8 +497,11 @@ impl CoverageFormat2<'_> {
     /// Returns the intersection of this table and input 'glyphs' set.
     #[cfg(feature = "std")]
     fn intersect_set(&self, glyphs: &IntSet<GlyphId>) -> IntSet<GlyphId> {
-        let range_count = self.range_count() as u32;
-        if range_count > (glyphs.len() as u32) * self.cost() {
+        if glyphs.is_empty() {
+            return IntSet::empty();
+        }
+        let range_count = self.range_count() as u64;
+        if range_count > glyphs.len().saturating_mul(self.cost() as u64) {
             glyphs
                 .iter()
                 .filter_map(|g| self.get(g).map(|_| g))
@@ -527,17 +518,9 @@ impl CoverageFormat2<'_> {
                 let end = record.end_glyph_id();
                 last = end;
 
+                // A reversed range covers just its start glyph.
                 let start = GlyphId::from(start_glyph);
-                if glyphs.contains(start) {
-                    out.insert(start);
-                }
-
-                for g in glyphs.iter_after(start) {
-                    if g.to_u32() > end.to_u32() {
-                        break;
-                    }
-                    out.insert(g);
-                }
+                out.insert_range_from(glyphs, start..=GlyphId::from(end.max(start_glyph)));
             }
             out
         }
@@ -614,6 +597,38 @@ impl CoverageFormat4<'_> {
             .to_u32()
             .checked_add(gid.checked_sub(record.start_glyph_id().to_u32())?)
             .filter(|index| *index <= Uint24::MAX.to_u32())
+    }
+
+    /// Returns the intersection of this table and input 'glyphs' set.
+    #[cfg(feature = "std")]
+    fn intersect_set(&self, glyphs: &IntSet<GlyphId>) -> IntSet<GlyphId> {
+        if glyphs.is_empty() {
+            return IntSet::empty();
+        }
+        let range_count = self.range_count().to_u32() as u64;
+        let cost = bit_storage(self.range_count().to_u32()) as u64;
+        if range_count > glyphs.len().saturating_mul(cost) {
+            glyphs
+                .iter()
+                .filter_map(|g| self.get(g).map(|_| g))
+                .collect()
+        } else {
+            let mut out = IntSet::empty();
+            let mut last = 0u32;
+            for record in self.range_records() {
+                // break out of loop for overlapping/broken tables
+                let start = record.start_glyph_id().to_u32();
+                if start < last {
+                    break;
+                }
+                let end = record.end_glyph_id().to_u32();
+                last = end;
+                if start <= end {
+                    out.insert_range_from(glyphs, GlyphId::new(start)..=GlyphId::new(end));
+                }
+            }
+            out
+        }
     }
 }
 
@@ -753,20 +768,26 @@ impl<'a> ClassDefFormat1<'a> {
         // `start_glyph` is 0 and glyph_count is 0.
         if glyph_count == 0 {
             if class == 0 {
-                out.extend(glyphs.iter());
+                out.union(glyphs);
             }
             return out;
         }
         let end_glyph = start_glyph + glyph_count as u32 - 1;
         if class == 0 {
-            let first = glyphs.first().unwrap();
-            if first.to_u32() < start_glyph {
-                out.extend(glyphs.range(first..GlyphId::from(start_glyph)));
+            let first = glyphs.first().unwrap().to_u32();
+            if first < start_glyph {
+                out.insert_range_from(
+                    glyphs,
+                    GlyphId::from(first)..=GlyphId::from(start_glyph - 1),
+                );
             }
 
-            let last = glyphs.last().unwrap();
-            if last.to_u32() > end_glyph {
-                out.extend(glyphs.range(GlyphId::from(end_glyph + 1)..=last));
+            let last = glyphs.last().unwrap().to_u32();
+            if last > end_glyph {
+                out.insert_range_from(
+                    glyphs,
+                    GlyphId::from(end_glyph + 1)..=GlyphId::from(last),
+                );
             }
             return out;
         }
@@ -878,110 +899,13 @@ impl<'a> ClassDefFormat2<'a> {
     /// Returns class values for the intersected glyphs of this table and input 'glyphs' set.
     #[cfg(feature = "std")]
     fn intersect_classes(&self, glyphs: &IntSet<GlyphId>) -> IntSet<u16> {
-        let mut out = IntSet::empty();
-        if glyphs.is_empty() {
-            return out;
-        }
-
-        let range_records = self.class_range_records();
-        let Some(first_record) = range_records.first() else {
-            out.insert(0);
-            return out;
-        };
-
-        if glyphs.first().unwrap() < first_record.start_glyph_id() {
-            out.insert(0);
-        } else {
-            let mut glyph = GlyphId::from(first_record.end_glyph_id());
-            for record in range_records.iter().skip(1) {
-                let Some(g) = glyphs.next_after(glyph) else {
-                    break;
-                };
-
-                if g < record.start_glyph_id() {
-                    out.insert(0);
-                    break;
-                }
-                glyph = GlyphId::from(record.end_glyph_id());
-            }
-            if glyphs.next_after(glyph).is_some() {
-                out.insert(0);
-            }
-        }
-
-        let num_ranges = self.class_range_count();
-        if num_ranges as u64 > glyphs.len() * self.cost() as u64 {
-            for g in glyphs.iter() {
-                let class = self.get(g);
-                if class != 0 {
-                    out.insert(class);
-                }
-            }
-        } else {
-            for record in range_records {
-                if glyphs.intersects_range(
-                    GlyphId::from(record.start_glyph_id())..=GlyphId::from(record.end_glyph_id()),
-                ) {
-                    out.insert(record.class());
-                }
-            }
-        }
-        out
+        intersect_range_classes(self.class_range_records(), |g| self.get(g), glyphs)
     }
 
-    /// Returns intersected glyphs of this table and input 'glyphs' set that are assgiend to input class value.
+    /// Returns intersected glyphs of this table and input 'glyphs' set that are assigned to input class value.
     #[cfg(feature = "std")]
     fn intersected_class_glyphs(&self, glyphs: &IntSet<GlyphId>, class: u16) -> IntSet<GlyphId> {
-        let mut out = IntSet::empty();
-        if glyphs.is_empty() {
-            return out;
-        }
-
-        let first = glyphs.first().unwrap().to_u32();
-        let last = glyphs.last().unwrap().to_u32();
-        if class == 0 {
-            let mut start = first;
-            for range in self.class_range_records() {
-                let range_start = range.start_glyph_id().to_u32();
-                if start < range_start {
-                    out.extend(glyphs.range(GlyphId::from(start)..GlyphId::from(range_start)));
-                }
-
-                let range_end = range.end_glyph_id().to_u32();
-                if range_end >= last {
-                    break;
-                }
-                start = range_end + 1;
-            }
-
-            if start <= last {
-                out.extend(glyphs.range(GlyphId::from(start)..=GlyphId::from(last)));
-            }
-            return out;
-        }
-
-        let num_ranges = self.class_range_count();
-        if num_ranges as u64 > glyphs.len() * self.cost() as u64 {
-            for g in glyphs.iter() {
-                let c = self.get(g);
-                if c == class {
-                    out.insert(g);
-                }
-            }
-        } else {
-            for range in self.class_range_records() {
-                let range_start = range.start_glyph_id().to_u32();
-                let range_end = range.end_glyph_id().to_u32();
-                if range_start > last {
-                    break;
-                }
-                if range.class() != class || range.end_glyph_id().to_u32() < first {
-                    continue;
-                }
-                out.extend(glyphs.range(GlyphId::from(range_start)..=GlyphId::from(range_end)));
-            }
-        }
-        out
+        intersected_range_class_glyphs(self.class_range_records(), |g| self.get(g), glyphs, class)
     }
 
     /// Checks whether any glyph in the given glyphs set intersects with this table and is assigned to the specified class value.
@@ -1078,6 +1002,101 @@ impl ClassDefFormat3<'_> {
             .and_then(|index| self.class_value_array().get(index as usize))
             .map_or(0, |class| class.get().to_u32())
     }
+
+    #[cfg(feature = "std")]
+    fn intersect_classes(&self, glyphs: &IntSet<GlyphId>) -> IntSet<u32> {
+        let mut out = IntSet::empty();
+        if glyphs.is_empty() {
+            return out;
+        }
+        let start_glyph = self.start_glyph_id().to_u32();
+        let class_values = self.class_value_array();
+        if class_values.is_empty() {
+            out.insert(0);
+            return out;
+        }
+        let end_glyph = start_glyph
+            .saturating_add(class_values.len() as u32 - 1)
+            .min(Uint24::MAX.to_u32());
+        if glyphs.first().unwrap().to_u32() < start_glyph
+            || glyphs.last().unwrap().to_u32() > end_glyph
+        {
+            out.insert(0);
+        }
+        let range_len = (end_glyph - start_glyph + 1) as usize;
+        if (range_len as u64) <= glyphs.len() {
+            for (i, class) in class_values.iter().take(range_len).enumerate() {
+                if glyphs.contains(GlyphId::new(start_glyph + i as u32)) {
+                    out.insert(class.get().to_u32());
+                }
+            }
+        } else {
+            for g in glyphs.range(GlyphId::new(start_glyph)..=GlyphId::new(end_glyph)) {
+                let idx = (g.to_u32() - start_glyph) as usize;
+                if let Some(class) = class_values.get(idx) {
+                    out.insert(class.get().to_u32());
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(feature = "std")]
+    fn intersected_class_glyphs(&self, glyphs: &IntSet<GlyphId>, class: u32) -> IntSet<GlyphId> {
+        let mut out = IntSet::empty();
+        if glyphs.is_empty() {
+            return out;
+        }
+        let start_glyph = self.start_glyph_id().to_u32();
+        let class_values = self.class_value_array();
+        if class_values.is_empty() {
+            if class == 0 {
+                out.union(glyphs);
+            }
+            return out;
+        }
+        let end_glyph = start_glyph
+            .saturating_add(class_values.len() as u32 - 1)
+            .min(Uint24::MAX.to_u32());
+        if class == 0 {
+            let first = glyphs.first().unwrap().to_u32();
+            if first < start_glyph {
+                out.insert_range_from(
+                    glyphs,
+                    GlyphId::new(first)..=GlyphId::new(start_glyph - 1),
+                );
+            }
+            let last = glyphs.last().unwrap().to_u32();
+            if last > end_glyph {
+                out.insert_range_from(
+                    glyphs,
+                    GlyphId::new(end_glyph + 1)..=GlyphId::new(last),
+                );
+            }
+        }
+        let range_len = (end_glyph - start_glyph + 1) as usize;
+        if (range_len as u64) <= glyphs.len() {
+            for (i, c) in class_values.iter().take(range_len).enumerate() {
+                if c.get().to_u32() == class {
+                    let g = GlyphId::new(start_glyph + i as u32);
+                    if glyphs.contains(g) {
+                        out.insert(g);
+                    }
+                }
+            }
+        } else {
+            for g in glyphs.range(GlyphId::new(start_glyph)..=GlyphId::new(end_glyph)) {
+                let idx = (g.to_u32() - start_glyph) as usize;
+                if class_values
+                    .get(idx)
+                    .is_some_and(|c| c.get().to_u32() == class)
+                {
+                    out.insert(g);
+                }
+            }
+        }
+        out
+    }
 }
 
 impl ClassDefFormat4<'_> {
@@ -1093,6 +1112,184 @@ impl ClassDefFormat4<'_> {
             .filter(|r| (r.start_glyph_id().to_u32()..=r.end_glyph_id().to_u32()).contains(&gid))
             .map_or(0, |r| u32::from(r.class()))
     }
+
+    #[cfg(feature = "std")]
+    fn intersect_classes(&self, glyphs: &IntSet<GlyphId>) -> IntSet<u32> {
+        intersect_range_classes(self.class_range_records(), |g| self.get(g) as u16, glyphs)
+            .iter()
+            .map(u32::from)
+            .collect()
+    }
+
+    #[cfg(feature = "std")]
+    fn intersected_class_glyphs(&self, glyphs: &IntSet<GlyphId>, class: u32) -> IntSet<GlyphId> {
+        u16::try_from(class)
+            .map(|c| {
+                intersected_range_class_glyphs(
+                    self.class_range_records(),
+                    |g| self.get(g) as u16,
+                    glyphs,
+                    c,
+                )
+            })
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(feature = "std")]
+trait ClassRange {
+    fn start_gid(&self) -> u32;
+    fn end_gid(&self) -> u32;
+    fn class_value(&self) -> u16;
+}
+
+#[cfg(feature = "std")]
+impl ClassRange for ClassRangeRecord {
+    fn start_gid(&self) -> u32 {
+        self.start_glyph_id().to_u32()
+    }
+    fn end_gid(&self) -> u32 {
+        self.end_glyph_id().to_u32()
+    }
+    fn class_value(&self) -> u16 {
+        self.class()
+    }
+}
+
+#[cfg(feature = "std")]
+impl ClassRange for ClassRangeRecord2 {
+    fn start_gid(&self) -> u32 {
+        self.start_glyph_id().to_u32()
+    }
+    fn end_gid(&self) -> u32 {
+        self.end_glyph_id().to_u32()
+    }
+    fn class_value(&self) -> u16 {
+        self.class()
+    }
+}
+
+#[cfg(feature = "std")]
+fn intersect_range_classes<R: ClassRange>(
+    records: &[R],
+    get: impl Fn(GlyphId) -> u16,
+    glyphs: &IntSet<GlyphId>,
+) -> IntSet<u16> {
+    let mut out = IntSet::empty();
+    if glyphs.is_empty() {
+        return out;
+    }
+
+    let num_ranges = records.len() as u64;
+    let cost = bit_storage(records.len() as u32) as u64;
+    if !glyphs.is_inverted() && num_ranges > glyphs.len().saturating_mul(cost) {
+        for g in glyphs.iter() {
+            out.insert(get(g));
+        }
+        return out;
+    }
+
+    let mut next_g = glyphs.first();
+    for record in records {
+        let Some(g) = next_g else {
+            break;
+        };
+        let start = GlyphId::new(record.start_gid());
+        let end = GlyphId::new(record.end_gid());
+        if start > end {
+            continue;
+        }
+        if g < start {
+            out.insert(0);
+            next_g = None;
+            break;
+        }
+        if g <= end {
+            next_g = glyphs.next_after(end);
+        }
+    }
+    if next_g.is_some() {
+        out.insert(0);
+    }
+
+    for record in records {
+        let start = GlyphId::new(record.start_gid());
+        let end = GlyphId::new(record.end_gid());
+        if start <= end && glyphs.intersects_range(start..=end) {
+            out.insert(record.class_value());
+        }
+    }
+    out
+}
+
+#[cfg(feature = "std")]
+fn intersected_range_class_glyphs<R: ClassRange>(
+    records: &[R],
+    get: impl Fn(GlyphId) -> u16,
+    glyphs: &IntSet<GlyphId>,
+    class: u16,
+) -> IntSet<GlyphId> {
+    let mut out = IntSet::empty();
+    if glyphs.is_empty() {
+        return out;
+    }
+
+    let num_ranges = records.len() as u64;
+    let cost = bit_storage(records.len() as u32) as u64;
+    if !glyphs.is_inverted() && num_ranges > glyphs.len().saturating_mul(cost) {
+        for g in glyphs.iter() {
+            if get(g) == class {
+                out.insert(g);
+            }
+        }
+        return out;
+    }
+
+    let first = glyphs.first().unwrap().to_u32();
+    let last = glyphs.last().unwrap().to_u32();
+    if class == 0 {
+        let mut start = first;
+        for range in records {
+            let range_start = range.start_gid();
+            let range_end = range.end_gid();
+            if range_start > range_end || range.class_value() == 0 {
+                continue;
+            }
+            if range_start > last {
+                break;
+            }
+            if start < range_start {
+                out.insert_range_from(
+                    glyphs,
+                    GlyphId::new(start)..=GlyphId::new(range_start - 1),
+                );
+            }
+            if range_end >= last {
+                return out;
+            }
+            if range_end >= start {
+                start = range_end + 1;
+            }
+        }
+
+        if start <= last {
+            out.insert_range_from(glyphs, GlyphId::new(start)..=GlyphId::new(last));
+        }
+        return out;
+    }
+
+    for range in records {
+        let range_start = range.start_gid();
+        let range_end = range.end_gid();
+        if range_start > last {
+            break;
+        }
+        if range.class_value() != class || range_end < first || range_start > range_end {
+            continue;
+        }
+        out.insert_range_from(glyphs, GlyphId::new(range_start)..=GlyphId::new(range_end));
+    }
+    out
 }
 
 impl ClassRangeRecord2 {
@@ -1191,20 +1388,8 @@ impl ClassDef<'_> {
         match self {
             Self::Format1(t) => t.intersect_classes(glyphs).iter().map(u32::from).collect(),
             Self::Format2(t) => t.intersect_classes(glyphs).iter().map(u32::from).collect(),
-            _ => {
-                let mut classes = IntSet::empty();
-                let mut assigned = IntSet::empty();
-                for (range, class) in self.wide_class_ranges() {
-                    if glyphs.intersects_range(range.clone()) {
-                        classes.insert(class);
-                    }
-                    assigned.insert_range(range);
-                }
-                if !glyphs.is_subset(&assigned) {
-                    classes.insert(0);
-                }
-                classes
-            }
+            Self::Format3(t) => t.intersect_classes(glyphs),
+            Self::Format4(t) => t.intersect_classes(glyphs),
         }
     }
 
@@ -1222,24 +1407,8 @@ impl ClassDef<'_> {
             Self::Format2(t) => u16::try_from(class)
                 .map(|c| t.intersected_class_glyphs(glyphs, c))
                 .unwrap_or_default(),
-            _ => {
-                let mut out = IntSet::empty();
-                let mut assigned = IntSet::empty();
-                for (range, c) in self.wide_class_ranges() {
-                    if c == class {
-                        out.insert_range(range.clone());
-                    }
-                    if class == 0 {
-                        assigned.insert_range(range);
-                    }
-                }
-                if class == 0 {
-                    assigned.invert();
-                    out.union(&assigned);
-                }
-                out.intersect(glyphs);
-                out
-            }
+            Self::Format3(t) => t.intersected_class_glyphs(glyphs, class),
+            Self::Format4(t) => t.intersected_class_glyphs(glyphs, class),
         }
     }
 
@@ -1508,6 +1677,227 @@ mod tests {
         assert_eq!(coverage.get(GlyphId::new(40005)), Some(40005));
         assert_eq!(coverage.get(GlyphId::new(40010)), Some(40010));
         assert_eq!(coverage.get(GlyphId::new(40011)), None);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn coverage_format2_intersect_set() {
+        // Ranges 5..=9, 30..=39, a reversed range 50..=45 (which covers just
+        // glyph 50), 46..=60, and 20..=25 (which starts before the previous
+        // range ends and so stops the walk).
+        let words: [u16; 17] = [
+            2, 5, 5, 9, 0, 30, 39, 5, 50, 45, 15, 46, 60, 16, 20, 25, 31,
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let coverage = CoverageFormat2::read(FontData::new(&bytes)).unwrap();
+        let intersect = |glyphs: &[u32]| {
+            let glyphs: IntSet<GlyphId> = glyphs.iter().copied().map(GlyphId::new).collect();
+            let out = coverage.intersect_set(&glyphs);
+            out.iter().map(GlyphId::to_u32).collect::<Vec<_>>()
+        };
+        let all: Vec<u32> = (0..100).chain([70000]).collect();
+        let expected: Vec<u32> = (5..=9).chain(30..=39).chain(46..=60).collect();
+        assert_eq!(intersect(&all), expected);
+        assert_eq!(intersect(&[7, 22, 45, 50]), [7, 50]);
+        assert_eq!(intersect(&[3, 100]), [] as [u32; 0]);
+        assert_eq!(intersect(&[]), [] as [u32; 0]);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn coverage_format4_intersect_set_wide_range() {
+        // One full 24-bit range 0..=0xFFFFFF.
+        let bytes = [
+            0, 4, // format = 4
+            0, 0, 1, // range_count = 1
+            0, 0, 0, // start = 0
+            0xff, 0xff, 0xff, // end = 0xFFFFFF
+            0, 0, 0, // start_coverage_index = 0
+        ];
+        let coverage = CoverageTable::read(FontData::new(&bytes)).unwrap();
+        let glyphs: IntSet<GlyphId> = [0, 1, 0x00ff_fffe].map(GlyphId::new).into_iter().collect();
+        let out = coverage.intersect_set(&glyphs);
+        assert_eq!(
+            out.iter().map(GlyphId::to_u32).collect::<Vec<_>>(),
+            [0, 1, 0x00ff_fffe]
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn classdef_format2_intersected_class_glyphs_range_covering_end() {
+        // Range 8..=100 -> class 1. Previously `range_end >= last` broke out
+        // and fell through into the trailing `start <= last` extend.
+        let bytes = [0, 2, 0, 1, 0, 8, 0, 100, 0, 1];
+        let classdef = ClassDefFormat2::read(FontData::new(&bytes)).unwrap();
+
+        let covered: IntSet<GlyphId> = [10, 20, 50].map(GlyphId::new).into_iter().collect();
+        assert!(classdef.intersected_class_glyphs(&covered, 0).is_empty());
+        assert_eq!(
+            classdef
+                .intersected_class_glyphs(&covered, 1)
+                .iter()
+                .map(GlyphId::to_u32)
+                .collect::<Vec<_>>(),
+            [10, 20, 50]
+        );
+
+        let mixed: IntSet<GlyphId> = [5, 7, 10, 50].map(GlyphId::new).into_iter().collect();
+        assert_eq!(
+            classdef
+                .intersected_class_glyphs(&mixed, 0)
+                .iter()
+                .map(GlyphId::to_u32)
+                .collect::<Vec<_>>(),
+            [5, 7]
+        );
+        assert_eq!(
+            classdef
+                .intersected_class_glyphs(&mixed, 1)
+                .iter()
+                .map(GlyphId::to_u32)
+                .collect::<Vec<_>>(),
+            [10, 50]
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn classdef_format2_small_glyph_set_class_zero() {
+        // 64 ranges (cost = 7) so a 4-glyph set takes the binary-search branch
+        // (64 > 4 * 7) for both `intersect_classes` and `intersected_class_glyphs`.
+        let mut bytes = Vec::new();
+        bytes.extend(2u16.to_be_bytes());
+        bytes.extend(64u16.to_be_bytes());
+        for i in 0u16..64 {
+            let gid = 10 + i * 2;
+            // Make range 5 explicitly class 0; others class 1.
+            let class = if i == 5 { 0u16 } else { 1u16 };
+            bytes.extend(gid.to_be_bytes());
+            bytes.extend(gid.to_be_bytes());
+            bytes.extend(class.to_be_bytes());
+        }
+        let classdef = ClassDefFormat2::read(FontData::new(&bytes)).unwrap();
+
+        // 5: unmapped (class 0), 10: class 1, 20: explicit class 0, 21: gap (class 0).
+        let glyphs: IntSet<GlyphId> = [5, 10, 20, 21].map(GlyphId::new).into_iter().collect();
+        assert_eq!(
+            classdef
+                .intersect_classes(&glyphs)
+                .iter()
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_eq!(
+            classdef
+                .intersected_class_glyphs(&glyphs, 0)
+                .iter()
+                .map(GlyphId::to_u32)
+                .collect::<Vec<_>>(),
+            [5, 20, 21]
+        );
+        assert_eq!(
+            classdef
+                .intersected_class_glyphs(&glyphs, 1)
+                .iter()
+                .map(GlyphId::to_u32)
+                .collect::<Vec<_>>(),
+            [10]
+        );
+
+        // Only explicit class 0 glyph: still reports class 0.
+        let only_explicit_zero: IntSet<GlyphId> = [GlyphId::new(20)].into_iter().collect();
+        assert_eq!(
+            classdef
+                .intersect_classes(&only_explicit_zero)
+                .iter()
+                .collect::<Vec<_>>(),
+            [0]
+        );
+        assert_eq!(
+            classdef
+                .intersected_class_glyphs(&only_explicit_zero, 0)
+                .iter()
+                .map(GlyphId::to_u32)
+                .collect::<Vec<_>>(),
+            [20]
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn classdef_format3_and_format4_wide_intersections() {
+        // ClassDefFormat4: one range 10..=0xFFFFFF -> class 1.
+        let f4_bytes = [
+            0, 4, // format = 4
+            0, 0, 1, // class_range_count = 1
+            0, 0, 10, // start = 10
+            0xff, 0xff, 0xff, // end = 0xFFFFFF
+            0, 1, // class = 1
+        ];
+        let f4 = ClassDef::read(FontData::new(&f4_bytes)).unwrap();
+        let glyphs: IntSet<GlyphId> = [0, 5, 10, 0x00ff_fffe]
+            .map(GlyphId::new)
+            .into_iter()
+            .collect();
+        assert_eq!(
+            f4.intersect_classes(&glyphs).iter().collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert_eq!(
+            f4.intersected_class_glyphs(&glyphs, 0)
+                .iter()
+                .map(GlyphId::to_u32)
+                .collect::<Vec<_>>(),
+            [0, 5]
+        );
+        assert_eq!(
+            f4.intersected_class_glyphs(&glyphs, 1)
+                .iter()
+                .map(GlyphId::to_u32)
+                .collect::<Vec<_>>(),
+            [10, 0x00ff_fffe]
+        );
+
+        let only_c1: IntSet<GlyphId> = [10, 0x00ff_fffe].map(GlyphId::new).into_iter().collect();
+        assert_eq!(
+            f4.intersect_classes(&only_c1).iter().collect::<Vec<_>>(),
+            [1]
+        );
+        assert!(f4.intersected_class_glyphs(&only_c1, 0).is_empty());
+
+        // ClassDefFormat3: start = 100, 3 entries -> [0, 2, 0].
+        let f3_bytes = [
+            0, 3, // format = 3
+            0, 0, 100, // start_glyph_id = 100
+            0, 0, 3, // glyph_count = 3
+            0, 0, 0, // class 0 for 100
+            0, 0, 2, // class 2 for 101
+            0, 0, 0, // class 0 for 102
+        ];
+        let f3 = ClassDef::read(FontData::new(&f3_bytes)).unwrap();
+        let glyphs: IntSet<GlyphId> = [50, 100, 101, 102, 200]
+            .map(GlyphId::new)
+            .into_iter()
+            .collect();
+        assert_eq!(
+            f3.intersect_classes(&glyphs).iter().collect::<Vec<_>>(),
+            [0, 2]
+        );
+        assert_eq!(
+            f3.intersected_class_glyphs(&glyphs, 0)
+                .iter()
+                .map(GlyphId::to_u32)
+                .collect::<Vec<_>>(),
+            [50, 100, 102, 200]
+        );
+        assert_eq!(
+            f3.intersected_class_glyphs(&glyphs, 2)
+                .iter()
+                .map(GlyphId::to_u32)
+                .collect::<Vec<_>>(),
+            [101]
+        );
     }
 
     #[test]

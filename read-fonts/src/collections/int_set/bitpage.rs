@@ -230,6 +230,44 @@ impl BitPage {
         a.process(b, |a, b| a | b)
     }
 
+    /// Unions `other` into `self` and returns the number of newly added members.
+    #[cfg(feature = "std")]
+    pub(crate) fn union_in_place(&mut self, other: &BitPage) -> u32 {
+        if self.is_empty() {
+            *self = other.clone();
+            return self.length;
+        }
+        let mut added = 0;
+        for (dst, &src) in self.storage.iter_mut().zip(other.storage.iter()) {
+            added += (src & !*dst).count_ones();
+            *dst |= src;
+        }
+        self.length += added;
+        added
+    }
+
+    /// Returns a page holding only the members of `self` in `[first, last]` (modulo page width).
+    #[cfg(feature = "std")]
+    pub(crate) fn masked_range(&self, first: u32, last: u32) -> BitPage {
+        let first = first & PAGE_MASK;
+        let last = last & PAGE_MASK;
+        debug_assert!(first <= last);
+        let first_elem_idx = first / ELEM_BITS;
+        let last_elem_idx = last / ELEM_BITS;
+
+        let mut out = BitPage::new_zeroes();
+        for elem_idx in first_elem_idx..=last_elem_idx {
+            let elem_start = first.max(elem_idx * ELEM_BITS) & ELEM_MASK;
+            let elem_last = last.min(((elem_idx + 1) * ELEM_BITS) - 1) & ELEM_MASK;
+
+            let end_shift = ELEM_BITS - elem_last - 1;
+            let mask = (u64::MAX << (elem_start + end_shift)) >> end_shift;
+            out.storage[elem_idx as usize] = self.storage[elem_idx as usize] & mask;
+        }
+        out.recompute_length();
+        out
+    }
+
     pub(crate) fn intersect(a: &BitPage, b: &BitPage) -> BitPage {
         a.process(b, |a, b| a & b)
     }

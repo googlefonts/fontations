@@ -299,6 +299,33 @@ impl<T: Domain> IntSet<T> {
         }
     }
 
+    /// Adds all values in `range` that are members of `other` into `self`.
+    #[cfg(feature = "std")]
+    pub(crate) fn insert_range_from(&mut self, other: &IntSet<T>, range: RangeInclusive<T>) {
+        let start = range.start().to_u32();
+        let end = range.end().to_u32();
+        if start > end {
+            return;
+        }
+        if T::is_continuous() {
+            match (&mut self.0, &other.0) {
+                (Membership::Inclusive(dst), Membership::Inclusive(src)) => {
+                    dst.insert_range_from(src, start..=end);
+                    return;
+                }
+                (Membership::Inclusive(dst), Membership::Exclusive(excluded)) => {
+                    let mut range_set = U32Set::empty();
+                    range_set.insert_range(start..=end);
+                    range_set.subtract(excluded);
+                    dst.union(&range_set);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.extend(other.range(range));
+    }
+
     /// An alternate version of [`extend()`] which is optimized for inserting an unsorted iterator of values.
     ///
     /// [`extend()`]: Self::extend
@@ -2902,6 +2929,54 @@ mod test {
         b.insert_range(0..=259);
 
         assert_eq!(a.cmp(&b), Ordering::Less);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn insert_range_from() {
+        let mut src = IntSet::<u32>::empty();
+        src.insert_range(10..=20);
+        src.insert_range(500..=1100);
+        src.insert(0x00FF_FFFE);
+
+        // Partial start/end pages + full middle page + sparse high page.
+        let mut dst = IntSet::<u32>::empty();
+        dst.insert_range_from(&src, 15..=1050);
+        let expected: IntSet<u32> = (15..=20).chain(500..=1050).collect();
+        assert_eq!(dst, expected);
+        assert_eq!(dst.len(), expected.len());
+
+        // Overlapping range keeps exact length.
+        dst.insert_range_from(&src, 10..=520);
+        let expected: IntSet<u32> = (10..=20).chain(500..=1050).collect();
+        assert_eq!(dst, expected);
+        assert_eq!(dst.len(), expected.len());
+
+        // Disjoint and reversed ranges allocate nothing.
+        let mut empty = IntSet::<u32>::empty();
+        empty.insert_range_from(&src, 21..=499);
+        empty.insert_range_from(&src, 100..=50);
+        assert!(empty.is_empty());
+        assert!(matches!(&empty.0, Membership::Inclusive(s) if s.num_pages() == 0));
+
+        // Wide range over a sparse set touches only existing pages of `src`.
+        let sparse: IntSet<u32> = [0, 1, 0x00FF_FFFE].into_iter().collect();
+        let mut out = IntSet::<u32>::empty();
+        out.insert_range_from(&sparse, 0..=0x00FF_FFFF);
+        assert_eq!(out, sparse);
+        assert!(matches!(&out.0, Membership::Inclusive(s) if s.num_pages() == 2));
+
+        // Inverted source set.
+        let mut inv = IntSet::<u32>::all();
+        inv.remove(12);
+        inv.remove(600);
+        let mut from_inv = IntSet::<u32>::empty();
+        from_inv.insert_range_from(&inv, 10..=605);
+        assert_eq!(from_inv.len(), 594);
+        assert!(from_inv.contains(10));
+        assert!(!from_inv.contains(12));
+        assert!(!from_inv.contains(600));
+        assert!(from_inv.contains(605));
     }
 
     #[cfg(feature = "serde")]
