@@ -1730,4 +1730,72 @@ mod tests {
             class_def.intersects_class_glyphs(&g0, 0)
         );
     }
+
+    /// A GSUB lookup list with one SequenceContextFormat1 or 2 lookup over
+    /// glyphs 0..n, whose n rule set offsets name one rule set of n rule
+    /// offsets to one rule of n + 1 glyphs (format 1) or classes (format 2,
+    /// glyph i being class i): 1, n - 1 times, then `last`.
+    fn shared_rule_context_lookup_list(format: u16, n: u16, last: u16) -> Vec<u8> {
+        let mut buf = BeBuffer::new().extend([1u16, 4, 5, 0, 1, 8]);
+        if format == 1 {
+            let coverage_offset = 6 + 2 * n;
+            buf = buf.extend([1u16, coverage_offset, n]);
+            for _ in 0..n {
+                buf = buf.push(coverage_offset + 10);
+            }
+            buf = buf.extend([2u16, 1, 0, n - 1, 0]);
+        } else {
+            let coverage_offset = 8 + 2 * n;
+            buf = buf.extend([2u16, coverage_offset, coverage_offset + 10, n]);
+            for _ in 0..n {
+                buf = buf.push(coverage_offset + 16 + 2 * n);
+            }
+            buf = buf
+                .extend([2u16, 1, 0, n - 1, 0])
+                .extend([1u16, 0, n])
+                .extend(0..n);
+        }
+        buf = buf.push(n);
+        for _ in 0..n {
+            buf = buf.push(2 + 2 * n);
+        }
+        buf.extend([n + 1, 0])
+            .extend(std::iter::repeat_n(1u16, n as usize - 1))
+            .push(last)
+            .to_vec()
+    }
+
+    #[test]
+    fn lookup_closure_charges_shared_rules() {
+        let closure = |format, n: u16, last| {
+            let glyphs: IntSet<GlyphId> = (0..n as u32).map(GlyphId::new).collect();
+            let bytes = shared_rule_context_lookup_list(format, n, last);
+            let list = super::super::LookupList::read(FontData::new(&bytes));
+            let list = SubstitutionLookupList::from(list.unwrap());
+            let lookup_list = LayoutLookupList::Gsub(&list);
+            let mut c = LookupClosureCtx::new(&glyphs, &lookup_list, max_ops(bytes.len()));
+            let lookup = list.lookups().get(0).unwrap();
+            let res = lookup.closure_lookups(&mut c, 0);
+            (res, !c.inactive_lookups().contains(0))
+        };
+        for format in [1, 2] {
+            // Checking 8 x 8 rules of 9 fits: the lookup is kept unless the
+            // rule's last glyph or class isn't in the glyph set.
+            assert_eq!(closure(format, 8, 1), (Ok(()), true), "format {format}");
+            assert_eq!(closure(format, 8, 8), (Ok(()), false), "format {format}");
+            // 200 x 200 rules of 201 exceed the budget, both when the rule
+            // intersects (in the closure) and when it doesn't (in the
+            // intersection check).
+            assert_eq!(
+                closure(format, 200, 1).0,
+                Err(MAX_OPS_EXCEEDED),
+                "format {format}"
+            );
+            assert_eq!(
+                closure(format, 200, 200).0,
+                Err(MAX_OPS_EXCEEDED),
+                "format {format}"
+            );
+        }
+    }
 }
