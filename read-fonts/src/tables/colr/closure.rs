@@ -1,7 +1,12 @@
 //! computing closure for the colr table
-use font_types::GlyphId;
+use font_types::{FixedSize, GlyphId};
 
-use crate::{collections::IntSet, tables::variations::NO_VARIATION_INDEX, ResolveOffset};
+use crate::{
+    collections::IntSet,
+    limits::{max_ops, MAX_OPS_EXCEEDED},
+    tables::variations::NO_VARIATION_INDEX,
+    ReadError, ResolveOffset,
+};
 
 use super::{
     BaseGlyph, Clip, ClipBox, ClipBoxFormat2, ClipList, ColorLine, ColorStop, Colr, Layer, Paint,
@@ -28,16 +33,21 @@ impl Colr<'_> {
         });
     }
 
-    /// Collect the transitive closure of v1 glyphs,layer/paletted indices and variation/delta set indices for COLRv1
+    /// Collect the transitive closure of v1 glyphs, layer/palette indices and
+    /// variation/delta set indices for COLRv1.
+    ///
+    /// Returns [`MAX_OPS_EXCEEDED`] if the color stops visited across gradients
+    /// exceed the table's [`max_ops`] byte budget, matching HarfBuzz's `COLR`
+    /// sanitizer limit.
     pub fn v1_closure(
         &self,
         glyph_set: &mut IntSet<GlyphId>,
         layer_indices: &mut IntSet<u32>,
         palette_indices: &mut IntSet<u16>,
         variation_indices: &mut IntSet<u32>,
-    ) {
+    ) -> Result<(), ReadError> {
         if self.version() < 1 {
-            return;
+            return Ok(());
         }
 
         let mut c =
@@ -55,6 +65,9 @@ impl Colr<'_> {
                     }
                     if let Ok(paint) = record.paint(offset_data) {
                         c.dispatch(&paint);
+                        if c.ops_left == 0 {
+                            break;
+                        }
                     }
                 }
             } else {
@@ -73,8 +86,14 @@ impl Colr<'_> {
                     }
                     if let Ok(paint) = record.paint(offset_data) {
                         c.dispatch(&paint);
+                        if c.ops_left == 0 {
+                            break;
+                        }
                     }
                 }
+            }
+            if c.ops_left == 0 {
+                return Err(MAX_OPS_EXCEEDED);
             }
             glyph_set.union(&c.glyph_set);
         }
@@ -85,6 +104,7 @@ impl Colr<'_> {
                 clip_record.v1_closure(&mut c, &clip_list);
             }
         }
+        Ok(())
     }
 
     /// Collect the transitive closure of V0 glyphs needed for all of the input glyphs set
@@ -168,6 +188,7 @@ struct Colrv1ClosureContext<'a> {
     variation_indices: &'a mut IntSet<u32>,
     colr: &'a Colr<'a>,
     nesting_level_left: u8,
+    ops_left: usize,
     visited_paints: IntSet<u32>,
     colr_head: usize,
 }
@@ -179,7 +200,8 @@ impl<'a> Colrv1ClosureContext<'a> {
         variation_indices: &'a mut IntSet<u32>,
         colr: &'a Colr,
     ) -> Self {
-        let colr_head = colr.offset_data().as_bytes().as_ptr() as usize;
+        let colr_data = colr.offset_data();
+        let colr_head = colr_data.as_bytes().as_ptr() as usize;
         Self {
             glyph_set: IntSet::empty(),
             layer_indices,
@@ -187,13 +209,14 @@ impl<'a> Colrv1ClosureContext<'a> {
             variation_indices,
             colr,
             nesting_level_left: 64,
+            ops_left: max_ops(colr_data.len()),
             visited_paints: IntSet::empty(),
             colr_head,
         }
     }
 
     fn dispatch(&mut self, paint: &Paint) {
-        if self.nesting_level_left == 0 {
+        if self.nesting_level_left == 0 || self.ops_left == 0 {
             return;
         }
 
@@ -203,6 +226,24 @@ impl<'a> Colrv1ClosureContext<'a> {
         self.nesting_level_left -= 1;
         paint.v1_closure(self);
         self.nesting_level_left += 1;
+    }
+
+    /// Charge `bytes` of color stop data against the walk budget, matching
+    /// HarfBuzz's `COLR` sanitizer limit (`check_range` on `ColorLine::stops`).
+    ///
+    /// ref: <https://github.com/harfbuzz/harfbuzz/blob/4c4ae97002cc46fff10ff40d6b7e0d1d967200dd/src/OT/Color/COLR/COLR.hh#L622-L627>
+    /// ref: <https://github.com/harfbuzz/harfbuzz/blob/4c4ae97002cc46fff10ff40d6b7e0d1d967200dd/src/hb-sanitize.hh#L272-L278>
+    fn charge_ops(&mut self, bytes: usize) -> bool {
+        match self.ops_left.checked_sub(bytes) {
+            Some(rem) if rem > 0 => {
+                self.ops_left = rem;
+                true
+            }
+            _ => {
+                self.ops_left = 0;
+                false
+            }
+        }
     }
 
     fn paint_visited(&mut self, paint: &Paint) -> bool {
@@ -254,7 +295,11 @@ impl VarColorStop {
 
 impl ColorLine<'_> {
     fn v1_closure(&self, c: &mut Colrv1ClosureContext) {
-        for colorstop in self.color_stops() {
+        let stops = self.color_stops();
+        if !c.charge_ops(stops.len().saturating_mul(ColorStop::RAW_BYTE_LEN)) {
+            return;
+        }
+        for colorstop in stops {
             colorstop.v1_closure(c);
         }
     }
@@ -262,7 +307,11 @@ impl ColorLine<'_> {
 
 impl VarColorLine<'_> {
     fn v1_closure(&self, c: &mut Colrv1ClosureContext) {
-        for var_colorstop in self.color_stops() {
+        let stops = self.color_stops();
+        if !c.charge_ops(stops.len().saturating_mul(VarColorStop::RAW_BYTE_LEN)) {
+            return;
+        }
+        for var_colorstop in stops {
             var_colorstop.v1_closure(c);
         }
     }
@@ -328,6 +377,9 @@ impl PaintColrLayers<'_> {
         let offset_data = layer_list.offset_data();
         let paint_offsets = layer_list.paint_offsets();
         for layer_index in first_layer_index..=last_layer_index {
+            if c.ops_left == 0 {
+                break;
+            }
             let Some(paint_offset) = paint_offsets.get(layer_index as usize) else {
                 break;
             };
@@ -679,7 +731,8 @@ mod tests {
         let mut layers = IntSet::empty();
         let mut palettes = IntSet::empty();
         let mut variations = IntSet::empty();
-        colr.v1_closure(&mut glyphs, &mut layers, &mut palettes, &mut variations);
+        colr.v1_closure(&mut glyphs, &mut layers, &mut palettes, &mut variations)
+            .unwrap();
         assert_eq!(
             glyphs.iter().collect::<Vec<_>>(),
             [GlyphId::new(42), GlyphId::new(0x123456)]
@@ -787,7 +840,8 @@ mod tests {
             &mut layer_indices,
             &mut palette_indices,
             &mut variation_indices,
-        );
+        )
+        .unwrap();
 
         assert_eq!(glyph_set.len(), 6);
         assert!(glyph_set.contains(GlyphId::new(6)));
@@ -828,7 +882,8 @@ mod tests {
             &mut layer_indices,
             &mut palette_indices,
             &mut variation_indices,
-        );
+        )
+        .unwrap();
 
         assert_eq!(glyph_set.len(), 2);
         assert!(glyph_set.contains(GlyphId::new(3)));
@@ -847,6 +902,102 @@ mod tests {
         assert!(variation_indices.contains(54));
         assert!(variation_indices.contains(55));
         assert!(variation_indices.contains(56));
+    }
+
+    #[test]
+    fn test_colr_v1_closure_color_stops_budget() {
+        use font_test_data::bebuffer::BeBuffer;
+        use font_types::Uint24;
+
+        fn build_shared_gradient_colr(num_grads: u8, num_stops: u16, var: bool) -> Vec<u8> {
+            let num_layers = num_grads as u32 + 1;
+            let grad_size: u32 = if var { 16 } else { 12 };
+            let paints_off = 4 + 4 * num_layers;
+            let sentinel_off = paints_off + num_grads as u32 * grad_size;
+            let color_line_off = sentinel_off + 5;
+
+            let mut buf = BeBuffer::new()
+                // header: version 1, no v0 records, BaseGlyphList at 34, LayerList at 50
+                .extend([1u16, 0])
+                .extend([0u32, 0])
+                .push(0u16)
+                .extend([34u32, 50, 0, 0, 0])
+                // BaseGlyphList: glyph 1 -> PaintColrLayers of all layers
+                .push(1u32)
+                .push(1u16)
+                .push(10u32)
+                .extend([1u8, num_layers as u8])
+                .push(0u32)
+                // LayerList offsets
+                .push(num_layers);
+            for i in 0..num_grads as u32 {
+                buf = buf.push(paints_off + i * grad_size);
+            }
+            buf = buf.push(sentinel_off);
+            for i in 0..num_grads as u32 {
+                let rel_off = color_line_off - (paints_off + i * grad_size);
+                buf = buf
+                    .push(if var { 9u8 } else { 8u8 })
+                    .push(Uint24::new(rel_off))
+                    .extend([0i16; 4]);
+                if var {
+                    buf = buf.push(NO_VARIATION_INDEX);
+                }
+            }
+            // Sentinel PaintSolid (palette 99) after all gradients
+            buf = buf.push(2u8).push(99u16).push(0i16);
+            // Shared ColorLine / VarColorLine
+            buf = buf.push(0u8).push(num_stops);
+            for _ in 0..num_stops {
+                buf = buf.extend([0u16, 5, 0]);
+                if var {
+                    buf = buf.push(100u32);
+                }
+            }
+            buf.to_vec()
+        }
+
+        for var in [false, true] {
+            // Within budget: all gradients and the trailing sentinel PaintSolid are visited.
+            let within = build_shared_gradient_colr(10, 100, var);
+            let colr = Colr::read(FontData::new(&within)).unwrap();
+            let mut glyphs = IntSet::from([GlyphId::new(1)]);
+            let mut layers = IntSet::empty();
+            let mut palettes = IntSet::empty();
+            let mut variations = IntSet::empty();
+            assert_eq!(
+                colr.v1_closure(&mut glyphs, &mut layers, &mut palettes, &mut variations),
+                Ok(())
+            );
+            assert_eq!(layers.len(), 11);
+            assert!(palettes.contains(5));
+            assert!(palettes.contains(99));
+            if var {
+                assert!(variations.contains(100));
+                assert!(variations.contains(101));
+            }
+
+            // Over budget: stops early and returns MAX_OPS_EXCEEDED.
+            let over = build_shared_gradient_colr(200, 2000, var);
+            let stop_bytes = if var {
+                VarColorStop::RAW_BYTE_LEN
+            } else {
+                ColorStop::RAW_BYTE_LEN
+            };
+            assert!(200 * 2000 * stop_bytes > max_ops(over.len()));
+            let colr = Colr::read(FontData::new(&over)).unwrap();
+            let mut glyphs = IntSet::from([GlyphId::new(1)]);
+            let mut layers = IntSet::empty();
+            let mut palettes = IntSet::empty();
+            let mut variations = IntSet::empty();
+            assert_eq!(
+                colr.v1_closure(&mut glyphs, &mut layers, &mut palettes, &mut variations),
+                Err(MAX_OPS_EXCEEDED)
+            );
+            assert!(palettes.contains(5));
+            assert!(!palettes.contains(99));
+            assert!(layers.len() < 201);
+        }
     }
 
     #[test]
