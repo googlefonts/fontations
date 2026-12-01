@@ -523,6 +523,15 @@ impl<T> IntSet<T> {
         IntSet(Membership::Exclusive(U32Set::empty()), PhantomData::<T>)
     }
 
+    /// Returns the number of pages this set stores, which is what its size in
+    /// memory depends on.
+    #[cfg(feature = "std")]
+    pub(crate) fn num_pages(&self) -> usize {
+        match &self.0 {
+            Membership::Inclusive(s) | Membership::Exclusive(s) => s.num_pages(),
+        }
+    }
+
     /// Returns true if this set is inverted (has exclusive membership).
     pub fn is_inverted(&self) -> bool {
         match &self.0 {

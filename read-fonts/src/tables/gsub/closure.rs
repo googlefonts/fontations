@@ -61,6 +61,29 @@ mod ctx {
     #[cfg(feature = "std")]
     use crate::limits::{MAX_LAYOUT_CLOSURE_OPS, MAX_LOOKUP_VISIT_COUNT, MAX_RECURSION_DEPTH};
 
+    /// The most [`IntSet`] pages (512 glyph ids each, 80 bytes with its page
+    /// map entry) the closure keeps to remember which glyphs each lookup was
+    /// visited with: about 20 MB, or 2048 lookups visited with 65536 glyphs
+    /// each.
+    ///
+    /// Past this, visits are no longer remembered. That only costs repeated
+    /// visits, which [`MAX_LOOKUP_VISIT_COUNT`] and [`MAX_LAYOUT_CLOSURE_OPS`]
+    /// bound.
+    pub(super) const MAX_DONE_LOOKUPS_PAGES: usize = 1 << 18;
+
+    #[derive(Default)]
+    struct DoneLookup {
+        /// `self.glyphs.len()` when this entry was last reset.
+        glyph_count: u64,
+        /// Whether this lookup was visited with all glyphs currently in
+        /// `self.glyphs` (recorded without copying `self.glyphs`).
+        all_closure: bool,
+        /// Extra glyphs visited beyond `self.glyphs` when `all_closure` is set
+        /// (pending outputs from a revisited sequence index), or all visited
+        /// glyphs when `all_closure` is false.
+        glyphs: IntSet<GlyphId>,
+    }
+
     /// Charges `cost` records to `budget`; false once the budget is spent.
     ///
     /// A function of the budget alone, so that it can be charged while other
@@ -80,7 +103,9 @@ mod ctx {
         num_glyphs: Option<u32>,
         lookup_count: u16,
         nesting_level_left: usize,
-        done_lookups_glyphs: HashMap<u16, (u64, IntSet<GlyphId>)>,
+        done_lookups_glyphs: HashMap<u16, DoneLookup>,
+        /// The number of pages held by the sets in `done_lookups_glyphs`.
+        done_lookups_pages: usize,
         /// What is left of [`MAX_LAYOUT_CLOSURE_OPS`]; negative once it is spent.
         ///
         /// The visit count does not bound the work: a visit can walk many times
@@ -117,6 +142,7 @@ mod ctx {
                 lookup_count: 0,
                 nesting_level_left: MAX_RECURSION_DEPTH,
                 done_lookups_glyphs: Default::default(),
+                done_lookups_pages: 0,
                 budget: MAX_LAYOUT_CLOSURE_OPS,
                 sanitize_ops_left: max_ops,
                 entered_lookups: IntSet::empty(),
@@ -254,24 +280,81 @@ mod ctx {
 
         // Return true if we have visited this lookup with current set of glyphs
         pub(super) fn is_lookup_done(&mut self, lookup_index: u16) -> bool {
-            let cur_active_glyphs = self.active_glyphs_stack.last().unwrap_or(self.glyphs);
+            let entry = self.done_lookups_glyphs.entry(lookup_index).or_default();
 
-            let (count, covered) = self
-                .done_lookups_glyphs
-                .entry(lookup_index)
-                .or_insert((0, IntSet::empty()));
-
-            if *count != self.glyphs.len() {
-                *count = self.glyphs.len();
-                covered.clear();
+            if entry.glyph_count != self.glyphs.len() {
+                entry.glyph_count = self.glyphs.len();
+                entry.all_closure = false;
+                // Free the pages instead of keeping them for reuse.
+                self.done_lookups_pages -= entry.glyphs.num_pages();
+                entry.glyphs = IntSet::empty();
             }
 
-            if cur_active_glyphs.is_subset(covered) {
+            let Some(cur_active_glyphs) = self.active_glyphs_stack.last() else {
+                // Top-level visit with all glyphs of `self.glyphs`: record
+                // that without copying `self.glyphs`.
+                let done = entry.all_closure || self.glyphs.is_subset(&entry.glyphs);
+                if !entry.all_closure {
+                    self.done_lookups_pages -= entry.glyphs.num_pages();
+                    entry.glyphs = IntSet::empty();
+                    entry.all_closure = true;
+                }
+                return done;
+            };
+
+            if entry.all_closure {
+                // Active glyphs are drawn from `self.glyphs`, plus `self.output`
+                // when a contextual rule revisits a sequence index before flush.
+                if self.output.is_empty() || cur_active_glyphs.is_subset(self.glyphs) {
+                    return true;
+                }
+                let mut extra = if !cur_active_glyphs.is_inverted()
+                    && cur_active_glyphs.num_pages() < self.output.num_pages()
+                {
+                    cur_active_glyphs.clone()
+                } else {
+                    let mut extra = self.output.clone();
+                    extra.intersect(cur_active_glyphs);
+                    extra
+                };
+                extra.subtract(self.glyphs);
+                if extra.is_subset(&entry.glyphs) {
+                    return true;
+                }
+                let covered_pages = entry.glyphs.num_pages();
+                if self.done_lookups_pages.saturating_add(extra.num_pages())
+                    > MAX_DONE_LOOKUPS_PAGES
+                {
+                    return false;
+                }
+                entry.glyphs.union(&extra);
+                self.done_lookups_pages =
+                    self.done_lookups_pages - covered_pages + entry.glyphs.num_pages();
+                return false;
+            }
+
+            if cur_active_glyphs.is_subset(&entry.glyphs) {
                 return true;
             }
 
-            covered.union(cur_active_glyphs);
+            let covered_pages = entry.glyphs.num_pages();
+            if self
+                .done_lookups_pages
+                .saturating_add(cur_active_glyphs.num_pages())
+                > MAX_DONE_LOOKUPS_PAGES
+            {
+                // Too much is remembered already; this visit isn't.
+                return false;
+            }
+            entry.glyphs.union(cur_active_glyphs);
+            self.done_lookups_pages =
+                self.done_lookups_pages - covered_pages + entry.glyphs.num_pages();
             false
+        }
+
+        #[cfg(test)]
+        pub(super) fn done_lookups_pages(&self) -> usize {
+            self.done_lookups_pages
         }
 
         pub(super) fn glyphs(&self) -> &IntSet<GlyphId> {
@@ -2351,5 +2434,87 @@ mod tests {
         assert_eq!(closure(50), Ok(IntSet::empty()));
         // 100 visits are not within 64 times 2242 bytes
         assert_eq!(closure(100), Err(MAX_OPS_EXCEEDED));
+    }
+
+    /// The closure remembers which glyphs each lookup was visited with without
+    /// copying the closure, and in a bounded number of pages, while still
+    /// revisiting a top-level lookup when pending outputs extend active glyphs.
+    #[test]
+    fn closure_done_lookups_memory_is_bounded() {
+        // a lookup list of `count` empty lookups
+        let count = 3000u16;
+        let mut list = BeBuffer::new().push(count);
+        for i in 0..count {
+            list = list.push(2 + 2 * count + 6 * i);
+        }
+        for _ in 0..count {
+            list = list.extend([1u16, 0, 0]);
+        }
+        let bytes = list.to_vec();
+        let list = crate::tables::layout::LookupList::read(crate::FontData::new(&bytes));
+        let list = SubstitutionLookupList::from(list.unwrap());
+        let lookups = list.lookups();
+        let all_glyphs: IntSet<GlyphId> = (0..65536u32).map(GlyphId::new).collect();
+
+        // Visits with all glyphs of the closure keep no pages...
+        let mut glyphs = all_glyphs.clone();
+        let mut ctx = ClosureCtx::new(&mut glyphs, None, bytes.len());
+        for i in 0..count {
+            let lookup = lookups.get(i as usize).unwrap();
+            lookup.closure_glyphs(&mut ctx, &list, i).unwrap();
+        }
+        assert_eq!(ctx.done_lookups_pages(), 0);
+        // ...and cover any later nested visit drawn from the closure...
+        ctx.push_cur_active_glyphs(IntSet::from([GlyphId::new(5)]));
+        assert!(ctx.is_lookup_done(0));
+        ctx.pop_cur_done_glyphs();
+
+        // ...but do not suppress a revisit that includes a pending output glyph
+        // added before flush (while `ctx.glyphs().len()` has not changed).
+        let pending = GlyphId::new(65536);
+        ctx.add(pending);
+        let active = ctx.active_glyphs_with_output().unwrap();
+        ctx.push_cur_active_glyphs(active.clone());
+        assert!(!ctx.is_lookup_done(0));
+        // Only the pending-output delta page is stored, not the full closure.
+        assert_eq!(ctx.done_lookups_pages(), 1);
+        // A second revisit with the same pending output is deduplicated.
+        assert!(ctx.is_lookup_done(0));
+        ctx.pop_cur_done_glyphs();
+
+        // When `output` spans more pages than `cur_active_glyphs`, only the
+        // active set is cloned and recorded.
+        for page in 1..8u32 {
+            ctx.add(GlyphId::new(65536 + page * 512));
+        }
+        let pending2 = GlyphId::new(65536 + 512);
+        ctx.push_cur_active_glyphs(IntSet::from([pending2]));
+        assert!(!ctx.is_lookup_done(1));
+        assert_eq!(ctx.done_lookups_pages(), 2);
+        assert!(ctx.is_lookup_done(1));
+        ctx.pop_cur_done_glyphs();
+        // A mix of already-closed and already-visited pending glyphs is also done.
+        ctx.push_cur_active_glyphs(IntSet::from([GlyphId::new(5), pending2]));
+        assert!(ctx.is_lookup_done(1));
+        ctx.pop_cur_done_glyphs();
+
+        // Flushing grows `glyphs`, and the next visits free the stale pages.
+        ctx.flush();
+        assert!(!ctx.is_lookup_done(0));
+        assert!(!ctx.is_lookup_done(1));
+        assert_eq!(ctx.done_lookups_pages(), 0);
+
+        // Visits with sets of their own are remembered up to a limit.
+        let mut glyphs = all_glyphs.clone();
+        let mut ctx = ClosureCtx::new(&mut glyphs, None, bytes.len());
+        for i in 0..count {
+            ctx.push_cur_active_glyphs(all_glyphs.clone());
+            assert!(!ctx.is_lookup_done(i));
+            ctx.pop_cur_done_glyphs();
+        }
+        assert!(ctx.done_lookups_pages() > 0);
+        assert!(ctx.done_lookups_pages() <= ctx::MAX_DONE_LOOKUPS_PAGES);
+        ctx.push_cur_active_glyphs(all_glyphs.clone());
+        assert!(ctx.is_lookup_done(0));
     }
 }
