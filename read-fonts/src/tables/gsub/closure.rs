@@ -46,11 +46,10 @@ use crate::tables::layout::charge_records;
 // we put ClosureCtx in its own module to enforce visibility rules;
 // specifically we don't want cur_glyphs to be reachable directly
 mod ctx {
-    use std::collections::HashMap;
     use types::GlyphId;
 
     use crate::{
-        collections::IntSet,
+        collections::{FastHashMap, IntSet},
         tables::gsub::{SubstitutionLookup, SubstitutionLookupList},
     };
 
@@ -103,7 +102,7 @@ mod ctx {
         num_glyphs: Option<u32>,
         lookup_count: u16,
         nesting_level_left: usize,
-        done_lookups_glyphs: HashMap<u16, DoneLookup>,
+        done_lookups_glyphs: FastHashMap<u16, DoneLookup>,
         /// The number of pages held by the sets in `done_lookups_glyphs`.
         done_lookups_pages: usize,
         /// What is left of [`MAX_LAYOUT_CLOSURE_OPS`]; negative once it is spent.
