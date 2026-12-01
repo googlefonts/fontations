@@ -19,6 +19,12 @@ members = [
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/googlefonts/fontations"
+# note: keep MSRV at or below the lowest version supported by key downstream
+# consumers, and update check-msrv in .github/workflows/rust.yml if changed.
+# Servo (rust-version): https://github.com/servo/servo/blob/main/Cargo.toml
+# Skia (rust.toolchain): https://skia.googlesource.com/skia/+/refs/heads/main/MODULE.bazel
+# Chromium (RUST_REVISION; usually ahead of Skia): https://chromium.googlesource.com/chromium/src/+/refs/heads/main/tools/rust/update_rust.py
+# HarfRust (rust-version; tracks our MSRV): https://github.com/harfbuzz/harfrust/blob/main/Cargo.toml
 rust-version = "1.85"
 
 [workspace.dependencies]
