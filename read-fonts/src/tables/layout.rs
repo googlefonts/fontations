@@ -784,10 +784,7 @@ impl<'a> ClassDefFormat1<'a> {
 
             let last = glyphs.last().unwrap().to_u32();
             if last > end_glyph {
-                out.insert_range_from(
-                    glyphs,
-                    GlyphId::from(end_glyph + 1)..=GlyphId::from(last),
-                );
+                out.insert_range_from(glyphs, GlyphId::from(end_glyph + 1)..=GlyphId::from(last));
             }
             return out;
         }
@@ -1061,17 +1058,11 @@ impl ClassDefFormat3<'_> {
         if class == 0 {
             let first = glyphs.first().unwrap().to_u32();
             if first < start_glyph {
-                out.insert_range_from(
-                    glyphs,
-                    GlyphId::new(first)..=GlyphId::new(start_glyph - 1),
-                );
+                out.insert_range_from(glyphs, GlyphId::new(first)..=GlyphId::new(start_glyph - 1));
             }
             let last = glyphs.last().unwrap().to_u32();
             if last > end_glyph {
-                out.insert_range_from(
-                    glyphs,
-                    GlyphId::new(end_glyph + 1)..=GlyphId::new(last),
-                );
+                out.insert_range_from(glyphs, GlyphId::new(end_glyph + 1)..=GlyphId::new(last));
             }
         }
         let range_len = (end_glyph - start_glyph + 1) as usize;
@@ -1259,10 +1250,7 @@ fn intersected_range_class_glyphs<R: ClassRange>(
                 break;
             }
             if start < range_start {
-                out.insert_range_from(
-                    glyphs,
-                    GlyphId::new(start)..=GlyphId::new(range_start - 1),
-                );
+                out.insert_range_from(glyphs, GlyphId::new(start)..=GlyphId::new(range_start - 1));
             }
             if range_end >= last {
                 return out;
@@ -1685,9 +1673,7 @@ mod tests {
         // Ranges 5..=9, 30..=39, a reversed range 50..=45 (which covers just
         // glyph 50), 46..=60, and 20..=25 (which starts before the previous
         // range ends and so stops the walk).
-        let words: [u16; 17] = [
-            2, 5, 5, 9, 0, 30, 39, 5, 50, 45, 15, 46, 60, 16, 20, 25, 31,
-        ];
+        let words: [u16; 17] = [2, 5, 5, 9, 0, 30, 39, 5, 50, 45, 15, 46, 60, 16, 20, 25, 31];
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
         let coverage = CoverageFormat2::read(FontData::new(&bytes)).unwrap();
         let intersect = |glyphs: &[u32]| {
