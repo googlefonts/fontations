@@ -209,8 +209,14 @@ fn visit_ligatures<'a>(
             .as_deref_mut()
             .is_some_and(|budget| !spend_budget(budget, cost))
     };
-    if spent(coverage.record_count() as u64 + if by_glyph { glyphs.len() } else { set_count as u64 })
-    {
+    if spent(
+        coverage.record_count() as u64
+            + if by_glyph {
+                glyphs.len()
+            } else {
+                set_count as u64
+            },
+    ) {
         return Ok(true);
     }
     // Each ligature set that is reached is charged its ligatures, and each of
