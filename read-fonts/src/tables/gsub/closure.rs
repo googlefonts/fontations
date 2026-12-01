@@ -977,12 +977,15 @@ impl GlyphClosure for LigatureSubstFormat1<'_> {
         let mut unlimited = usize::MAX;
         // Each ligature set that is reached is charged its ligatures, and each
         // of those its components.
-        if self.ligature_set_count() as u64 > glyph_set.len() {
+        // Only the first ligature_set_count coverage indices have a set.
+        let set_count = ligs.len();
+        if set_count as u64 > glyph_set.len() {
             spend!(ctx, glyph_set.len());
             for idx in glyph_set
                 .iter()
                 .filter_map(|g| coverage.get(g))
                 .map(|idx| idx as usize)
+                .filter(|&idx| idx < set_count)
             {
                 let lig_set = match ligs.get(idx) {
                     Err(ReadError::NullOffset) => continue,
@@ -1000,9 +1003,10 @@ impl GlyphClosure for LigatureSubstFormat1<'_> {
                 }
             }
         } else {
-            spend!(ctx, self.ligature_set_count());
+            spend!(ctx, set_count);
             for idx in coverage
                 .iter()
+                .take(set_count)
                 .enumerate()
                 .filter(|&(_idx, g)| glyph_set.contains(g))
                 .map(|(idx, _)| idx)
@@ -1064,17 +1068,14 @@ impl GlyphClosure for ReverseChainSingleSubstFormat1<'_> {
                 ctx.output.insert(GlyphId::from(g.get()));
             }
         } else {
-            for i in coverage
-                .iter()
-                .enumerate()
-                .filter(|&(_idx, g)| glyph_set.contains(g))
-                .map(|(idx, _)| idx)
-            {
-                let Some(g) = sub_glyphs.get(i) else {
-                    continue;
-                };
-                ctx.output.insert(GlyphId::from(g.get()));
-            }
+            // Only the first glyph_count coverage indices have a substitute.
+            ctx.output.extend(
+                coverage
+                    .iter()
+                    .zip(sub_glyphs)
+                    .filter(|&(g, _)| glyph_set.contains(g))
+                    .map(|(_, &g)| GlyphId::from(g.get())),
+            );
         }
 
         Ok(())

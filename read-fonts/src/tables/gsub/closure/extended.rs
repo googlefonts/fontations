@@ -201,14 +201,16 @@ fn visit_ligatures<'a>(
     }
     let coverage = table.coverage()?;
     let sets = table.ligature_sets();
-    let set_count = u64::from(table.ligature_set_count().to_u32());
-    let by_glyph = set_count > glyphs.len() * coverage.cost() as u64;
+    // Only the first ligature_set_count coverage indices have a set.
+    let set_count = sets.len();
+    let by_glyph = set_count as u64 > glyphs.len() * coverage.cost() as u64;
     let mut spent = |cost: u64| {
         budget
             .as_deref_mut()
             .is_some_and(|budget| !spend_budget(budget, cost))
     };
-    if spent(coverage.record_count() as u64 + if by_glyph { glyphs.len() } else { set_count }) {
+    if spent(coverage.record_count() as u64 + if by_glyph { glyphs.len() } else { set_count as u64 })
+    {
         return Ok(true);
     }
     // Each ligature set that is reached is charged its ligatures, and each of
@@ -232,13 +234,18 @@ fn visit_ligatures<'a>(
         Ok(false)
     };
     if by_glyph {
-        for index in glyphs.iter().filter_map(|gid| coverage.get(gid)) {
-            if visit_set(index as usize)? {
+        for index in glyphs
+            .iter()
+            .filter_map(|gid| coverage.get(gid))
+            .map(|index| index as usize)
+            .filter(|&index| index < set_count)
+        {
+            if visit_set(index)? {
                 return Ok(true);
             }
         }
     } else {
-        for (index, gid) in coverage.iter().enumerate() {
+        for (index, gid) in coverage.iter().take(set_count).enumerate() {
             if glyphs.contains(gid) && visit_set(index)? {
                 return Ok(true);
             }
@@ -712,6 +719,48 @@ mod tests {
             .push(Uint24::new(1))
             .extend([0, 65536, 0].map(Uint24::new));
         assert_eq!(close_lookup(8, &subtable, &[65536]), [65536, 70000]);
+    }
+
+    /// Closes a lookup of `kind` over glyphs 1 and 2, where glyph 1 is at
+    /// coverage index 0 and glyph 2 at index 1, past the subtable's array.
+    fn close_past_array(kind: u16, subtable: &[u8]) -> Result<Vec<u32>, ReadError> {
+        let bytes = gsub_with_lookup(kind, subtable);
+        let gsub = Gsub::read(FontData::new(&bytes)).unwrap();
+        let mut glyphs = [1, 2].map(GlyphId::new).into_iter().collect();
+        gsub.closure_glyphs(&[0].into_iter().collect(), &mut glyphs)?;
+        Ok(glyphs.iter().map(GlyphId::to_u32).collect())
+    }
+
+    /// Walks of a Coverage stop at the end of the array its indices index
+    /// into, as the per-glyph lookups skip indices past it.
+    #[test]
+    fn closure_coverage_walks_stop_at_the_array() {
+        // LigatureSubstFormat1: one set holding glyph 500 with no components
+        let format1 = BeBuffer::new()
+            .extend([1u16, 16, 1, 8])
+            .extend([1u16, 4])
+            .extend([500u16, 1])
+            .extend([2u16, 2, 1, 1, 0, 2, 2, 1]);
+        // LigatureSubstFormat2: the same with 24-bit tables
+        let format2 = BeBuffer::new()
+            .push(2u16)
+            .push(22u32)
+            .extend([1, 12].map(Uint24::new))
+            .push(1u16)
+            .push(Uint24::new(5))
+            .push(GlyphId24::new(500))
+            .push(1u16)
+            .push(4u16)
+            .push(Uint24::new(2))
+            .extend([1, 1, 0, 2, 2, 1].map(Uint24::new));
+        for subtable in [format1.to_vec(), format2.to_vec()] {
+            assert_eq!(close_past_array(4, &subtable).unwrap(), [1, 2, 500]);
+        }
+        // ReverseChainSingleSubstFormat1: one substitute, glyph 500
+        let reverse = BeBuffer::new()
+            .extend([1u16, 12, 0, 0, 1, 500])
+            .extend([2u16, 2, 1, 1, 0, 2, 2, 1]);
+        assert_eq!(close_past_array(8, &reverse).unwrap(), [1, 2, 500]);
     }
 
     #[test]
