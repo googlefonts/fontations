@@ -712,7 +712,7 @@ impl<'a> ClassDefFormat1<'a> {
 
     /// Returns class values for the intersected glyphs of this table and input 'glyphs' set.
     #[cfg(feature = "std")]
-    fn intersect_classes(&self, glyphs: &IntSet<GlyphId>) -> IntSet<u16> {
+    fn intersect_classes(&self, glyphs: &IntSet<GlyphId>) -> IntSet<u32> {
         let mut out = IntSet::empty();
         if glyphs.is_empty() {
             return out;
@@ -735,7 +735,7 @@ impl<'a> ClassDefFormat1<'a> {
             let Some(start_glyph_class) = class_values.first() else {
                 return out;
             };
-            out.insert(start_glyph_class.get());
+            out.insert(u32::from(start_glyph_class.get()));
         }
 
         for g in glyphs.iter_after(GlyphId::from(start_glyph)) {
@@ -748,7 +748,7 @@ impl<'a> ClassDefFormat1<'a> {
             let Some(class) = class_values.get(idx as usize) else {
                 break;
             };
-            out.insert(class.get());
+            out.insert(u32::from(class.get()));
         }
         out
     }
@@ -895,7 +895,7 @@ impl<'a> ClassDefFormat2<'a> {
 
     /// Returns class values for the intersected glyphs of this table and input 'glyphs' set.
     #[cfg(feature = "std")]
-    fn intersect_classes(&self, glyphs: &IntSet<GlyphId>) -> IntSet<u16> {
+    fn intersect_classes(&self, glyphs: &IntSet<GlyphId>) -> IntSet<u32> {
         intersect_range_classes(self.class_range_records(), |g| self.get(g), glyphs)
     }
 
@@ -1107,9 +1107,6 @@ impl ClassDefFormat4<'_> {
     #[cfg(feature = "std")]
     fn intersect_classes(&self, glyphs: &IntSet<GlyphId>) -> IntSet<u32> {
         intersect_range_classes(self.class_range_records(), |g| self.get(g) as u16, glyphs)
-            .iter()
-            .map(u32::from)
-            .collect()
     }
 
     #[cfg(feature = "std")]
@@ -1165,7 +1162,7 @@ fn intersect_range_classes<R: ClassRange>(
     records: &[R],
     get: impl Fn(GlyphId) -> u16,
     glyphs: &IntSet<GlyphId>,
-) -> IntSet<u16> {
+) -> IntSet<u32> {
     let mut out = IntSet::empty();
     if glyphs.is_empty() {
         return out;
@@ -1175,7 +1172,7 @@ fn intersect_range_classes<R: ClassRange>(
     let cost = bit_storage(records.len() as u32) as u64;
     if !glyphs.is_inverted() && num_ranges > glyphs.len().saturating_mul(cost) {
         for g in glyphs.iter() {
-            out.insert(get(g));
+            out.insert(u32::from(get(g)));
         }
         return out;
     }
@@ -1207,7 +1204,7 @@ fn intersect_range_classes<R: ClassRange>(
         let start = GlyphId::new(record.start_gid());
         let end = GlyphId::new(record.end_gid());
         if start <= end && glyphs.intersects_range(start..=end) {
-            out.insert(record.class_value());
+            out.insert(u32::from(record.class_value()));
         }
     }
     out
@@ -1374,8 +1371,8 @@ impl ClassDef<'_> {
     #[cfg(feature = "std")]
     pub fn intersect_classes(&self, glyphs: &IntSet<GlyphId>) -> IntSet<u32> {
         match self {
-            Self::Format1(t) => t.intersect_classes(glyphs).iter().map(u32::from).collect(),
-            Self::Format2(t) => t.intersect_classes(glyphs).iter().map(u32::from).collect(),
+            Self::Format1(t) => t.intersect_classes(glyphs),
+            Self::Format2(t) => t.intersect_classes(glyphs),
             Self::Format3(t) => t.intersect_classes(glyphs),
             Self::Format4(t) => t.intersect_classes(glyphs),
         }

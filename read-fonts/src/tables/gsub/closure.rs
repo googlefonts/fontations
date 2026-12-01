@@ -1212,18 +1212,10 @@ impl GlyphClosure for ContextFormat2<'_> {
 
         let mut intersected_class_cache = FastHashMap::default();
         let mut seq_cache = SeqCache::default();
-        // A class definition is walked for every class that is looked up in it
-        // for the first time, which the two caches record.
-        let class_def_records = [
-            Some(&input_class_def),
-            backtrack_class_def.as_ref(),
-            lookahead_class_def.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|class_def| class_def.record_count())
-        .max()
-        .unwrap_or_default();
+        // `intersected_class_glyphs` walks `input_class_def` once per newly
+        // cached class; `seq_cache` walks each ClassDef at most once and
+        // includes its record count in `records_read`.
+        let input_class_records = input_class_def.record_count();
         let mut classes_walked = 0;
         for (i, rule_set) in self
             .rule_sets()
@@ -1236,7 +1228,7 @@ impl GlyphClosure for ContextFormat2<'_> {
             }
 
             // Each rule set that is reached is charged its rules, each of those
-            // the classes its check reads, and a rule that matches its lookup
+            // the records its check reads, and a rule that matches its lookup
             // records.
             let rule_set = rule_set?;
             spend!(ctx, rule_set.rule_count());
@@ -1247,17 +1239,18 @@ impl GlyphClosure for ContextFormat2<'_> {
                 let Some(rule) = rule.transpose()? else {
                     continue;
                 };
-                let (intersects, classes_read) = rule.intersects(
+                let (intersects, records_read) = rule.intersects(
                     ctx.glyphs(),
                     &input_class_def,
                     backtrack_class_def.as_ref(),
                     lookahead_class_def.as_ref(),
                     &mut seq_cache,
                 );
-                let classes = seq_cache.class_count() + intersected_class_cache.len();
+                let classes = intersected_class_cache.len();
                 spend!(
                     ctx,
-                    1 + classes_read + (classes - classes_walked).saturating_mul(class_def_records)
+                    1 + records_read
+                        + (classes - classes_walked).saturating_mul(input_class_records)
                 );
                 classes_walked = classes;
                 if !intersects {
@@ -1317,10 +1310,10 @@ impl GlyphClosure for ContextFormat2<'_> {
                 }
             }
         }
-        let classes = seq_cache.class_count() + intersected_class_cache.len();
+        let classes = intersected_class_cache.len();
         spend!(
             ctx,
-            (classes - classes_walked).saturating_mul(class_def_records)
+            (classes - classes_walked).saturating_mul(input_class_records)
         );
         Ok(())
     }
