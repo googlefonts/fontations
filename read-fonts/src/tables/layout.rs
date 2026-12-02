@@ -345,11 +345,7 @@ impl<'a> CoverageTable<'a> {
                 .glyph_array()
                 .iter()
                 .any(|g| glyphs.contains(GlyphId::from(g.get()))),
-            Self::Format4(t) => t.range_records().iter().any(|r| {
-                glyphs.intersects_range(
-                    GlyphId::from(r.start_glyph_id())..=GlyphId::from(r.end_glyph_id()),
-                )
-            }),
+            Self::Format4(t) => t.intersects(glyphs),
         }
     }
 
@@ -484,13 +480,24 @@ impl CoverageFormat2<'_> {
     /// Returns if this table contains at least one glyph in the 'glyphs' set.
     #[cfg(feature = "std")]
     fn intersects(&self, glyphs: &IntSet<GlyphId>) -> bool {
-        let range_count = self.range_count() as u32;
-        if range_count > (glyphs.len() as u32) * self.cost() {
+        let range_count = self.range_count() as u64;
+        if range_count > glyphs.len().saturating_mul(self.cost() as u64) {
             glyphs.iter().any(|g| self.get(g).is_some())
         } else {
-            self.range_records()
-                .iter()
-                .any(|record| record.intersects(glyphs))
+            let mut last = 0u32;
+            for record in self.range_records() {
+                // break out of loop for overlapping/reversed/broken tables
+                let start = record.start_glyph_id().to_u32();
+                let end = record.end_glyph_id().to_u32();
+                if start < last || end < start {
+                    break;
+                }
+                last = end + 1;
+                if record.intersects(glyphs) {
+                    return true;
+                }
+            }
+            false
         }
     }
 
@@ -594,6 +601,31 @@ impl CoverageFormat4<'_> {
             .to_u32()
             .checked_add(gid.checked_sub(record.start_glyph_id().to_u32())?)
             .filter(|index| *index <= Uint24::MAX.to_u32())
+    }
+
+    /// Returns if this table contains at least one glyph in the 'glyphs' set.
+    #[cfg(feature = "std")]
+    fn intersects(&self, glyphs: &IntSet<GlyphId>) -> bool {
+        let range_count = self.range_count().to_u32() as u64;
+        let cost = bit_storage(self.range_count().to_u32()) as u64;
+        if range_count > glyphs.len().saturating_mul(cost) {
+            glyphs.iter().any(|g| self.get(g).is_some())
+        } else {
+            let mut last = 0u32;
+            for record in self.range_records() {
+                // break out of loop for overlapping/reversed/broken tables
+                let start = record.start_glyph_id().to_u32();
+                let end = record.end_glyph_id().to_u32();
+                if start < last || end < start {
+                    break;
+                }
+                last = end + 1;
+                if glyphs.intersects_range(GlyphId::new(start)..=GlyphId::new(end)) {
+                    return true;
+                }
+            }
+            false
+        }
     }
 
     /// Returns the intersection of this table and input 'glyphs' set.
@@ -2479,6 +2511,8 @@ mod tests {
             .extend([0u16, 5, 0, 5, 0, 0, 0, 2, 0, 10, 12, 0]);
         let cov2 = CoverageTable::read(FontData::new(&cov2)).unwrap();
         assert_eq!(cov2.intersect_set(&glyphs), low);
+        assert!(cov2.intersects(&low));
+        assert!(!cov2.intersects(&high));
 
         // CoverageFormat4: same pattern with 24-bit glyph IDs.
         let mut cov4 = BeBuffer::new().push(4u16).push(Uint24::new(4));
@@ -2490,6 +2524,8 @@ mod tests {
         }
         let cov4 = CoverageTable::read(FontData::new(&cov4)).unwrap();
         assert_eq!(cov4.intersect_set(&glyphs), low);
+        assert!(cov4.intersects(&low));
+        assert!(!cov4.intersects(&high));
 
         // Endpoint-overlapping ranges (0..=2), (2..=5), (10..=12): sharing an
         // endpoint also stops the walk in both Format2 and Format4.
@@ -2498,6 +2534,8 @@ mod tests {
             .extend([0u16, 2, 0, 2, 5, 3, 10, 12, 7]);
         let cov2_touch = CoverageTable::read(FontData::new(&cov2_touch)).unwrap();
         assert_eq!(cov2_touch.intersect_set(&glyphs), low);
+        assert!(cov2_touch.intersects(&low));
+        assert!(!cov2_touch.intersects(&high));
 
         let mut cov4_touch = BeBuffer::new().push(4u16).push(Uint24::new(3));
         for (start, end) in [(0u32, 2), (2, 5), (10, 12)] {
@@ -2508,6 +2546,8 @@ mod tests {
         }
         let cov4_touch = CoverageTable::read(FontData::new(&cov4_touch)).unwrap();
         assert_eq!(cov4_touch.intersect_set(&glyphs), low);
+        assert!(cov4_touch.intersects(&low));
+        assert!(!cov4_touch.intersects(&high));
 
         // ClassDefFormat2 & Format4: (10..=12, class 1) followed by out-of-order
         // (0..=2, class 1); the cursor must stay monotonic so (0..=2) is skipped.
