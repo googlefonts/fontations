@@ -43,9 +43,10 @@ impl Subset for Colr<'_> {
         s: &mut Serializer,
         _builder: &mut FontBuilder,
     ) -> Result<(), SubsetError> {
-        // The variation store has a subtable that can't be read: HarfBuzz fails
-        // to subset a table that its sanitizer rejects. Without an error in the
-        // serializer the table would be dropped as empty, rather than failing.
+        // The v1 closure ran out of ops or the variation store has a subtable
+        // that can't be read: HarfBuzz fails to subset a table that its
+        // sanitizer rejects. Without an error in the serializer the table would
+        // be dropped as empty, rather than failing.
         if plan.layout_ops_exceeded.contains(Colr::TAG) {
             s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR);
             return Err(SubsetError::SubsetTableError(Colr::TAG));
@@ -214,7 +215,13 @@ fn serialize_v0(
                 .collect()
         };
 
-    if retained_record_idxes.is_empty() {
+    // Base glyphs sharing layers each get their own copy in the output.
+    // Drop v0 instead of overflowing the 16-bit numLayerRecords field.
+    // ref: <https://github.com/harfbuzz/harfbuzz/blob/c5dedbef338fd9300a38603b24a6137c397c70ec/src/OT/Color/COLR/COLR.hh#L3001-L3009>
+    let total_layers = retained_record_idxes.iter().try_fold(0u16, |acc, &idx| {
+        acc.checked_add(base_glyph_records[idx].num_layers())
+    });
+    if retained_record_idxes.is_empty() || total_layers.is_none() {
         if subset_to_v0 {
             return Err(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY);
         }
@@ -269,7 +276,9 @@ impl<'a> SubsetTable<'a> for &[BaseGlyph] {
             let record_num_layers = record.num_layers();
             s.embed(record_num_layers)?;
 
-            *num_layers += record_num_layers;
+            *num_layers = num_layers
+                .checked_add(record_num_layers)
+                .ok_or_else(|| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER))?;
         }
         Ok(())
     }
@@ -2088,5 +2097,136 @@ mod test {
         assert!(ret.is_err());
         assert!(!s.in_error());
         s.end_serialize();
+    }
+
+    #[test]
+    fn test_subset_colr_v0_shared_layers_overflow() {
+        use read_fonts::{FontData, FontRead};
+
+        // 256 base glyphs (gids 1..=256) all sharing 256 layers (gid 257, palette 0).
+        // 255 * 256 = 65280 fits in u16; 256 * 256 = 65536 overflows u16.
+        let num_base: u16 = 256;
+        let num_layers: u16 = 256;
+        let layer_off: u32 = 14 + u32::from(num_base) * 6;
+        let mut data = Vec::with_capacity(layer_off as usize + usize::from(num_layers) * 4);
+        data.extend_from_slice(&0u16.to_be_bytes());
+        data.extend_from_slice(&num_base.to_be_bytes());
+        data.extend_from_slice(&14u32.to_be_bytes());
+        data.extend_from_slice(&layer_off.to_be_bytes());
+        data.extend_from_slice(&num_layers.to_be_bytes());
+        for gid in 1..=num_base {
+            data.extend_from_slice(&gid.to_be_bytes());
+            data.extend_from_slice(&0u16.to_be_bytes());
+            data.extend_from_slice(&num_layers.to_be_bytes());
+        }
+        for _ in 0..num_layers {
+            data.extend_from_slice(&257u16.to_be_bytes());
+            data.extend_from_slice(&0u16.to_be_bytes());
+        }
+        let colr = Colr::read(FontData::new(&data)).unwrap();
+        let font = FontRef::new(include_bytes!(
+            "../test-data/fonts/TwemojiMozilla.subset.ttf"
+        ))
+        .unwrap();
+
+        let make_plan = |retained_base: u16| {
+            let mut plan = Plan::default();
+            for gid in 1..=retained_base {
+                plan.glyphset_colred.insert(GlyphId::from(gid));
+                plan.glyph_map
+                    .insert(GlyphId::from(gid), GlyphId::from(gid));
+            }
+            plan.glyphset_colred.insert(GlyphId::from(257_u32));
+            plan.glyph_map
+                .insert(GlyphId::from(257_u32), GlyphId::from(257_u32));
+            plan.colr_palettes.insert(0, 0);
+            plan
+        };
+
+        // 255 base glyphs -> 65280 layers: subsets cleanly.
+        let plan_ok = make_plan(255);
+        let mut builder = FontBuilder::new();
+        let mut s = Serializer::new(300_000).unwrap();
+        assert_eq!(s.start_serialize(), Ok(()));
+        assert!(colr.subset(&plan_ok, &font, &mut s, &mut builder).is_ok());
+        assert!(!s.in_error());
+        s.end_serialize();
+        let out_bytes = s.copy_bytes();
+        let out = Colr::read(FontData::new(&out_bytes)).unwrap();
+        assert_eq!(out.num_base_glyph_records(), 255);
+        assert_eq!(out.num_layer_records(), 255 * 256);
+
+        // 256 base glyphs -> 65536 layers: dropped cleanly as empty (no panic/wrap).
+        let plan_overflow = make_plan(256);
+        let mut builder = FontBuilder::new();
+        let mut s = Serializer::new(300_000).unwrap();
+        assert_eq!(s.start_serialize(), Ok(()));
+        assert!(colr
+            .subset(&plan_overflow, &font, &mut s, &mut builder)
+            .is_err());
+        assert!(!s.in_error());
+        s.end_serialize();
+    }
+
+    #[test]
+    fn test_subset_colr_v1_closure_ops_exceeded() {
+        use crate::{subset_font, SubsetFlags};
+        use font_test_data::bebuffer::BeBuffer;
+        use read_fonts::types::{Tag, Uint24};
+
+        let num_grads: u32 = 200;
+        let num_stops: u16 = 2000;
+        let grad_size: u32 = 12;
+        let paints_off = 4 + 4 * num_grads;
+        let color_line_off = paints_off + num_grads * grad_size;
+
+        let mut colr = BeBuffer::new()
+            // header: version 1, no v0 records, BaseGlyphList at 34, LayerList at 50
+            .extend([1u16, 0])
+            .extend([0u32, 0])
+            .push(0u16)
+            .extend([34u32, 50, 0, 0, 0])
+            // BaseGlyphList: glyph 1 -> PaintColrLayers of all gradients
+            .push(1u32)
+            .push(1u16)
+            .push(10u32)
+            .extend([1u8, num_grads as u8])
+            .push(0u32)
+            // LayerList offsets
+            .push(num_grads);
+        for i in 0..num_grads {
+            colr = colr.push(paints_off + i * grad_size);
+        }
+        for i in 0..num_grads {
+            let rel_off = color_line_off - (paints_off + i * grad_size);
+            colr = colr.push(8u8).push(Uint24::new(rel_off)).extend([0i16; 4]);
+        }
+        colr = colr.push(0u8).push(num_stops);
+        for _ in 0..num_stops {
+            colr = colr.extend([0u16, 0, 0]);
+        }
+
+        let mut builder = FontBuilder::new();
+        builder.add_raw(Tag::new(b"maxp"), vec![0, 0, 0x50, 0, 0, 2]);
+        builder.add_raw(Colr::TAG, colr.to_vec());
+        let bytes = builder.build();
+        let font = FontRef::new(&bytes).unwrap();
+
+        let plan = Plan::new(
+            &IntSet::from([GlyphId::new(1)]),
+            &IntSet::empty(),
+            &font,
+            SubsetFlags::default(),
+            &IntSet::empty(),
+            &IntSet::all(),
+            &IntSet::all(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+        );
+        assert!(plan.layout_ops_exceeded.contains(Colr::TAG));
+        assert!(matches!(
+            subset_font(&font, &plan),
+            Err(SubsetError::SubsetTableError(Colr::TAG))
+        ));
     }
 }

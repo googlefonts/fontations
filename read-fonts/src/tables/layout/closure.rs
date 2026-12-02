@@ -15,7 +15,7 @@ use super::{
     SequenceRule, SequenceRule2, SequenceRuleSet, SequenceRuleSet2, Subtables, Tag,
 };
 use crate::{
-    collections::{FastHashMap, IntSet},
+    collections::IntSet,
     tables::{gpos::PositionLookupList, gsub::SubstitutionLookupList},
     FontRead, MinByteRange,
 };
@@ -863,18 +863,17 @@ pub(crate) enum Format2Rule<'a> {
     Chain(ChainedClassSequenceRule<'a>),
 }
 
+/// Per-ClassDef cache of intersected classes for one context subtable visit.
+///
+/// Each ClassDef is walked at most once on first query via
+/// [`ClassDef::intersect_classes`], so checking rules with many distinct
+/// classes does not rescan the ClassDef per class.
+/// ref: <https://github.com/harfbuzz/harfbuzz/blob/8b0e9da51ff50fc9bb632121ac0004f73a6a3eea/src/hb-ot-layout-gsubgpos.hh#L1659-L1664>
 #[derive(Default)]
 pub(crate) struct SeqCache {
-    input: FastHashMap<u16, bool>,
-    backtrack: FastHashMap<u16, bool>,
-    lookahead: FastHashMap<u16, bool>,
-}
-
-impl SeqCache {
-    /// The number of classes that have been looked up in a class definition.
-    pub(crate) fn class_count(&self) -> usize {
-        self.input.len() + self.backtrack.len() + self.lookahead.len()
-    }
+    input: Option<IntSet<u32>>,
+    backtrack: Option<IntSet<u32>>,
+    lookahead: Option<IntSet<u32>>,
 }
 
 impl<'a> ContextFormat2<'a> {
@@ -1021,9 +1020,9 @@ impl Format2Rule<'_> {
     }
 
     /// Returns whether the classes of this rule intersect `glyphs`, and how
-    /// many class values the check read, which is what it costs. The check
-    /// stops at the first sequence that doesn't intersect, and reads none of
-    /// the lookup records.
+    /// many records the check read (class values in the rule plus any ClassDef
+    /// scanned for the first time in `seq_cache`). The check stops at the first
+    /// sequence that doesn't intersect, and reads none of the lookup records.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn intersects(
         &self,
@@ -1050,24 +1049,30 @@ fn intersects_class(
     class_def: &ClassDef,
     glyphs: &IntSet<GlyphId>,
     class: u16,
-    cache: &mut FastHashMap<u16, bool>,
+    cache: &mut Option<IntSet<u32>>,
+    records_read: &mut usize,
 ) -> bool {
-    *cache
-        .entry(class)
-        .or_insert_with(|| class_def.intersects_class_glyphs(glyphs, u32::from(class)))
+    cache
+        .get_or_insert_with(|| {
+            *records_read += class_def.record_count();
+            class_def.intersect_classes(glyphs)
+        })
+        .contains(u32::from(class))
 }
+
 impl ClassSequenceRule<'_> {
     fn intersects(
         &self,
         glyphs: &IntSet<GlyphId>,
         input_class_def: &ClassDef,
-        cache: &mut FastHashMap<u16, bool>,
+        cache: &mut Option<IntSet<u32>>,
     ) -> (bool, usize) {
         let input = self.input_sequence();
+        let mut read = input.len();
         let intersects = input
             .iter()
-            .all(|c| intersects_class(input_class_def, glyphs, c.get(), cache));
-        (intersects, input.len())
+            .all(|c| intersects_class(input_class_def, glyphs, c.get(), cache, &mut read));
+        (intersects, read)
     }
 }
 
@@ -1083,10 +1088,15 @@ impl ChainedClassSequenceRule<'_> {
     ) -> (bool, usize) {
         let input = self.input_sequence();
         let mut read = input.len();
-        if !input
-            .iter()
-            .all(|c| intersects_class(input_class_def, glyphs, c.get(), &mut seq_cache.input))
-        {
+        if !input.iter().all(|c| {
+            intersects_class(
+                input_class_def,
+                glyphs,
+                c.get(),
+                &mut seq_cache.input,
+                &mut read,
+            )
+        }) {
             return (false, read);
         }
 
@@ -1099,6 +1109,7 @@ impl ChainedClassSequenceRule<'_> {
                     glyphs,
                     c.get(),
                     &mut seq_cache.backtrack,
+                    &mut read,
                 )
             }) {
                 return (false, read);
@@ -1116,6 +1127,7 @@ impl ChainedClassSequenceRule<'_> {
                     glyphs,
                     c.get(),
                     &mut seq_cache.lookahead,
+                    &mut read,
                 )
             }) {
                 return (false, read);
@@ -1284,24 +1296,6 @@ impl LookupClosure for ContextFormat1<'_> {
     }
 }
 
-impl ContextFormat2<'_> {
-    /// What looking up one class in the largest of the class definitions
-    /// costs: rules are matched class by class, and each class a rule names
-    /// is looked up once.
-    fn class_lookup_cost(
-        input: &ClassDef,
-        backtrack: Option<&ClassDef>,
-        lookahead: Option<&ClassDef>,
-    ) -> usize {
-        [Some(input), backtrack, lookahead]
-            .into_iter()
-            .flatten()
-            .map(ClassDef::record_count)
-            .max()
-            .unwrap_or_default()
-    }
-}
-
 impl Intersect for ContextFormat2<'_> {
     fn intersects(
         &self,
@@ -1322,11 +1316,6 @@ impl Intersect for ContextFormat2<'_> {
 
         let backtrack_class_def = self.backtrack_class_def().transpose()?;
         let lookahead_class_def = self.lookahead_class_def().transpose()?;
-        let class_lookup_cost = Self::class_lookup_cost(
-            &input_class_def,
-            backtrack_class_def.as_ref(),
-            lookahead_class_def.as_ref(),
-        );
         charge_records(
             ops_left,
             coverage.record_count() + input_class_def.record_count() + self.rule_set_count(),
@@ -1346,19 +1335,14 @@ impl Intersect for ContextFormat2<'_> {
                 let Some(rule) = rule.transpose()? else {
                     continue;
                 };
-                let cached_classes = seq_cache.class_count();
-                let (intersects, classes_read) = rule.intersects(
+                let (intersects, records_read) = rule.intersects(
                     glyph_set,
                     &input_class_def,
                     backtrack_class_def.as_ref(),
                     lookahead_class_def.as_ref(),
                     &mut seq_cache,
                 );
-                let class_lookups = seq_cache.class_count() - cached_classes;
-                charge_records(
-                    ops_left,
-                    1 + classes_read + class_lookups * class_lookup_cost,
-                )?;
+                charge_records(ops_left, 1 + records_read)?;
                 if intersects {
                     return Ok(true);
                 }
@@ -1384,11 +1368,6 @@ impl LookupClosure for ContextFormat2<'_> {
 
         let backtrack_class_def = self.backtrack_class_def().transpose()?;
         let lookahead_class_def = self.lookahead_class_def().transpose()?;
-        let class_lookup_cost = Self::class_lookup_cost(
-            &input_class_def,
-            backtrack_class_def.as_ref(),
-            lookahead_class_def.as_ref(),
-        );
         c.charge(coverage.record_count() + input_class_def.record_count() + self.rule_set_count())?;
 
         let primary_classes = input_class_def.intersect_classes(&retained_coverage_glyphs);
@@ -1413,16 +1392,14 @@ impl LookupClosure for ContextFormat2<'_> {
                     continue;
                 };
 
-                let cached_classes = seq_cache.class_count();
-                let (intersects, classes_read) = rule.intersects(
+                let (intersects, records_read) = rule.intersects(
                     c.glyphs(),
                     &input_class_def,
                     backtrack_class_def.as_ref(),
                     lookahead_class_def.as_ref(),
                     &mut seq_cache,
                 );
-                let class_lookups = seq_cache.class_count() - cached_classes;
-                c.charge(1 + classes_read + class_lookups * class_lookup_cost)?;
+                c.charge(1 + records_read)?;
                 if !intersects {
                     continue;
                 }
@@ -1695,5 +1672,130 @@ mod tests {
         let bytes = gsub(0);
         let table = Gsub::read(FontData::new(&bytes)).unwrap();
         assert_eq!(table.collect_lookups(&IntSet::all()), Err(MAX_OPS_EXCEEDED));
+    }
+
+    #[test]
+    fn intersects_class_finds_all_classes_in_one_pass() {
+        // ClassDefFormat1 & ClassDefFormat2 over glyphs 0..2n: the first n are
+        // class 1, the next n have classes 2..=n+1, plus an explicit class-0
+        // range in Format2 to verify class 0 in both branches of
+        // `intersect_range_classes`.
+        let n = 200u16;
+        let format1 = BeBuffer::new()
+            .extend([1u16, 0, 2 * n])
+            .extend(std::iter::repeat_n(1u16, n as usize))
+            .extend(2..n + 2);
+        let mut format2 = BeBuffer::new().extend([2u16, n + 1, 0, n - 1, 1]);
+        for i in 0..n {
+            format2 = format2.extend([n + i, n + i, i + 2]);
+        }
+
+        // Large glyph set (walks ranges) and 1-glyph set (walks glyphs via get).
+        let mut many_glyphs: IntSet<GlyphId> = (0..=2 * n as u32).map(GlyphId::new).collect();
+        many_glyphs.remove(GlyphId::new(2 * n as u32 - 1));
+        let single_glyph = IntSet::from([GlyphId::new(n as u32)]);
+
+        for bytes in [&format1, &format2] {
+            let class_def = ClassDef::read(FontData::new(bytes)).unwrap();
+            for glyphs in [&many_glyphs, &single_glyph] {
+                let mut cache = None;
+                let mut records_read = 0;
+                for class in 0..n + 4 {
+                    let before = records_read;
+                    assert_eq!(
+                        intersects_class(&class_def, glyphs, class, &mut cache, &mut records_read),
+                        class_def.intersects_class_glyphs(glyphs, class.into()),
+                        "class {class}"
+                    );
+                    if class == 0 {
+                        assert_eq!(records_read, class_def.record_count());
+                    } else {
+                        assert_eq!(records_read, before);
+                    }
+                }
+            }
+        }
+
+        // Format2 with an explicit class-0 range queried by a 1-glyph set
+        // (takes the `num_ranges > glyphs.len() * cost` branch).
+        let mut explicit_zero = BeBuffer::new().extend([2u16, 51, 0, 0, 0]);
+        for i in 1..=50u16 {
+            explicit_zero = explicit_zero.extend([i, i, i]);
+        }
+        let class_def = ClassDef::read(FontData::new(&explicit_zero)).unwrap();
+        let g0 = IntSet::from([GlyphId::new(0)]);
+        assert!(class_def.intersect_classes(&g0).contains(0));
+        assert_eq!(
+            class_def.intersect_classes(&g0).contains(0),
+            class_def.intersects_class_glyphs(&g0, 0)
+        );
+    }
+
+    /// A GSUB lookup list with one SequenceContextFormat1 or 2 lookup over
+    /// glyphs 0..n, whose n rule set offsets name one rule set of n rule
+    /// offsets to one rule of n + 1 glyphs (format 1) or classes (format 2,
+    /// glyph i being class i): 1, n - 1 times, then `last`.
+    fn shared_rule_context_lookup_list(format: u16, n: u16, last: u16) -> Vec<u8> {
+        let mut buf = BeBuffer::new().extend([1u16, 4, 5, 0, 1, 8]);
+        if format == 1 {
+            let coverage_offset = 6 + 2 * n;
+            buf = buf.extend([1u16, coverage_offset, n]);
+            for _ in 0..n {
+                buf = buf.push(coverage_offset + 10);
+            }
+            buf = buf.extend([2u16, 1, 0, n - 1, 0]);
+        } else {
+            let coverage_offset = 8 + 2 * n;
+            buf = buf.extend([2u16, coverage_offset, coverage_offset + 10, n]);
+            for _ in 0..n {
+                buf = buf.push(coverage_offset + 16 + 2 * n);
+            }
+            buf = buf
+                .extend([2u16, 1, 0, n - 1, 0])
+                .extend([1u16, 0, n])
+                .extend(0..n);
+        }
+        buf = buf.push(n);
+        for _ in 0..n {
+            buf = buf.push(2 + 2 * n);
+        }
+        buf.extend([n + 1, 0])
+            .extend(std::iter::repeat_n(1u16, n as usize - 1))
+            .push(last)
+            .to_vec()
+    }
+
+    #[test]
+    fn lookup_closure_charges_shared_rules() {
+        let closure = |format, n: u16, last| {
+            let glyphs: IntSet<GlyphId> = (0..n as u32).map(GlyphId::new).collect();
+            let bytes = shared_rule_context_lookup_list(format, n, last);
+            let list = super::super::LookupList::read(FontData::new(&bytes));
+            let list = SubstitutionLookupList::from(list.unwrap());
+            let lookup_list = LayoutLookupList::Gsub(&list);
+            let mut c = LookupClosureCtx::new(&glyphs, &lookup_list, max_ops(bytes.len()));
+            let lookup = list.lookups().get(0).unwrap();
+            let res = lookup.closure_lookups(&mut c, 0);
+            (res, !c.inactive_lookups().contains(0))
+        };
+        for format in [1, 2] {
+            // Checking 8 x 8 rules of 9 fits: the lookup is kept unless the
+            // rule's last glyph or class isn't in the glyph set.
+            assert_eq!(closure(format, 8, 1), (Ok(()), true), "format {format}");
+            assert_eq!(closure(format, 8, 8), (Ok(()), false), "format {format}");
+            // 200 x 200 rules of 201 exceed the budget, both when the rule
+            // intersects (in the closure) and when it doesn't (in the
+            // intersection check).
+            assert_eq!(
+                closure(format, 200, 1).0,
+                Err(MAX_OPS_EXCEEDED),
+                "format {format}"
+            );
+            assert_eq!(
+                closure(format, 200, 200).0,
+                Err(MAX_OPS_EXCEEDED),
+                "format {format}"
+            );
+        }
     }
 }

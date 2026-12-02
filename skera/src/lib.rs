@@ -55,6 +55,7 @@ use unicode_closure::unicode_closure;
 
 use read_fonts::{
     collections::{int_set::Domain, IntSet},
+    limits::MAX_OPS_EXCEEDED,
     tables::{
         avar::Avar,
         base::Base,
@@ -377,9 +378,9 @@ pub struct Plan {
     layout_scripts: IntSet<Tag>,
     layout_features: IntSet<Tag>,
     /// The tables with a walk that ran out of its [`layout::OpsBudget`], which
-    /// fail to subset: layout tables, and cmap and DMAP for their UVS tables.
-    /// Also GDEF, COLR and BASE when their variation store has a subtable that
-    /// can't be read, and glyf when the retained glyphs exceed
+    /// fail to subset: layout tables, COLR, and cmap and DMAP for their UVS
+    /// tables. Also GDEF, COLR and BASE when their variation store has a
+    /// subtable that can't be read, and glyf when the retained glyphs exceed
     /// [`MAX_GLYF_BYTES_FACTOR`].
     layout_ops_exceeded: IntSet<Tag>,
 
@@ -963,12 +964,17 @@ impl Plan {
             let mut layer_indices = IntSet::empty();
             let mut palette_indices = IntSet::empty();
             let mut variation_indices = IntSet::empty();
-            colr.v1_closure(
+            if let Err(err) = colr.v1_closure(
                 &mut self.glyphset_colred,
                 &mut layer_indices,
                 &mut palette_indices,
                 &mut variation_indices,
-            );
+            ) {
+                if err == MAX_OPS_EXCEEDED {
+                    self.layout_ops_exceeded.insert(Colr::TAG);
+                }
+                return;
+            }
 
             colr.v0_closure_palette_indices(&self.glyphset_colred, &mut palette_indices);
             let _ = std::mem::replace(&mut self.colrv1_layers, remap_indices(layer_indices));
