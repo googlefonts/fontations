@@ -87,6 +87,43 @@ impl<'a> ColrInstance<'a> {
         }
         deltas
     }
+
+    /// Computes a sequence of N floating-point variation deltas starting at
+    /// the given `var_index_base`, without 16.16 region-scalar quantization.
+    fn var_deltas_f64<const N: usize>(&self, var_index_base: u32) -> [f64; N] {
+        const NO_VARIATION_DELTAS: u32 = 0xFFFFFFFF;
+        let mut deltas = [0.0f64; N];
+        if self.coords.is_empty()
+            || self.var_store.is_none()
+            || var_index_base == NO_VARIATION_DELTAS
+        {
+            return deltas;
+        }
+        let actual_count = ((u32::MAX - var_index_base) as usize).min(N);
+        let var_store = self.var_store.as_ref().unwrap();
+        if let Some(index_map) = self.index_map.as_ref() {
+            for (i, delta) in deltas.iter_mut().enumerate().take(actual_count) {
+                let var_index = var_index_base + i as u32;
+                if let Ok(delta_ix) = index_map.get(var_index) {
+                    *delta = var_store
+                        .compute_delta_f64(delta_ix, self.coords)
+                        .unwrap_or_default();
+                }
+            }
+        } else {
+            for (i, delta) in deltas.iter_mut().enumerate().take(actual_count) {
+                let var_index = var_index_base + i as u32;
+                let delta_ix = DeltaSetIndex {
+                    outer: (var_index >> 16) as u16,
+                    inner: var_index as u16,
+                };
+                *delta = var_store
+                    .compute_delta_f64(delta_ix, self.coords)
+                    .unwrap_or_default();
+            }
+        }
+        deltas
+    }
 }
 
 impl<'a> Deref for ColrInstance<'a> {
@@ -108,12 +145,15 @@ pub fn resolve_clip_box(instance: &ColrInstance, clip_box: &ClipBox) -> Bounding
             y_max: cbox.y_max().to_i16() as f32,
         },
         ClipBox::Format2(cbox) => {
-            let deltas = instance.var_deltas::<4>(cbox.var_index_base());
+            let deltas = instance.var_deltas_f64::<4>(cbox.var_index_base());
+            // Base coordinates are integers, so rounding the accumulated f64
+            // delta outward before adding preserves sub-16.16 and sub-f32
+            // deltas next to any integer edge.
             BoundingBox {
-                x_min: cbox.x_min().apply_delta(deltas[0]).floor(),
-                y_min: cbox.y_min().apply_delta(deltas[1]).floor(),
-                x_max: cbox.x_max().apply_delta(deltas[2]).ceil(),
-                y_max: cbox.y_max().apply_delta(deltas[3]).ceil(),
+                x_min: (cbox.x_min().to_i16() as f64 + deltas[0].floor()) as f32,
+                y_min: (cbox.y_min().to_i16() as f64 + deltas[1].floor()) as f32,
+                x_max: (cbox.x_max().to_i16() as f64 + deltas[2].ceil()) as f32,
+                y_max: (cbox.y_max().to_i16() as f64 + deltas[3].ceil()) as f32,
             }
         }
     }
@@ -1086,6 +1126,71 @@ mod tests {
         assert_eq!(
             instance.var_deltas::<1>(0x0001_0000),
             [F48Dot16::from_i32(200)]
+        );
+    }
+
+    #[test]
+    fn clip_box_rounds_sub_16_16_deltas_outward() {
+        use super::super::traversal::get_clipbox_font_units;
+        use font_test_data::bebuffer::BeBuffer;
+        use raw::FontRead;
+
+        let buf = BeBuffer::new()
+            // COLR v1 header (34 bytes)
+            .push(1u16) // version
+            .push(0u16) // numBaseGlyphRecords
+            .push(0u32) // baseGlyphRecordsOffset
+            .push(0u32) // layerRecordsOffset
+            .push(0u16) // numLayerRecords
+            .push(0u32) // baseGlyphListOffset
+            .push(0u32) // layerListOffset
+            .push(34u32) // clipListOffset
+            .push(0u32) // varIndexMapOffset (NULL)
+            .push(59u32) // itemVariationStoreOffset
+            // ClipList (25 bytes): 1 Clip -> ClipBoxFormat2 at +12
+            .push(1u8) // format
+            .push(1u32) // numClips
+            .extend([1u16, 1]) // startGlyphID, endGlyphID
+            .extend([0u8, 0, 12]) // clipBoxOffset (Offset24)
+            // ClipBoxFormat2 (13 bytes): xMin=0, yMin=1000, xMax=1000, yMax=0
+            .push(2u8) // format
+            .extend([0i16, 1000, 1000, 0])
+            .push(0u32) // varIndexBase
+            // ItemVariationStore
+            .push(1u16) // format
+            .push(12u32) // variationRegionListOffset
+            .push(1u16) // itemVariationDataCount
+            .push(28u32) // itemVariationDataOffsets[0]
+            // VariationRegionList: 2 axes, 1 region: start=0, peak=end=512
+            .extend([2u16, 1])
+            .extend([0i16, 512, 512, 0, 512, 512])
+            // ItemVariationData 0: 4 items with raw deltas [-1, -1, +1, +1]
+            .extend([4u16, 1, 1, 0])
+            .extend([-1i16, -1, 1, 1]);
+        let colr = Colr::read(buf.data().into()).unwrap();
+        let coords = &[F2Dot14::from_bits(1); 2];
+        let instance = ColrInstance::new(colr.clone(), coords);
+        // 16.16 quantization drops the 1/262144 region scalar to zero.
+        assert_eq!(instance.var_deltas::<4>(0), [F48Dot16::ZERO; 4]);
+        assert_eq!(
+            get_clipbox_font_units(&instance, GlyphId::new(1)),
+            Some(BoundingBox {
+                x_min: -1.0,
+                y_min: 999.0,
+                x_max: 1001.0,
+                y_max: 1.0,
+            })
+        );
+        // At default coordinates, integer edges remain unchanged.
+        let default_instance = ColrInstance::new(colr, &[]);
+        assert_eq!(
+            get_clipbox_font_units(&default_instance, GlyphId::new(1)),
+            Some(BoundingBox {
+                x_min: 0.0,
+                y_min: 1000.0,
+                x_max: 1000.0,
+                y_max: 0.0,
+            })
         );
     }
 }
