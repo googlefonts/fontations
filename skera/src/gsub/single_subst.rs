@@ -3,7 +3,7 @@ mod extended;
 
 use crate::FastHashMap;
 use crate::{
-    layout::{for_each_intersected_glyph_and_index, map_gsub_glyph},
+    layout::{for_each_intersected_glyph_and_index, intersect_coverage, map_gsub_glyph},
     offset::SerializeSerialize,
     serialize::{SerializeErrorFlags, Serializer},
     Plan, Serialize, SubsetState, SubsetTable,
@@ -55,7 +55,7 @@ impl SubsetTable<'_> for SingleSubstFormat1<'_> {
             .coverage()
             .map_err(|_| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR))?;
 
-        let cov_glyphs = coverage.intersect_set(&plan.glyphset_gsub);
+        let cov_glyphs = intersect_coverage(s, &coverage, &plan.glyphset_gsub)?;
         let delta = self.delta_glyph_id();
         let glyph_map = &plan.glyph_map_gsub;
 

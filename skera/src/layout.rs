@@ -686,6 +686,20 @@ pub(crate) fn for_each_intersected_glyph_and_index<E>(
     for_each_intersection(coverage, glyph_set, Some(glyph_map), array_len.into(), f)
 }
 
+/// Intersects `coverage` with `glyphs`, charging the coverage records before
+/// the walk and the retained glyphs after to the per-table ops budget.
+/// ref: <https://github.com/harfbuzz/harfbuzz/blob/88548925f0bb20e18deba9910b0852a8f351eb9c/src/OT/Layout/Common/Coverage.hh#L301-L307>
+pub(crate) fn intersect_coverage(
+    s: &mut Serializer,
+    coverage: &CoverageTable,
+    glyphs: &IntSet<GlyphId>,
+) -> Result<IntSet<GlyphId>, SerializeErrorFlags> {
+    s.check_ops(coverage.record_count())?;
+    let intersection = coverage.intersect_set(glyphs);
+    s.check_ops(usize::try_from(intersection.len()).unwrap_or(usize::MAX))?;
+    Ok(intersection)
+}
+
 /// Call `f(coverage_index)` for each glyph in the input Coverage table that is
 /// in the input glyph set, in increasing glyph id order.
 ///
@@ -2948,6 +2962,130 @@ mod test {
         }
         assert!(!s.in_error());
         assert!(coverage.subset(&plan, &mut s, ()).is_err());
+        assert!(s.in_error());
+    }
+
+    #[test]
+    fn test_subset_single_lookup_ops_budget() {
+        use crate::{subset_font, SubsetFlags, SubsetState};
+        use read_fonts::{
+            tables::{
+                gpos::{Gpos, SinglePosFormat1},
+                gsub::{Gsub, SingleSubstFormat1},
+            },
+            FontRef, TopLevelTable,
+        };
+        use write_fonts::FontBuilder;
+
+        // 256 shared subtables each covering 65535 glyphs in one range: a
+        // sparse subset (glyph 0) succeeds rather than failing in count_ops.
+        let build_font = |tag: Tag, subtable: &[u8]| -> Vec<u8> {
+            let count = 256u16;
+            let script_list = BeBuffer::new()
+                .push(1u16)
+                .push(Tag::new(b"DFLT"))
+                .extend([8u16, 4, 0, 0, 0xFFFF, 1, 0])
+                .to_vec();
+            let feature_list = BeBuffer::new()
+                .push(1u16)
+                .push(Tag::new(b"kern"))
+                .extend([8u16, 0, 1, 0])
+                .to_vec();
+            let sub_off = 6 + 2 * count;
+            let mut lookup = BeBuffer::new()
+                .extend([1u16, 0, count])
+                .extend(std::iter::repeat_n(sub_off, usize::from(count)))
+                .to_vec();
+            lookup.extend_from_slice(subtable);
+            let sl = 10u16;
+            let fl = sl + script_list.len() as u16;
+            let ll = fl + feature_list.len() as u16;
+            let mut tbl = BeBuffer::new().extend([1u16, 0, sl, fl, ll]).to_vec();
+            tbl.extend(script_list);
+            tbl.extend(feature_list);
+            tbl.extend([0, 1, 0, 4]);
+            tbl.extend(lookup);
+            let maxp = BeBuffer::new().push(0x00005000u32).push(65535u16).to_vec();
+            let mut builder = FontBuilder::new();
+            builder.add_raw(tag, tbl);
+            builder.add_raw(Tag::new(b"maxp"), maxp);
+            builder.build()
+        };
+
+        // SingleSubstFormat1: format=1, cov=6, delta=0; CoverageFormat2(0..=65534)
+        let ss1_bytes = BeBuffer::new()
+            .extend([1u16, 6, 0])
+            .extend([2u16, 1, 0, 65534, 0])
+            .to_vec();
+        // SinglePosFormat1: format=1, cov=8, vf=4 (XAdvance), val=10; CoverageFormat2(0..=65534)
+        let sp1_bytes = BeBuffer::new()
+            .extend([1u16, 8, 4, 10])
+            .extend([2u16, 1, 0, 65534, 0])
+            .to_vec();
+
+        for (tag, sub, flags) in [
+            (
+                Gsub::TAG,
+                &ss1_bytes,
+                // GSUB glyph closure keeps its own sanitizer budget in read-fonts.
+                SubsetFlags::SUBSET_FLAGS_NO_LAYOUT_CLOSURE,
+            ),
+            (Gpos::TAG, &sp1_bytes, SubsetFlags::default()),
+        ] {
+            let font_bytes = build_font(tag, sub);
+            let font = FontRef::new(&font_bytes).unwrap();
+            let mut gids = IntSet::empty();
+            gids.insert(GlyphId::NOTDEF);
+            let plan = Plan::new(
+                &gids,
+                &IntSet::empty(),
+                &font,
+                flags,
+                &IntSet::empty(),
+                &IntSet::all(),
+                &IntSet::all(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+            );
+            assert!(subset_font(&font, &plan).is_ok());
+        }
+
+        // Expanding a SingleSubstFormat1 or SinglePosFormat1 charges
+        // record_count + retained glyphs to Serializer::check_ops and fails
+        // once the per-table ops budget is spent.
+        let mut plan = Plan {
+            glyph_map_gsub: (0..50u32).map(GlyphId::new).collect(),
+            ..Default::default()
+        };
+        plan.glyphset_gsub
+            .insert_range(GlyphId::new(0)..=GlyphId::new(49));
+
+        let ss1 = SingleSubstFormat1::read(FontData::new(&ss1_bytes)).unwrap();
+        let mut s = Serializer::new(1024).unwrap();
+        s.start_serialize().unwrap();
+        // Leave 100 ops: one expansion costs 1 (record) + 50 (retained glyphs) = 51.
+        s.check_ops((1 << 28) - 100).unwrap();
+        assert!(ss1.subset(&plan, &mut s, ()).is_ok());
+        assert!(!s.in_error());
+        assert_eq!(
+            ss1.subset(&plan, &mut s, ()),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)
+        );
+        assert!(s.in_error());
+
+        let sp1 = SinglePosFormat1::read(FontData::new(&sp1_bytes)).unwrap();
+        let dummy_font_bytes = build_font(Gpos::TAG, &sp1_bytes);
+        let dummy_font = FontRef::new(&dummy_font_bytes).unwrap();
+        let state = SubsetState::default();
+        let mut s = Serializer::new(1024).unwrap();
+        s.start_serialize().unwrap();
+        s.check_ops((1 << 28) - 100).unwrap();
+        assert!(sp1.subset(&plan, &mut s, (&state, &dummy_font)).is_ok());
+        assert!(!s.in_error());
+        assert_eq!(
+            sp1.subset(&plan, &mut s, (&state, &dummy_font)),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)
+        );
         assert!(s.in_error());
     }
 }

@@ -6,7 +6,10 @@ mod extended_tests;
 use crate::FastHashMap;
 use crate::{
     gpos::value_record::{compute_effective_format, compute_record_len},
-    layout::{for_each_intersected_glyph_and_index, map_gsub_glyph},
+    layout::{
+        for_each_intersected_coverage_index, for_each_intersected_glyph_and_index,
+        intersect_coverage, map_gsub_glyph,
+    },
     offset::SerializeSerialize,
     serialize::{SerializeErrorFlags, Serializer},
     CollectVariationIndices, CollectVariationIndicesContext, Plan, Serialize, SubsetFlags,
@@ -65,11 +68,11 @@ macro_rules! single_value_position {
                 let coverage = self
                     .coverage()
                     .map_err(|_| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR))?;
-                let retained_glyphs: Vec<GlyphId> = coverage
-                    .intersect_set(&plan.glyphset_gsub)
-                    .iter()
-                    .filter_map(|g| map_gsub_glyph(&plan.glyph_map_gsub, g))
-                    .collect();
+                let retained_glyphs: Vec<GlyphId> =
+                    intersect_coverage(s, &coverage, &plan.glyphset_gsub)?
+                        .iter()
+                        .filter_map(|g| map_gsub_glyph(&plan.glyph_map_gsub, g))
+                        .collect();
                 if retained_glyphs.is_empty() {
                     return Err(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY);
                 }
@@ -374,31 +377,22 @@ macro_rules! collect_array_value_variations {
                     return;
                 };
                 let glyph_set = &c.plan.glyphset_gsub;
-                let value_count = u32::from(self.value_count());
+                let value_count = self.value_count();
                 let record_size = compute_record_len(value_format);
                 let records_offset = self.value_count_byte_range().end;
                 let font_data = self.offset_data();
 
-                let bit_storage = 32 - value_count.leading_zeros() as u64;
-                if value_count as u64 > glyph_set.len() * bit_storage {
-                    for idx in glyph_set
-                        .iter()
-                        .filter_map(|g| coverage.get(g))
-                        .filter(|&idx| idx < value_count)
-                    {
+                let _ = for_each_intersected_coverage_index::<()>(
+                    &coverage,
+                    glyph_set,
+                    value_count,
+                    |idx| {
                         let offset = records_offset + idx as usize * record_size;
                         let value_record = ValueRecord::new(font_data, offset, value_format);
                         value_record.collect_variation_indices(c);
-                    }
-                } else {
-                    for i in coverage.iter().enumerate().filter_map(|(idx, g)| {
-                        (idx < value_count as usize && glyph_set.contains(g)).then_some(idx)
-                    }) {
-                        let offset = records_offset + i * record_size;
-                        let value_record = ValueRecord::new(font_data, offset, value_format);
-                        value_record.collect_variation_indices(c);
-                    }
-                }
+                        Ok(())
+                    },
+                );
             }
         }
     };
@@ -884,5 +878,47 @@ mod test {
         assert!(collect(&[20]).is_empty());
         // Glyph 10 is covered: the shared record's variation index is kept.
         assert_eq!(collect(&[10, 20]), vec![0x00010002]);
+    }
+
+    /// collect_variation_indices stops at value_count instead of walking a
+    /// wide range Coverage past the value array.
+    #[test]
+    fn test_collect_variation_indices_caps_range_coverage_at_value_count() {
+        use font_test_data::bebuffer::BeBuffer;
+        use read_fonts::{types::GlyphId24, FontData, FontRead};
+
+        // SinglePosFormat4: posFormat=4, coverageOffset=19, valueFormat=X_ADVANCE_DEVICE,
+        // valueCount=1, ValueRecord(xAdvDevOff=13), @13 VariationIndex(1, 2),
+        // @19 CoverageFormat4(1 range: 0..=0xFFFFFF, startCoverageIndex=0).
+        let raw = BeBuffer::new()
+            .push(4u16)
+            .push(19u32)
+            .push(0x0040u16)
+            .push(Uint24::new(1))
+            .push(13u16)
+            .extend([1u16, 2, 0x8000])
+            .push(4u16)
+            .push(Uint24::new(1))
+            .push(GlyphId24::new(0))
+            .push(GlyphId24::new(0xffffff))
+            .push(Uint24::new(0))
+            .to_vec();
+        let singlepos = SinglePosFormat4::read(FontData::new(&raw)).unwrap();
+
+        let collect = |glyphs: &[u32]| {
+            let mut plan = Plan::default();
+            for g in glyphs {
+                plan.glyphset_gsub.insert(GlyphId::from(*g));
+            }
+            let mut varidx_set = IntSet::empty();
+            singlepos.collect_variation_indices(&mut CollectVariationIndicesContext::new(
+                &plan,
+                &mut varidx_set,
+            ));
+            varidx_set.iter().collect::<Vec<_>>()
+        };
+
+        assert_eq!(collect(&[0, 100]), vec![0x00010002]);
+        assert!(collect(&[1, 100]).is_empty());
     }
 }

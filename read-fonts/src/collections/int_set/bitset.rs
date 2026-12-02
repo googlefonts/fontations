@@ -116,6 +116,65 @@ impl U32Set {
         self.length += total_added;
     }
 
+    /// Adds all values in `range` that are members of `other` into `self`.
+    ///
+    /// Walks only the pages present in `other` that overlap `range`, so a wide
+    /// range over a sparse or small set allocates no pages outside `other`.
+    #[cfg(feature = "std")]
+    pub(crate) fn insert_range_from(&mut self, other: &U32Set, range: RangeInclusive<u32>) {
+        let start = *range.start();
+        let end = *range.end();
+        if start > end || other.is_empty() {
+            return;
+        }
+
+        let major_start = Self::get_major_value(start);
+        let major_end = Self::get_major_value(end);
+
+        let mut idx = other.page_map_index_for_major_or_next(major_start);
+        let mut total_added = 0u64;
+
+        while let Some(info) = other.page_map.get(idx) {
+            let major = info.major_value;
+            if major > major_end {
+                break;
+            }
+            other.set_last_page_map_index(idx);
+            idx += 1;
+
+            let Some(src_page) = other.pages.get(info.index as usize) else {
+                continue;
+            };
+            if src_page.is_empty() {
+                continue;
+            }
+
+            let page_start = if major == major_start {
+                start & (PAGE_BITS - 1)
+            } else {
+                0
+            };
+            let page_end = if major == major_end {
+                end & (PAGE_BITS - 1)
+            } else {
+                PAGE_BITS - 1
+            };
+
+            if page_start == 0 && page_end == PAGE_BITS - 1 {
+                let dst_page = self.ensure_page_for_major_cached_mut(major);
+                total_added += dst_page.union_in_place(src_page) as u64;
+            } else {
+                let masked = src_page.masked_range(page_start, page_end);
+                if !masked.is_empty() {
+                    let dst_page = self.ensure_page_for_major_cached_mut(major);
+                    total_added += dst_page.union_in_place(&masked) as u64;
+                }
+            }
+        }
+
+        self.length += total_added;
+    }
+
     /// An alternate version of [`extend()`] which is optimized for inserting an unsorted
     /// iterator of values.
     ///
@@ -870,6 +929,7 @@ impl U32Set {
     /// Like [`Self::ensure_page_for_major_mut`], but first checks the page
     /// found by the previous lookup, which makes runs of calls on the same
     /// page (for example, inserting sorted ranges) skip the page_map search.
+    #[inline]
     fn ensure_page_for_major_cached_mut(&mut self, major_value: u32) -> &mut BitPage {
         let last = self
             .last_page_map_index

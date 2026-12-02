@@ -196,8 +196,12 @@ count_ops! {
     CoverageTable;
     ClassDef;
 
+    SingleSubstFormat1 -> coverage;
     SingleSubstFormat2 -> coverage;
+    SingleSubstFormat3 -> coverage;
     SingleSubstFormat4 -> coverage;
+    SinglePosFormat1 -> coverage;
+    SinglePosFormat3 -> coverage;
     Sequence;
     Sequence2;
     AlternateSet;
@@ -377,40 +381,6 @@ macro_rules! count_ops_of_ligature_attaches {
 count_ops_of_ligature_attaches! {
     MarkLigPosFormat1;
     MarkLigPosFormat2;
-}
-
-/// Counts a coverage table, and half the glyphs it covers.
-///
-/// A subtable with nothing but a coverage table is subset glyph by glyph, and
-/// a few range records cover any number of glyphs, so HarfBuzz's sanitizer
-/// counts the glyphs as well.
-/// ref: <https://github.com/harfbuzz/harfbuzz/blob/136b04439/src/OT/Layout/GSUB/SingleSubstFormat1.hh#L126>
-fn count_covered_glyphs(
-    coverage: Result<CoverageTable, ReadError>,
-    walk: &mut OpsWalk,
-    glyphs: &IntSet<GlyphId>,
-) -> bool {
-    coverage.map_or(true, |coverage| {
-        coverage.count_ops(walk, glyphs) && walk.charge(coverage.population() / 2)
-    })
-}
-
-/// Subtables with one delta or value record for all the glyphs they cover.
-macro_rules! count_ops_of_covered_glyphs {
-    ($($table:ident;)+) => {$(
-        impl CountOps for $table<'_> {
-            fn count_ops(&self, walk: &mut OpsWalk, glyphs: &IntSet<GlyphId>) -> bool {
-                walk.visit(self) && count_covered_glyphs(self.coverage(), walk, glyphs)
-            }
-        }
-    )+};
-}
-
-count_ops_of_covered_glyphs! {
-    SingleSubstFormat1;
-    SingleSubstFormat3;
-    SinglePosFormat1;
-    SinglePosFormat3;
 }
 
 /// Subtables with an array of value records, which take no bytes if their
