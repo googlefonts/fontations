@@ -1056,4 +1056,99 @@ mod test {
 
         assert_eq!(b.intersection_len(&b), 2);
     }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn union_in_place() {
+        let empty = BitPage::new_zeroes();
+        let b = BitPage::from_iter([0, 32, 63, 64, 400, 511]);
+        let c = BitPage::from_iter([32, 64, 200, 300]);
+        let d = BitPage::from_iter([0, 32, 63, 64, 200, 300, 400, 511]);
+
+        // Empty into empty.
+        let mut p = BitPage::new_zeroes();
+        assert_eq!(p.union_in_place(&empty), 0);
+        assert_eq!(p, empty);
+        assert_eq!(p.len(), 0);
+
+        // Non-empty into empty (fast path).
+        let mut p = BitPage::new_zeroes();
+        assert_eq!(p.union_in_place(&b), b.len());
+        assert_eq!(p, b);
+        assert_eq!(p.len(), b.len());
+
+        // Empty into non-empty.
+        assert_eq!(p.union_in_place(&empty), 0);
+        assert_eq!(p, b);
+        assert_eq!(p.len(), b.len());
+
+        // Overlapping union across multiple elements.
+        assert_eq!(p.union_in_place(&c), 2);
+        assert_eq!(p, d);
+        assert_eq!(p.len(), d.len());
+
+        // Idempotent when all bits are already present.
+        assert_eq!(p.union_in_place(&c), 0);
+        assert_eq!(p.union_in_place(&d), 0);
+        assert_eq!(p, d);
+        assert_eq!(p.len(), d.len());
+
+        // Disjoint union.
+        let mut p = BitPage::from_iter([1, 65]);
+        let other = BitPage::from_iter([2, 129, 511]);
+        assert_eq!(p.union_in_place(&other), 3);
+        assert_eq!(p, BitPage::from_iter([1, 2, 65, 129, 511]));
+        assert_eq!(p.len(), 5);
+
+        // Union with a full page.
+        let ones = BitPage::new_ones();
+        let expected_added = 512 - p.len();
+        assert_eq!(p.union_in_place(&ones), expected_added);
+        assert_eq!(p, ones);
+        assert_eq!(p.len(), 512);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn masked_range() {
+        fn expected_masked(page: &BitPage, first: u32, last: u32) -> BitPage {
+            let mut range = BitPage::new_zeroes();
+            for i in first..=last {
+                range.insert(i);
+            }
+            BitPage::intersect(page, &range)
+        }
+
+        let sparse =
+            BitPage::from_iter([0, 1, 15, 32, 63, 64, 65, 127, 128, 255, 256, 345, 510, 511]);
+        let pages = [BitPage::new_zeroes(), sparse, BitPage::new_ones()];
+
+        for page in &pages {
+            for (first, last) in [
+                (0, 0),
+                (63, 63),
+                (64, 64),
+                (511, 511),
+                (0, 1),
+                (1, 15),
+                (5, 63),
+                (0, 63),
+                (0, 64),
+                (63, 64),
+                (64, 67),
+                (69, 72),
+                (69, 127),
+                (63, 128),
+                (32, 345),
+                (0, 511),
+                (512 + 32, 512 + 345),
+                (1024, 1024 + 511),
+            ] {
+                let got = page.masked_range(first, last);
+                let expected = expected_masked(page, first, last);
+                assert_eq!(got, expected, "range ({first}, {last})");
+                assert_eq!(got.len(), expected.len(), "len for range ({first}, {last})");
+            }
+        }
+    }
 }
