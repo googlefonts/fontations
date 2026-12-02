@@ -1247,19 +1247,53 @@ impl GlyphClosure for ContextFormat1<'_> {
     }
 }
 
-fn intersected_class_glyphs(
-    class_def: &ClassDef,
-    glyphs: &IntSet<GlyphId>,
-    class: u32,
-    cache: &mut FastHashMap<u32, IntSet<GlyphId>>,
-) -> IntSet<GlyphId> {
-    if let Some(cached_set) = cache.get(&class) {
-        return cached_set.clone();
+/// The glyphs of one glyph set in the classes of one class def.
+///
+/// Finding the glyphs of a class is a pass over the glyph set or the class
+/// def, and a rule may have a lookup record at thousands of positions of
+/// distinct classes, which would make the closure of a subtable quadratic in
+/// the size of the font. So once a few classes are looked up, the glyphs of
+/// all classes are found in one pass.
+#[derive(Default)]
+struct ClassGlyphsCache {
+    classes: FastHashMap<u32, IntSet<GlyphId>>,
+    all_classes: bool,
+    passes: usize,
+}
+
+impl ClassGlyphsCache {
+    /// The number of classes looked up one at a time before finding all.
+    const MAX_CLASS_PASSES: usize = 16;
+
+    /// Returns the glyphs of `glyphs` in `class` of `class_def`; `glyphs` and
+    /// `class_def` must be the same at every call.
+    fn get(
+        &mut self,
+        class_def: &ClassDef,
+        glyphs: &IntSet<GlyphId>,
+        class: u32,
+    ) -> IntSet<GlyphId> {
+        if let Some(cached_set) = self.classes.get(&class) {
+            return cached_set.clone();
+        }
+        if self.all_classes {
+            return IntSet::empty();
+        }
+        if self.classes.len() < Self::MAX_CLASS_PASSES {
+            let out = class_def.intersected_class_glyphs(glyphs, class);
+            self.classes.insert(class, out.clone());
+            self.passes += 1;
+            return out;
+        }
+        self.classes = class_def.glyphs_by_class(glyphs);
+        self.all_classes = true;
+        self.passes += 1;
+        self.classes.get(&class).cloned().unwrap_or_default()
     }
 
-    let out = class_def.intersected_class_glyphs(glyphs, class);
-    cache.insert(class, out.clone());
-    out
+    fn passes(&self) -> usize {
+        self.passes
+    }
 }
 
 //https://github.com/fonttools/fonttools/blob/a6f59a4f87a0111/Lib/fontTools/subset/__init__.py#L1215
@@ -1293,13 +1327,16 @@ impl GlyphClosure for ContextFormat2<'_> {
         let lookups = lookup_list.lookups();
         let mut seen_sequence_indices = IntSet::new();
 
-        let mut intersected_class_cache = FastHashMap::default();
+        // Position 0 takes its glyphs from the active glyphs, the others from
+        // the closure, so each has a cache of its own.
+        let mut first_class_glyphs = ClassGlyphsCache::default();
+        let mut class_glyphs = ClassGlyphsCache::default();
         let mut seq_cache = SeqCache::default();
-        // `intersected_class_glyphs` walks `input_class_def` once per newly
-        // cached class; `seq_cache` walks each ClassDef at most once and
-        // includes its record count in `records_read`.
+        // Each cache walks `input_class_def` once per pass (at most
+        // `MAX_CLASS_PASSES + 1` passes); `seq_cache` walks each ClassDef at
+        // most once and includes its record count in `records_read`.
         let input_class_records = input_class_def.record_count();
-        let mut classes_walked = 0;
+        let mut passes_charged = 0;
         for (i, rule_set) in self
             .rule_sets()
             .enumerate()
@@ -1329,13 +1366,13 @@ impl GlyphClosure for ContextFormat2<'_> {
                     lookahead_class_def.as_ref(),
                     &mut seq_cache,
                 );
-                let classes = intersected_class_cache.len();
+                let passes = first_class_glyphs.passes() + class_glyphs.passes();
                 spend!(
                     ctx,
                     1 + records_read
-                        + (classes - classes_walked).saturating_mul(input_class_records)
+                        + (passes - passes_charged).saturating_mul(input_class_records)
                 );
-                classes_walked = classes;
+                passes_charged = passes;
                 if !intersects {
                     continue;
                 }
@@ -1365,20 +1402,10 @@ impl GlyphClosure for ContextFormat2<'_> {
                         };
                         active_glyphs
                     } else if sequence_idx == 0 {
-                        intersected_class_glyphs(
-                            &input_class_def,
-                            ctx.parent_active_glyphs(),
-                            i,
-                            &mut intersected_class_cache,
-                        )
+                        first_class_glyphs.get(&input_class_def, ctx.parent_active_glyphs(), i)
                     } else {
                         let c = input_seq[sequence_idx as usize - 1].get();
-                        intersected_class_glyphs(
-                            &input_class_def,
-                            ctx.glyphs(),
-                            u32::from(c),
-                            &mut intersected_class_cache,
-                        )
+                        class_glyphs.get(&input_class_def, ctx.glyphs(), u32::from(c))
                     };
 
                     ctx.recurse(
@@ -1393,10 +1420,10 @@ impl GlyphClosure for ContextFormat2<'_> {
                 }
             }
         }
-        let classes = intersected_class_cache.len();
+        let passes = first_class_glyphs.passes() + class_glyphs.passes();
         spend!(
             ctx,
-            (classes - classes_walked).saturating_mul(input_class_records)
+            (passes - passes_charged).saturating_mul(input_class_records)
         );
         Ok(())
     }
@@ -2555,5 +2582,61 @@ mod tests {
             spent >= records as i64,
             "expected at least {records} ops charged, got {spent}"
         );
+    }
+
+    /// After a few classes, the glyphs of all classes are found in one pass,
+    /// and they are the same as looked up class by class regardless of query order.
+    #[test]
+    fn class_glyphs_cache_finds_all_classes_in_one_pass() {
+        // A ClassDefFormat1 over glyphs 1..=2n: glyph 1 is class 1, glyph 2 is
+        // explicitly class 0, 3..=n are class 1, and n+1..=2n have classes
+        // 2..=n+1; then a ClassDefFormat2 of the same.
+        let n = 200u16;
+        let format1 = BeBuffer::new()
+            .extend([1u16, 1, 2 * n, 1, 0])
+            .extend(std::iter::repeat_n(1u16, n as usize - 2))
+            .extend(2..n + 2);
+        let mut format2 = BeBuffer::new().extend([2u16, n + 3, 1, 1, 1, 2, 2, 0, 3, n, 1]);
+        for i in 0..n {
+            format2 = format2.extend([n + 1 + i, n + 1 + i, i + 2]);
+        }
+        // every glyph but the one of class n + 1, plus glyphs before and after
+        // the class def; then a few glyphs, which are walked instead of the
+        // class def
+        let mut many: IntSet<GlyphId> = (0..2 * n as u32 + 8).map(GlyphId::new).collect();
+        many.remove(GlyphId::new(2 * n as u32));
+        let few: IntSet<GlyphId> = [0, 2, 5, n as u32 + 1, n as u32 + 7, 3 * n as u32]
+            .map(GlyphId::new)
+            .into_iter()
+            .collect();
+        for bytes in [format1, format2] {
+            let class_def = ClassDef::read(crate::FontData::new(&bytes)).unwrap();
+            for glyphs in [&many, &few] {
+                for classes in [
+                    (0..n as u32 + 4).collect::<Vec<_>>(),
+                    (0..n as u32 + 4).rev().collect(),
+                ] {
+                    let mut cache = ClassGlyphsCache::default();
+                    for class in classes {
+                        let expected: IntSet<GlyphId> = glyphs
+                            .iter()
+                            .filter(|&g| class_def.get(g) == class)
+                            .collect();
+                        assert_eq!(
+                            cache.get(&class_def, glyphs, class),
+                            expected,
+                            "class {class}"
+                        );
+                        assert_eq!(
+                            class_def.intersected_class_glyphs(glyphs, class),
+                            expected,
+                            "class {class}"
+                        );
+                    }
+                    assert!(cache.all_classes);
+                    assert_eq!(cache.passes(), ClassGlyphsCache::MAX_CLASS_PASSES + 1);
+                }
+            }
+        }
     }
 }
