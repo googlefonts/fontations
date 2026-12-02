@@ -1411,7 +1411,8 @@ impl GlyphClosure for ContextFormat3<'_> {
     ) -> Result<(), ReadError> {
         // The coverages are charged as they are looked at, which is all of
         // them only if the subtable intersects the glyphs. The first one is
-        // then walked again for the glyphs that start a match.
+        // then walked again for the glyphs that start a match, and each
+        // lookup record is walked once.
         if !ctx.intersects(self)? {
             return Ok(());
         }
@@ -1419,6 +1420,7 @@ impl GlyphClosure for ContextFormat3<'_> {
             ctx,
             self.coverage(0)
                 .map_or(0, |coverage| 2 * coverage.record_count())
+                + self.lookup_records().len()
         );
 
         let mut seen_sequence_indices = IntSet::new();
@@ -2516,5 +2518,42 @@ mod tests {
         assert!(ctx.done_lookups_pages() <= ctx::MAX_DONE_LOOKUPS_PAGES);
         ctx.push_cur_active_glyphs(all_glyphs.clone());
         assert!(ctx.is_lookup_done(0));
+    }
+
+    /// ContextFormat3 charges its lookup records even when none of them recurse
+    /// (for instance, out-of-range sequence indices), matching HarfBuzz.
+    #[test]
+    fn closure_glyphs_charges_context_format3_lookup_records() {
+        use crate::{FontData, FontRead};
+
+        let records = 10_000u16;
+        let cov_off = 8 + 4 * records;
+        let list_bytes = BeBuffer::new()
+            // LookupList: 1 lookup
+            .extend([1u16, 4])
+            // Lookup 0: type 5, no flags, 1 subtable
+            .extend([5u16, 0, 1, 8])
+            // SequenceContextFormat3: 1 input glyph, `records` lookup records
+            // with out-of-range sequenceIndex = 99
+            .extend([3u16, 1, records, cov_off])
+            .extend(std::iter::repeat_n([99u16, 0], records as usize).flatten())
+            // CoverageFormat1: glyph 0
+            .extend([1u16, 1, 0])
+            .to_vec();
+        let list =
+            SubstitutionLookupList::from(crate::tables::layout::LookupList::read(FontData::new(&list_bytes)).unwrap());
+        let mut glyphs = IntSet::from([GlyphId::new(0)]);
+        let mut ctx = ClosureCtx::new(&mut glyphs, None, list_bytes.len());
+        let before = ctx.budget;
+        list.lookups()
+            .get(0)
+            .unwrap()
+            .closure_glyphs(&mut ctx, &list, 0)
+            .unwrap();
+        let spent = before - ctx.budget;
+        assert!(
+            spent >= records as i64,
+            "expected at least {records} ops charged, got {spent}"
+        );
     }
 }
