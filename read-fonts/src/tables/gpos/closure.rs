@@ -277,7 +277,10 @@ where
 {
     let num_bits = 32 - count.leading_zeros();
     if count as u64 > glyphs.len() * num_bits as u64 {
-        charge_records(ops_left, usize::try_from(glyphs.len()).unwrap_or(usize::MAX))?;
+        charge_records(
+            ops_left,
+            usize::try_from(glyphs.len()).unwrap_or(usize::MAX),
+        )?;
         let set_count = pair_sets.len();
         let mut next = 0u32;
         for gid in glyphs.iter() {

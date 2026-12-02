@@ -2567,8 +2567,9 @@ mod tests {
             // CoverageFormat1: glyph 0
             .extend([1u16, 1, 0])
             .to_vec();
-        let list =
-            SubstitutionLookupList::from(crate::tables::layout::LookupList::read(FontData::new(&list_bytes)).unwrap());
+        let list = SubstitutionLookupList::from(
+            crate::tables::layout::LookupList::read(FontData::new(&list_bytes)).unwrap(),
+        );
         let mut glyphs = IntSet::from([GlyphId::new(0)]);
         let mut ctx = ClosureCtx::new(&mut glyphs, None, list_bytes.len());
         let before = ctx.budget;
