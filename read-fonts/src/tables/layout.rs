@@ -508,19 +508,16 @@ impl CoverageFormat2<'_> {
                 .collect()
         } else {
             let mut out = IntSet::empty();
-            let mut last = GlyphId16::from(0);
+            let mut last = 0u32;
             for record in self.range_records() {
-                // break out of loop for overlapping/broken tables
-                let start_glyph = record.start_glyph_id();
-                if start_glyph < last {
+                // break out of loop for overlapping/reversed/broken tables
+                let start = record.start_glyph_id().to_u32();
+                let end = record.end_glyph_id().to_u32();
+                if start < last || end < start {
                     break;
                 }
-                let end = record.end_glyph_id();
-                last = end;
-
-                // A reversed range covers just its start glyph.
-                let start = GlyphId::from(start_glyph);
-                out.insert_range_from(glyphs, start..=GlyphId::from(end.max(start_glyph)));
+                last = end + 1;
+                out.insert_range_from(glyphs, GlyphId::new(start)..=GlyphId::new(end));
             }
             out
         }
@@ -616,16 +613,14 @@ impl CoverageFormat4<'_> {
             let mut out = IntSet::empty();
             let mut last = 0u32;
             for record in self.range_records() {
-                // break out of loop for overlapping/broken tables
+                // break out of loop for overlapping/reversed/broken tables
                 let start = record.start_glyph_id().to_u32();
-                if start < last {
+                let end = record.end_glyph_id().to_u32();
+                if start < last || end < start {
                     break;
                 }
-                let end = record.end_glyph_id().to_u32();
-                last = end;
-                if start <= end {
-                    out.insert_range_from(glyphs, GlyphId::new(start)..=GlyphId::new(end));
-                }
+                last = end + 1;
+                out.insert_range_from(glyphs, GlyphId::new(start)..=GlyphId::new(end));
             }
             out
         }
@@ -1238,11 +1233,11 @@ fn intersected_range_class_glyphs<R: ClassRange>(
         for range in records {
             let range_start = range.start_gid();
             let range_end = range.end_gid();
-            if range_start > range_end || range.class_value() == 0 {
-                continue;
-            }
-            if range_start > last {
+            if range_start > last || range_start > range_end {
                 break;
+            }
+            if range.class_value() == 0 {
+                continue;
             }
             if start < range_start {
                 out.insert_range_from(glyphs, GlyphId::new(start)..=GlyphId::new(range_start - 1));
@@ -1261,16 +1256,26 @@ fn intersected_range_class_glyphs<R: ClassRange>(
         return out;
     }
 
+    // Each glyph is walked at most once: overlapping or out-of-order ranges
+    // are intersected only past what earlier ranges of this class covered.
+    let mut next = first;
     for range in records {
         let range_start = range.start_gid();
         let range_end = range.end_gid();
-        if range_start > last {
+        if range_start > last || range_start > range_end {
             break;
         }
-        if range.class_value() != class || range_end < first || range_start > range_end {
+        if range.class_value() != class || range_end < next {
             continue;
         }
-        out.insert_range_from(glyphs, GlyphId::new(range_start)..=GlyphId::new(range_end));
+        out.insert_range_from(
+            glyphs,
+            GlyphId::new(range_start.max(next))..=GlyphId::new(range_end.min(last)),
+        );
+        if range_end >= last {
+            break;
+        }
+        next = range_end + 1;
     }
     out
 }
@@ -1330,14 +1335,11 @@ fn range_glyphs_by_class<R: ClassRange>(
         };
         let range_start = range.start_gid();
         let range_end = range.end_gid();
-        let class = u32::from(range.class_value());
-        if range_start > range_end || class == 0 {
-            continue;
-        }
-        if range_start > last {
+        if range_start > last || range_start > range_end {
             break;
         }
-        if range_end < cur {
+        let class = u32::from(range.class_value());
+        if class == 0 || range_end < cur {
             continue;
         }
         if cur < range_start {
@@ -1810,10 +1812,9 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn coverage_format2_intersect_set() {
-        // Ranges 5..=9, 30..=39, a reversed range 50..=45 (which covers just
-        // glyph 50), 46..=60, and 20..=25 (which starts before the previous
-        // range ends and so stops the walk).
-        let words: [u16; 17] = [2, 5, 5, 9, 0, 30, 39, 5, 50, 45, 15, 46, 60, 16, 20, 25, 31];
+        // Ranges 5..=9, 30..=39, 46..=60, and 20..=25 (which starts before the
+        // previous range ends and so stops the walk), followed by 70..=75.
+        let words: [u16; 17] = [2, 5, 5, 9, 0, 30, 39, 5, 46, 60, 15, 20, 25, 30, 70, 75, 36];
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
         let coverage = CoverageFormat2::read(FontData::new(&bytes)).unwrap();
         let intersect = |glyphs: &[u32]| {
@@ -1824,7 +1825,7 @@ mod tests {
         let all: Vec<u32> = (0..100).chain([70000]).collect();
         let expected: Vec<u32> = (5..=9).chain(30..=39).chain(46..=60).collect();
         assert_eq!(intersect(&all), expected);
-        assert_eq!(intersect(&[7, 22, 45, 50]), [7, 50]);
+        assert_eq!(intersect(&[7, 22, 45, 50, 72]), [7, 50]);
         assert_eq!(intersect(&[3, 100]), [] as [u32; 0]);
         assert_eq!(intersect(&[]), [] as [u32; 0]);
     }
@@ -2456,5 +2457,80 @@ mod tests {
         let classdef = ClassDef::default();
         assert_eq!(classdef.population(), 0);
         assert_eq!(classdef.iter().count(), 0);
+    }
+
+    /// Reversed and overlapping range records must not move the walk cursor
+    /// backward in CoverageFormat2/4 or ClassDefFormat2/4 intersections.
+    #[test]
+    fn intersections_with_overlapping_range_records() {
+        use font_test_data::bebuffer::BeBuffer;
+
+        let glyphs: IntSet<GlyphId> = [0, 1, 2, 10, 11, 12]
+            .map(GlyphId::new)
+            .into_iter()
+            .collect();
+        let low: IntSet<GlyphId> = [0, 1, 2].map(GlyphId::new).into_iter().collect();
+        let high: IntSet<GlyphId> = [10, 11, 12].map(GlyphId::new).into_iter().collect();
+
+        // CoverageFormat2: (0..=5), reversed (5..=0), (0..=2), (10..=12).
+        // The reversed range stops the walk, so later records aren't reached.
+        let cov2 = BeBuffer::new()
+            .extend([2u16, 4])
+            .extend([0u16, 5, 0, 5, 0, 0, 0, 2, 0, 10, 12, 0]);
+        let cov2 = CoverageTable::read(FontData::new(&cov2)).unwrap();
+        assert_eq!(cov2.intersect_set(&glyphs), low);
+
+        // CoverageFormat4: same pattern with 24-bit glyph IDs.
+        let mut cov4 = BeBuffer::new().push(4u16).push(Uint24::new(4));
+        for (start, end) in [(0u32, 5), (5, 0), (0, 2), (10, 12)] {
+            cov4 = cov4
+                .push(Uint24::new(start))
+                .push(Uint24::new(end))
+                .push(Uint24::new(0));
+        }
+        let cov4 = CoverageTable::read(FontData::new(&cov4)).unwrap();
+        assert_eq!(cov4.intersect_set(&glyphs), low);
+
+        // Endpoint-overlapping ranges (0..=2), (2..=5), (10..=12): sharing an
+        // endpoint also stops the walk in both Format2 and Format4.
+        let cov2_touch = BeBuffer::new()
+            .extend([2u16, 3])
+            .extend([0u16, 2, 0, 2, 5, 3, 10, 12, 7]);
+        let cov2_touch = CoverageTable::read(FontData::new(&cov2_touch)).unwrap();
+        assert_eq!(cov2_touch.intersect_set(&glyphs), low);
+
+        let mut cov4_touch = BeBuffer::new().push(4u16).push(Uint24::new(3));
+        for (start, end) in [(0u32, 2), (2, 5), (10, 12)] {
+            cov4_touch = cov4_touch
+                .push(Uint24::new(start))
+                .push(Uint24::new(end))
+                .push(Uint24::new(0));
+        }
+        let cov4_touch = CoverageTable::read(FontData::new(&cov4_touch)).unwrap();
+        assert_eq!(cov4_touch.intersect_set(&glyphs), low);
+
+        // ClassDefFormat2 & Format4: (10..=12, class 1) followed by out-of-order
+        // (0..=2, class 1); the cursor must stay monotonic so (0..=2) is skipped.
+        let cd2 = BeBuffer::new().extend([2u16, 2, 10, 12, 1, 0, 2, 1]);
+        let cd2 = ClassDef::read(FontData::new(&cd2)).unwrap();
+        assert_eq!(cd2.intersected_class_glyphs(&glyphs, 1), high);
+
+        // ClassDefFormat2 with a reversed range: walk stops at the reversed range.
+        let cd2_rev = BeBuffer::new().extend([2u16, 3, 0, 2, 1, 5, 3, 1, 10, 12, 1]);
+        let cd2_rev = ClassDef::read(FontData::new(&cd2_rev)).unwrap();
+        assert_eq!(cd2_rev.intersected_class_glyphs(&glyphs, 1), low);
+        assert_eq!(cd2_rev.intersected_class_glyphs(&glyphs, 0), high);
+
+        let cd4 = BeBuffer::new()
+            .push(4u16)
+            .push(Uint24::new(2))
+            .push(Uint24::new(10))
+            .push(Uint24::new(12))
+            .push(1u16)
+            .push(Uint24::new(0))
+            .push(Uint24::new(2))
+            .push(1u16);
+        let cd4 = ClassDef::read(FontData::new(&cd4)).unwrap();
+        assert_eq!(cd4.intersected_class_glyphs(&glyphs, 1), high);
     }
 }
