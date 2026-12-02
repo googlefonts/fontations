@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::io::Read;
+use std::sync::OnceLock;
 
 use font_types::Fixed;
 use font_types::Int24;
@@ -47,14 +48,322 @@ pub struct PatchMap {
     tables: [Option<IftTable>; 2],
 }
 
-/// # TODO
+/// Computes the union of many `IntSet<u32>`s using pairwise carry-merge reduction to avoid
+/// O(N * pages) quadratic page scanning when merging hundreds of entries.
+fn union_int_sets<'a>(sets: impl IntoIterator<Item = &'a IntSet<u32>>) -> IntSet<u32> {
+    let mut stack: Vec<Option<IntSet<u32>>> = Vec::new();
+    for set in sets {
+        if set.is_empty() {
+            continue;
+        }
+        let mut cur = set.clone();
+        let mut level = 0;
+        loop {
+            if level == stack.len() {
+                stack.push(Some(cur));
+                break;
+            }
+            if let Some(mut existing) = stack[level].take() {
+                existing.union(&cur);
+                cur = existing;
+                level += 1;
+            } else {
+                stack[level] = Some(cur);
+                break;
+            }
+        }
+    }
+    let mut result = IntSet::empty();
+    for part in stack.into_iter().flatten() {
+        if result.is_empty() {
+            result = part;
+        } else {
+            result.union(&part);
+        }
+    }
+    result
+}
+
+/// Partitioned pre-filter index for accelerating [`IftTable::has_intersecting_patches`].
 ///
-/// Optionally store indexes or other data to accelerate intersection.
+/// Built lazily on the first `has_intersecting_patches` call so [`PatchMap::new`] incurs
+/// zero extra decoding overhead.
+#[derive(Clone, Debug, Default)]
+struct IftTableIndex {
+    has_unconditional_leaf: bool,
+
+    // Non-ignored leaf entries with empty features, empty design space, and non-empty codepoints.
+    // Exact equivalence: some entry matches iff query codepoints intersect `plain_cp_union`.
+    plain_cp_union: IntSet<u32>,
+
+    // Non-ignored leaf entries with empty features, empty codepoints, and non-empty design space.
+    // Exact equivalence: some entry matches iff query design space intersects `ds_only_union`.
+    ds_only_union: HashMap<Tag, RangeSet<Fixed>>,
+
+    // Non-ignored leaf entries with empty features, non-empty design space, and non-empty codepoints.
+    ds_and_cp_union: IntSet<u32>,
+    ds_and_cp_indices: Vec<usize>,
+
+    // Non-ignored leaf entries with non-empty features.
+    feature_union: Vec<Tag>,
+    feature_has_empty_cp: bool,
+    feature_cp_union: IntSet<u32>,
+    feature_gated_indices: Vec<usize>,
+
+    // Non-ignored parent entries (non-empty `child_indices`), bucketed by sound necessary
+    // conditions derived bottom-up from the child DAG.
+    parent_feature_union: Vec<Tag>,
+    parent_feature_gated_indices: Vec<usize>,
+
+    parent_cp_union: IntSet<u32>,
+    parent_cp_gated_indices: Vec<usize>,
+
+    parent_ds_gated_indices: Vec<usize>,
+    parent_unrestricted_indices: Vec<usize>,
+}
+
+enum CpNecessity {
+    Unrestricted,
+    EntryRef(usize),
+    Owned(IntSet<u32>),
+}
+
+enum FeatNecessity {
+    Unrestricted,
+    Restricted(Vec<Tag>),
+}
+
+impl IftTableIndex {
+    fn build(entries: &[Entry]) -> Self {
+        let mut index = Self::default();
+        let mut has_non_ignored_parents = false;
+        let mut plain_cp_sets: Vec<&IntSet<u32>> = Vec::new();
+        let mut ds_and_cp_sets: Vec<&IntSet<u32>> = Vec::new();
+        let mut feature_cp_sets: Vec<&IntSet<u32>> = Vec::new();
+
+        for (order, entry) in entries.iter().enumerate() {
+            if entry.ignored {
+                continue;
+            }
+            if !entry.child_indices.is_empty() {
+                has_non_ignored_parents = true;
+                continue;
+            }
+
+            let has_cp = !entry.subset_definition.codepoints.is_empty();
+            let has_feat = !entry.subset_definition.feature_tags.is_empty();
+            let has_ds = !entry.subset_definition.design_space.is_empty();
+
+            if has_feat {
+                match &entry.subset_definition.feature_tags {
+                    FeatureSet::Set(tags) => index.feature_union.extend(tags.iter().copied()),
+                    FeatureSet::All => {
+                        index.parent_unrestricted_indices.push(order);
+                        continue;
+                    }
+                }
+                if has_cp {
+                    feature_cp_sets.push(&entry.subset_definition.codepoints);
+                } else {
+                    index.feature_has_empty_cp = true;
+                }
+                index.feature_gated_indices.push(order);
+            } else if has_ds {
+                if has_cp {
+                    ds_and_cp_sets.push(&entry.subset_definition.codepoints);
+                    index.ds_and_cp_indices.push(order);
+                } else {
+                    match &entry.subset_definition.design_space {
+                        DesignSpace::Ranges(ranges) => {
+                            for (tag, segs) in ranges {
+                                index
+                                    .ds_only_union
+                                    .entry(*tag)
+                                    .or_default()
+                                    .extend(segs.iter());
+                            }
+                        }
+                        DesignSpace::All => {
+                            index.parent_unrestricted_indices.push(order);
+                        }
+                    }
+                }
+            } else if has_cp {
+                plain_cp_sets.push(&entry.subset_definition.codepoints);
+            } else {
+                index.has_unconditional_leaf = true;
+            }
+        }
+
+        index.plain_cp_union = union_int_sets(plain_cp_sets);
+        index.ds_and_cp_union = union_int_sets(ds_and_cp_sets);
+        if !index.feature_has_empty_cp {
+            index.feature_cp_union = union_int_sets(feature_cp_sets);
+        }
+        index.feature_union.sort_unstable();
+        index.feature_union.dedup();
+
+        if has_non_ignored_parents {
+            index.build_parent_buckets(entries);
+        }
+
+        index
+    }
+
+    fn build_parent_buckets(&mut self, entries: &[Entry]) {
+        // Compute sound necessary conditions for every entry in topological order
+        // (decode_entries enforces `child_index < order`).
+        let mut cp_req: Vec<CpNecessity> = Vec::with_capacity(entries.len());
+        let mut feat_req: Vec<FeatNecessity> = Vec::with_capacity(entries.len());
+        let mut ds_unrestricted: Vec<bool> = Vec::with_capacity(entries.len());
+
+        for (i, entry) in entries.iter().enumerate() {
+            let self_cp = if entry.subset_definition.codepoints.is_empty() {
+                CpNecessity::Unrestricted
+            } else {
+                CpNecessity::EntryRef(i)
+            };
+            let self_feat = match &entry.subset_definition.feature_tags {
+                FeatureSet::Set(tags) if !tags.is_empty() => {
+                    FeatNecessity::Restricted(tags.iter().copied().collect())
+                }
+                _ => FeatNecessity::Unrestricted,
+            };
+            let self_ds_unrestricted = entry.subset_definition.design_space.is_empty();
+
+            if entry.child_indices.is_empty() || !entry.child_indices.iter().all(|&c| c < i) {
+                cp_req.push(self_cp);
+                feat_req.push(self_feat);
+                ds_unrestricted.push(self_ds_unrestricted);
+                continue;
+            }
+
+            let children_cp = if !matches!(self_cp, CpNecessity::Unrestricted) {
+                CpNecessity::Unrestricted
+            } else if entry.conjunctive_child_match {
+                let mut best: Option<usize> = None;
+                for &c in &entry.child_indices {
+                    if !matches!(cp_req[c], CpNecessity::Unrestricted) {
+                        best = Some(c);
+                        break;
+                    }
+                }
+                match best {
+                    None => CpNecessity::Unrestricted,
+                    Some(c) => match &cp_req[c] {
+                        CpNecessity::Unrestricted => CpNecessity::Unrestricted,
+                        CpNecessity::EntryRef(idx) => CpNecessity::EntryRef(*idx),
+                        CpNecessity::Owned(set) => CpNecessity::Owned(set.clone()),
+                    },
+                }
+            } else if entry
+                .child_indices
+                .iter()
+                .any(|&c| matches!(cp_req[c], CpNecessity::Unrestricted))
+            {
+                CpNecessity::Unrestricted
+            } else {
+                let set = union_int_sets(entry.child_indices.iter().map(|&c| match &cp_req[c] {
+                    CpNecessity::EntryRef(idx) => &entries[*idx].subset_definition.codepoints,
+                    CpNecessity::Owned(st) => st,
+                    CpNecessity::Unrestricted => unreachable!(),
+                }));
+                CpNecessity::Owned(set)
+            };
+
+            let children_feat = if !matches!(self_feat, FeatNecessity::Unrestricted) {
+                FeatNecessity::Unrestricted
+            } else if entry.conjunctive_child_match {
+                entry
+                    .child_indices
+                    .iter()
+                    .find_map(|&c| match &feat_req[c] {
+                        FeatNecessity::Restricted(tags) => {
+                            Some(FeatNecessity::Restricted(tags.clone()))
+                        }
+                        FeatNecessity::Unrestricted => None,
+                    })
+                    .unwrap_or(FeatNecessity::Unrestricted)
+            } else if entry
+                .child_indices
+                .iter()
+                .any(|&c| matches!(feat_req[c], FeatNecessity::Unrestricted))
+            {
+                FeatNecessity::Unrestricted
+            } else {
+                let mut tags = Vec::new();
+                for &c in &entry.child_indices {
+                    if let FeatNecessity::Restricted(child_tags) = &feat_req[c] {
+                        tags.extend_from_slice(child_tags);
+                    }
+                }
+                tags.sort_unstable();
+                tags.dedup();
+                FeatNecessity::Restricted(tags)
+            };
+
+            let children_ds_unrestricted = if entry.conjunctive_child_match {
+                entry.child_indices.iter().all(|&c| ds_unrestricted[c])
+            } else {
+                entry.child_indices.iter().any(|&c| ds_unrestricted[c])
+            };
+
+            let final_cp = match self_cp {
+                CpNecessity::Unrestricted => children_cp,
+                other => other,
+            };
+            let final_feat = match self_feat {
+                FeatNecessity::Unrestricted => children_feat,
+                other => other,
+            };
+            let final_ds_unrestricted = self_ds_unrestricted && children_ds_unrestricted;
+
+            cp_req.push(final_cp);
+            feat_req.push(final_feat);
+            ds_unrestricted.push(final_ds_unrestricted);
+        }
+
+        let mut parent_cp_sets: Vec<&IntSet<u32>> = Vec::new();
+        for (i, entry) in entries.iter().enumerate() {
+            if entry.ignored || entry.child_indices.is_empty() {
+                continue;
+            }
+            match &feat_req[i] {
+                FeatNecessity::Restricted(tags) => {
+                    self.parent_feature_union.extend_from_slice(tags);
+                    self.parent_feature_gated_indices.push(i);
+                }
+                FeatNecessity::Unrestricted => match &cp_req[i] {
+                    CpNecessity::EntryRef(idx) => {
+                        parent_cp_sets.push(&entries[*idx].subset_definition.codepoints);
+                        self.parent_cp_gated_indices.push(i);
+                    }
+                    CpNecessity::Owned(set) => {
+                        parent_cp_sets.push(set);
+                        self.parent_cp_gated_indices.push(i);
+                    }
+                    CpNecessity::Unrestricted => {
+                        if !ds_unrestricted[i] {
+                            self.parent_ds_gated_indices.push(i);
+                        } else {
+                            self.parent_unrestricted_indices.push(i);
+                        }
+                    }
+                },
+            }
+        }
+
+        self.parent_cp_union = union_int_sets(parent_cp_sets);
+        self.parent_feature_union.sort_unstable();
+        self.parent_feature_union.dedup();
+    }
+}
+
 #[derive(Clone, Debug)]
 struct IftTable {
     tag: IftTableTag,
     entries: Vec<Entry>,
-    has_children: bool,
+    index: OnceLock<IftTableIndex>,
 }
 
 impl PatchMap {
@@ -112,6 +421,89 @@ impl PatchMap {
     /// Iterates over the mapping tables present in the font, "IFT" before "IFTX".
     fn tables(&self) -> impl Iterator<Item = &IftTable> {
         self.tables.iter().filter_map(Option::as_ref)
+    }
+}
+
+/// A monotone cache that accelerates repeated [`PatchMap::has_intersecting_patches`]
+/// queries that return `false`.
+///
+/// Because IFT patch map intersection (including conjunctive Format 2 child graphs) is
+/// strictly monotone, once a superset `S` is verified to have no intersecting patches,
+/// any subset `R ⊆ S` is guaranteed to also have no intersecting patches.
+///
+/// A `SafeSubsetCache` is tied to a single [`PatchMap`] instance. Call
+/// [`SafeSubsetCache::clear`] (or create a new cache) whenever the font is patched and
+/// a new [`PatchMap`] is constructed.
+#[derive(Clone, Debug, Default)]
+pub struct SafeSubsetCache {
+    safe_subset: SubsetDefinition,
+    verified: bool,
+}
+
+impl SafeSubsetCache {
+    /// Creates a new empty safe-subset cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears all cached safe-subset state.
+    ///
+    /// Must be called whenever the associated [`PatchMap`] changes (e.g. after applying patches).
+    pub fn clear(&mut self) {
+        self.safe_subset.codepoints.clear();
+        match &mut self.safe_subset.feature_tags {
+            FeatureSet::Set(set) => set.clear(),
+            FeatureSet::All => self.safe_subset.feature_tags = FeatureSet::default(),
+        }
+        match &mut self.safe_subset.design_space {
+            DesignSpace::Ranges(ranges) => ranges.clear(),
+            DesignSpace::All => self.safe_subset.design_space = DesignSpace::default(),
+        }
+        self.verified = false;
+    }
+
+    /// Returns true if [`PatchMap::intersecting_patches`] will return any patches for
+    /// `subset_definition`, using and updating the cached monotone safe superset.
+    pub fn has_intersecting_patches(
+        &mut self,
+        patch_map: &PatchMap,
+        subset_definition: &SubsetDefinition,
+    ) -> bool {
+        if self.verified && self.is_superset_of(subset_definition) {
+            return false;
+        }
+
+        if !self.verified {
+            if !patch_map.has_intersecting_patches(subset_definition) {
+                self.safe_subset = subset_definition.clone();
+                self.verified = true;
+                return false;
+            }
+            return true;
+        }
+
+        // Verify the union `safe_subset ∪ subset_definition` before growing `safe_subset`,
+        // preserving 100% soundness for conjunctive entries and cross-dimension conjunctions.
+        let mut candidate = self.safe_subset.clone();
+        candidate.union(subset_definition);
+        if !patch_map.has_intersecting_patches(&candidate) {
+            self.safe_subset = candidate;
+            return false;
+        }
+
+        patch_map.has_intersecting_patches(subset_definition)
+    }
+
+    fn is_superset_of(&self, subset_definition: &SubsetDefinition) -> bool {
+        subset_definition
+            .codepoints
+            .is_subset(&self.safe_subset.codepoints)
+            && subset_definition
+                .feature_tags
+                .is_subset(&self.safe_subset.feature_tags)
+            && subset_definition
+                .design_space
+                .is_subset(&self.safe_subset.design_space)
     }
 }
 
@@ -325,6 +717,37 @@ impl<'a> EntryIntersectionBoolCache<'a> {
     }
 }
 
+fn feature_set_intersects_sorted(feature_tags: &FeatureSet, sorted_tags: &[Tag]) -> bool {
+    if sorted_tags.is_empty() {
+        return false;
+    }
+    match feature_tags {
+        FeatureSet::All => true,
+        FeatureSet::Set(query) => {
+            if query.is_empty() {
+                return false;
+            }
+            if sorted_tags.len() <= query.len() {
+                sorted_tags.iter().any(|t| query.contains(t))
+            } else {
+                query.iter().any(|t| sorted_tags.binary_search(t).is_ok())
+            }
+        }
+    }
+}
+
+fn design_space_intersects_map(
+    query_ds: &DesignSpace,
+    target_ranges: &HashMap<Tag, RangeSet<Fixed>>,
+) -> bool {
+    match query_ds {
+        DesignSpace::All => !target_ranges.is_empty(),
+        DesignSpace::Ranges(query_ranges) => {
+            !query_ranges.is_empty() && Entry::design_space_intersects(target_ranges, query_ranges)
+        }
+    }
+}
+
 impl IftTable {
     fn new(data: FontData, tag: fn(CompatibilityId) -> IftTableTag) -> Result<IftTable, ReadError> {
         let map = IftPatchMap::read(data)?;
@@ -334,56 +757,178 @@ impl IftTable {
         }
         let id = map.compatibility_id();
         let entries = Self::decode_entries(&map)?;
-        let has_children = entries
-            .iter()
-            .any(|e| !e.ignored && !e.child_indices.is_empty());
-        Ok(IftTable {
-            tag: tag(id),
+        Ok(Self::from_entries(tag(id), entries))
+    }
+
+    fn from_entries(tag: IftTableTag, entries: Vec<Entry>) -> Self {
+        IftTable {
+            tag,
             entries,
-            has_children,
-        })
+            index: OnceLock::new(),
+        }
+    }
+
+    fn index(&self) -> &IftTableIndex {
+        self.index
+            .get_or_init(|| IftTableIndex::build(&self.entries))
     }
 
     fn has_intersecting_patches(&self, subset_definition: &SubsetDefinition) -> bool {
-        if !self.has_children {
-            return self
-                .entries
-                .iter()
-                .filter(|entry| !entry.ignored)
-                .any(|entry| entry.intersects(subset_definition));
+        let idx = self.index();
+        if idx.has_unconditional_leaf {
+            return true;
         }
 
-        self.has_intersecting_patches_with_children(subset_definition)
+        // 1. Plain codepoint leaves (exact equivalence)
+        if !idx.plain_cp_union.is_empty()
+            && idx
+                .plain_cp_union
+                .intersects_set(&subset_definition.codepoints)
+        {
+            return true;
+        }
+
+        // 2. Design-space-only leaves (exact equivalence)
+        if !idx.ds_only_union.is_empty()
+            && design_space_intersects_map(&subset_definition.design_space, &idx.ds_only_union)
+        {
+            return true;
+        }
+
+        // 3. Design-space + codepoints leaves
+        if !idx.ds_and_cp_indices.is_empty()
+            && !subset_definition.design_space.is_empty()
+            && idx
+                .ds_and_cp_union
+                .intersects_set(&subset_definition.codepoints)
+        {
+            for &order in &idx.ds_and_cp_indices {
+                if self.entries[order].intersects(subset_definition) {
+                    return true;
+                }
+            }
+        }
+
+        // 4. Feature-gated leaves
+        if !idx.feature_gated_indices.is_empty()
+            && feature_set_intersects_sorted(&subset_definition.feature_tags, &idx.feature_union)
+            && (idx.feature_has_empty_cp
+                || idx
+                    .feature_cp_union
+                    .intersects_set(&subset_definition.codepoints))
+        {
+            for &order in &idx.feature_gated_indices {
+                if self.entries[order].intersects(subset_definition) {
+                    return true;
+                }
+            }
+        }
+
+        // 5. Parent entries (with child indices), pre-filtered by bottom-up necessary conditions.
+        let check_unrestricted = !idx.parent_unrestricted_indices.is_empty();
+        let check_ds =
+            !idx.parent_ds_gated_indices.is_empty() && !subset_definition.design_space.is_empty();
+        let check_cp = !idx.parent_cp_gated_indices.is_empty()
+            && idx
+                .parent_cp_union
+                .intersects_set(&subset_definition.codepoints);
+        let check_feat = !idx.parent_feature_gated_indices.is_empty()
+            && feature_set_intersects_sorted(
+                &subset_definition.feature_tags,
+                &idx.parent_feature_union,
+            );
+
+        if check_unrestricted || check_ds || check_cp || check_feat {
+            return self.has_intersecting_parents(
+                subset_definition,
+                idx,
+                check_unrestricted,
+                check_ds,
+                check_cp,
+                check_feat,
+            );
+        }
+
+        false
     }
 
     #[inline(never)]
-    fn has_intersecting_patches_with_children(&self, subset_definition: &SubsetDefinition) -> bool {
+    fn has_intersecting_parents(
+        &self,
+        subset_definition: &SubsetDefinition,
+        idx: &IftTableIndex,
+        check_unrestricted: bool,
+        check_ds: bool,
+        check_cp: bool,
+        check_feat: bool,
+    ) -> bool {
         let len = self.entries.len();
         if len <= 256 {
             let mut stack_cache = [EntryIntersectionState::Unknown; 256];
-            self.has_intersecting_patches_with_cache(subset_definition, &mut stack_cache[..len])
+            self.has_intersecting_parents_with_cache(
+                subset_definition,
+                idx,
+                &mut stack_cache[..len],
+                check_unrestricted,
+                check_ds,
+                check_cp,
+                check_feat,
+            )
         } else if len <= 1024 {
             let mut stack_cache = [EntryIntersectionState::Unknown; 1024];
-            self.has_intersecting_patches_with_cache(subset_definition, &mut stack_cache[..len])
+            self.has_intersecting_parents_with_cache(
+                subset_definition,
+                idx,
+                &mut stack_cache[..len],
+                check_unrestricted,
+                check_ds,
+                check_cp,
+                check_feat,
+            )
         } else {
             let mut heap_cache = vec![EntryIntersectionState::Unknown; len];
-            self.has_intersecting_patches_with_cache(subset_definition, &mut heap_cache)
+            self.has_intersecting_parents_with_cache(
+                subset_definition,
+                idx,
+                &mut heap_cache,
+                check_unrestricted,
+                check_ds,
+                check_cp,
+                check_feat,
+            )
         }
     }
 
-    fn has_intersecting_patches_with_cache(
+    #[allow(clippy::too_many_arguments)]
+    fn has_intersecting_parents_with_cache(
         &self,
         subset_definition: &SubsetDefinition,
+        idx: &IftTableIndex,
         cache: &mut [EntryIntersectionState],
+        check_unrestricted: bool,
+        check_ds: bool,
+        check_cp: bool,
+        check_feat: bool,
     ) -> bool {
         let mut entry_intersection_cache = EntryIntersectionBoolCache {
             target_subset_definition: subset_definition,
             entries: &self.entries,
             cache,
         };
-        for (order, entry) in self.entries.iter().enumerate() {
-            if !entry.ignored && entry_intersection_cache.intersects_entry(order, entry) {
-                return true;
+        let buckets: [(bool, &[usize]); 4] = [
+            (check_unrestricted, &idx.parent_unrestricted_indices),
+            (check_ds, &idx.parent_ds_gated_indices),
+            (check_cp, &idx.parent_cp_gated_indices),
+            (check_feat, &idx.parent_feature_gated_indices),
+        ];
+        for (active, indices) in buckets {
+            if !active {
+                continue;
+            }
+            for &order in indices {
+                if entry_intersection_cache.intersects_entry(order, &self.entries[order]) {
+                    return true;
+                }
             }
         }
         false
@@ -1066,6 +1611,21 @@ impl FeatureSet {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::All => false,
+            Self::Set(set) => set.is_empty(),
+        }
+    }
+
+    fn is_subset(&self, other: &Self) -> bool {
+        match (self, other) {
+            (_, Self::All) => true,
+            (Self::All, Self::Set(_)) => false,
+            (Self::Set(a), Self::Set(b)) => a.is_empty() || (a.len() <= b.len() && a.is_subset(b)),
+        }
+    }
+
     /// Add tag to this feature set.
     ///
     /// Returns true if the tag was newly inserted.
@@ -1107,6 +1667,35 @@ impl DesignSpace {
         match self {
             Self::All => false,
             Self::Ranges(ranges) => ranges.is_empty(),
+        }
+    }
+
+    fn is_subset(&self, other: &Self) -> bool {
+        match (self, other) {
+            (_, Self::All) => true,
+            (Self::All, Self::Ranges(_)) => false,
+            (Self::Ranges(a), Self::Ranges(b)) => {
+                for (tag, a_ranges) in a {
+                    if a_ranges.is_empty() {
+                        continue;
+                    }
+                    let Some(b_ranges) = b.get(tag) else {
+                        return false;
+                    };
+                    // Because RangeSet merges overlapping and adjacent ranges into disjoint
+                    // intervals, a range `ar` is covered by `b_ranges` iff a single interval
+                    // in `b_ranges` covers `ar`.
+                    for ar in a_ranges.iter() {
+                        if !b_ranges
+                            .iter()
+                            .any(|br| br.start() <= ar.start() && ar.end() <= br.end())
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
         }
     }
 }
@@ -1258,7 +1847,7 @@ impl Entry {
         }
 
         let features_intersects = match &self.subset_definition.feature_tags {
-            FeatureSet::All => subset_definition.feature_tags.len() > 0,
+            FeatureSet::All => !subset_definition.feature_tags.is_empty(),
             FeatureSet::Set(set) => match &subset_definition.feature_tags {
                 FeatureSet::All => true,
                 FeatureSet::Set(other) => {
@@ -2735,11 +3324,7 @@ mod tests {
                 application_flag_bit_index: (leaf_count + 1) as u32,
             });
 
-            let table = IftTable {
-                tag: IftTableTag::Ift(compat_id()),
-                entries,
-                has_children: true,
-            };
+            let table = IftTable::from_entries(IftTableTag::Ift(compat_id()), entries);
             let patch_map = PatchMap {
                 tables: [Some(table), None],
             };
@@ -2770,5 +3355,305 @@ mod tests {
             assert!(patch_map
                 .has_intersecting_patches(&SubsetDefinition::codepoints(IntSet::from([cp3]))));
         }
+    }
+
+    fn make_test_entry(
+        subset_definition: SubsetDefinition,
+        child_indices: Vec<usize>,
+        conjunctive_child_match: bool,
+        ignored: bool,
+        bit_index: u32,
+    ) -> Entry {
+        Entry {
+            subset_definition,
+            child_indices,
+            conjunctive_child_match,
+            ignored,
+            url: PatchUrl::new("patch"),
+            preload_urls: vec![],
+            format: PatchFormat::GlyphKeyed,
+            application_flag_bit_index: bit_index,
+        }
+    }
+
+    #[test]
+    fn partitioned_index_matches_intersecting_patches_all_buckets() {
+        let wght = Tag::new(b"wght");
+        let smcp = Tag::new(b"smcp");
+        let liga = Tag::new(b"liga");
+
+        let entries = vec![
+            // 0: plain_cp (non-ASCII Cyrillic)
+            make_test_entry(
+                SubsetDefinition::codepoints(IntSet::from([0x0410, 0x0411])),
+                vec![],
+                false,
+                false,
+                0,
+            ),
+            // 1: ds_and_cp (wght 100..=400 + non-Latin Greek) - tests the Roboto nuance
+            make_test_entry(
+                SubsetDefinition::new(
+                    IntSet::from([0x0391]),
+                    Default::default(),
+                    DesignSpace::from([(
+                        wght,
+                        [Fixed::from_i32(100)..=Fixed::from_i32(400)]
+                            .into_iter()
+                            .collect(),
+                    )]),
+                ),
+                vec![],
+                false,
+                false,
+                1,
+            ),
+            // 2: ds_only (wght 500..=900)
+            make_test_entry(
+                SubsetDefinition::new(
+                    IntSet::empty(),
+                    Default::default(),
+                    DesignSpace::from([(
+                        wght,
+                        [Fixed::from_i32(500)..=Fixed::from_i32(900)]
+                            .into_iter()
+                            .collect(),
+                    )]),
+                ),
+                vec![],
+                false,
+                false,
+                2,
+            ),
+            // 3: feature_gated (smcp + Basic Latin 'A')
+            make_test_entry(
+                SubsetDefinition::new(
+                    IntSet::from([b'A' as u32]),
+                    FeatureSet::from([smcp]),
+                    Default::default(),
+                ),
+                vec![],
+                false,
+                false,
+                3,
+            ),
+            // 4: ignored child leaf for parent test ('Z')
+            make_test_entry(
+                SubsetDefinition::codepoints(IntSet::from([b'Z' as u32])),
+                vec![],
+                false,
+                true,
+                4,
+            ),
+            // 5: ignored child leaf with feature liga
+            make_test_entry(
+                SubsetDefinition::new(
+                    IntSet::empty(),
+                    FeatureSet::from([liga]),
+                    Default::default(),
+                ),
+                vec![],
+                false,
+                true,
+                5,
+            ),
+            // 6: conjunctive parent requiring 'Z' AND liga
+            make_test_entry(SubsetDefinition::default(), vec![4, 5], true, false, 6),
+        ];
+
+        let patch_map = PatchMap {
+            tables: [
+                Some(IftTable::from_entries(
+                    IftTableTag::Ift(compat_id()),
+                    entries,
+                )),
+                None,
+            ],
+        };
+
+        let ds_400 = DesignSpace::from([(
+            wght,
+            [Fixed::from_i32(400)..=Fixed::from_i32(400)]
+                .into_iter()
+                .collect(),
+        )]);
+        let ds_700 = DesignSpace::from([(
+            wght,
+            [Fixed::from_i32(700)..=Fixed::from_i32(700)]
+                .into_iter()
+                .collect(),
+        )]);
+
+        let test_cases = [
+            // Ready hit: Basic Latin 'A' + default feature liga + wght=400 -> false!
+            (
+                SubsetDefinition::new(
+                    IntSet::from([b'A' as u32, b'B' as u32]),
+                    FeatureSet::from([liga]),
+                    ds_400.clone(),
+                ),
+                false,
+            ),
+            // Plain cp match (Cyrillic)
+            (SubsetDefinition::codepoints(IntSet::from([0x0410])), true),
+            // ds_and_cp: Greek without design space -> false
+            (SubsetDefinition::codepoints(IntSet::from([0x0391])), false),
+            // ds_and_cp: Greek with wght=400 -> true
+            (
+                SubsetDefinition::new(IntSet::from([0x0391]), Default::default(), ds_400.clone()),
+                true,
+            ),
+            // ds_only: Basic Latin with wght=700 -> true
+            (
+                SubsetDefinition::new(IntSet::from([b'A' as u32]), Default::default(), ds_700),
+                true,
+            ),
+            // feature_gated: 'A' + smcp -> true
+            (
+                SubsetDefinition::new(
+                    IntSet::from([b'A' as u32]),
+                    FeatureSet::from([smcp]),
+                    ds_400.clone(),
+                ),
+                true,
+            ),
+            // feature_gated: 'B' + smcp -> false
+            (
+                SubsetDefinition::new(
+                    IntSet::from([b'B' as u32]),
+                    FeatureSet::from([smcp]),
+                    ds_400.clone(),
+                ),
+                false,
+            ),
+            // conjunctive parent: 'Z' alone -> false
+            (
+                SubsetDefinition::codepoints(IntSet::from([b'Z' as u32])),
+                false,
+            ),
+            // conjunctive parent: 'Z' + liga -> true
+            (
+                SubsetDefinition::new(
+                    IntSet::from([b'Z' as u32]),
+                    FeatureSet::from([liga]),
+                    Default::default(),
+                ),
+                true,
+            ),
+            // Inverted codepoints (all) + empty features/ds -> true (matches plain_cp)
+            (SubsetDefinition::codepoints(IntSet::all()), true),
+            // All
+            (SubsetDefinition::all(), true),
+        ];
+
+        for (subset, expected) in test_cases {
+            let patches = patch_map.intersecting_patches(&subset).unwrap();
+            assert_eq!(
+                !patches.is_empty(),
+                expected,
+                "intersecting_patches unexpected for {subset:?}"
+            );
+            assert_eq!(
+                patch_map.has_intersecting_patches(&subset),
+                expected,
+                "has_intersecting_patches unexpected for {subset:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_subset_cache_sound_for_conjunctive_and_unconditional_entries() {
+        let smcp = Tag::new(b"smcp");
+        let entries = vec![
+            // 0: cross-dimension conjunction: 'A' + smcp
+            make_test_entry(
+                SubsetDefinition::new(
+                    IntSet::from([b'A' as u32]),
+                    FeatureSet::from([smcp]),
+                    Default::default(),
+                ),
+                vec![],
+                false,
+                false,
+                0,
+            ),
+            // 1, 2: ignored leaves for conjunctive child graph ('X' AND 'Y')
+            make_test_entry(
+                SubsetDefinition::codepoints(IntSet::from([b'X' as u32])),
+                vec![],
+                false,
+                true,
+                1,
+            ),
+            make_test_entry(
+                SubsetDefinition::codepoints(IntSet::from([b'Y' as u32])),
+                vec![],
+                false,
+                true,
+                2,
+            ),
+            // 3: conjunctive parent requiring 'X' AND 'Y'
+            make_test_entry(SubsetDefinition::default(), vec![1, 2], true, false, 3),
+        ];
+        let patch_map = PatchMap {
+            tables: [
+                Some(IftTable::from_entries(
+                    IftTableTag::Ift(compat_id()),
+                    entries,
+                )),
+                None,
+            ],
+        };
+        let mut cache = SafeSubsetCache::new();
+
+        // 'A' without smcp is safe
+        let q_a = SubsetDefinition::codepoints(IntSet::from([b'A' as u32]));
+        assert!(!cache.has_intersecting_patches(&patch_map, &q_a));
+        // Repeated query hits cache
+        assert!(!cache.has_intersecting_patches(&patch_map, &q_a));
+
+        // 'B' with smcp is safe on its own, but union with 'A' would trigger entry 0!
+        // Cache must return false for 'B'+smcp AND must NOT poison safe_subset.
+        let q_b_smcp = SubsetDefinition::new(
+            IntSet::from([b'B' as u32]),
+            FeatureSet::from([smcp]),
+            Default::default(),
+        );
+        assert!(!cache.has_intersecting_patches(&patch_map, &q_b_smcp));
+
+        // Now 'A' + smcp MUST return true!
+        let q_a_smcp = SubsetDefinition::new(
+            IntSet::from([b'A' as u32]),
+            FeatureSet::from([smcp]),
+            Default::default(),
+        );
+        assert!(cache.has_intersecting_patches(&patch_map, &q_a_smcp));
+
+        // Conjunctive child graph: 'X' safe, 'Y' safe, 'X'+'Y' must return true!
+        let q_x = SubsetDefinition::codepoints(IntSet::from([b'X' as u32]));
+        let q_y = SubsetDefinition::codepoints(IntSet::from([b'Y' as u32]));
+        let q_xy = SubsetDefinition::codepoints(IntSet::from([b'X' as u32, b'Y' as u32]));
+        assert!(!cache.has_intersecting_patches(&patch_map, &q_x));
+        assert!(!cache.has_intersecting_patches(&patch_map, &q_y));
+        assert!(cache.has_intersecting_patches(&patch_map, &q_xy));
+
+        // Unconditional entry must return true even on an empty first query!
+        let unconditional_map = PatchMap {
+            tables: [
+                Some(IftTable::from_entries(
+                    IftTableTag::Ift(compat_id()),
+                    vec![make_test_entry(
+                        SubsetDefinition::default(),
+                        vec![],
+                        false,
+                        false,
+                        0,
+                    )],
+                )),
+                None,
+            ],
+        };
+        cache.clear();
+        assert!(cache.has_intersecting_patches(&unconditional_map, &SubsetDefinition::default()));
     }
 }

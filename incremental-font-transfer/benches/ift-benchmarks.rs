@@ -2,7 +2,7 @@ use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criteri
 use font_types::{Fixed, Tag};
 use incremental_font_transfer::patch_group::{PatchGroup, UrlStatus};
 use incremental_font_transfer::patchmap::{
-    DesignSpace, FeatureSet, PatchMap, PatchUrl, SubsetDefinition,
+    DesignSpace, FeatureSet, PatchMap, PatchUrl, SafeSubsetCache, SubsetDefinition,
 };
 use read_fonts::collections::{IntSet, RangeSet};
 use read_fonts::FontRef;
@@ -255,6 +255,30 @@ fn bench_has_intersecting_patches_true(c: &mut Criterion) {
     }
 }
 
+fn bench_safe_subset_cache(c: &mut Criterion) {
+    for entry in FONTS {
+        let initial_subset = entry.initial_subset();
+        let (_, satisfied_bytes, _) = entry.prepare_expansion_request(
+            entry.font_bytes(),
+            PatchData::new(),
+            initial_subset.clone(),
+        );
+        let satisfied_map = PatchMap::new(&FontRef::new(&satisfied_bytes).unwrap()).unwrap();
+        let mut cache = SafeSubsetCache::new();
+        // Warm cache with initial_subset so steady-state queries hit the monotone safe superset.
+        assert!(!cache.has_intersecting_patches(&satisfied_map, &initial_subset));
+
+        c.bench_with_input(
+            BenchmarkId::new("patch-map/safe-cache/false", entry.name),
+            &(&satisfied_map, &initial_subset),
+            |b, &(map, subset)| {
+                let mut cache = cache.clone();
+                b.iter(|| cache.has_intersecting_patches(map, subset));
+            },
+        );
+    }
+}
+
 /// Measures the per-shaping-run cost of checking whether an already-satisfied font
 /// needs patches, starting from raw codepoint, feature tag, and variation coordinate slices
 /// (unlike `patch-map/has-intersecting/*`, which pre-builds `SubsetDefinition` outside timing).
@@ -346,7 +370,6 @@ fn bench_shaper_has_intersecting(c: &mut Criterion) {
         }
     }
 }
-
 fn bench_intersecting_patches_new_subset(c: &mut Criterion) {
     for entry in FONTS {
         let (_, satisfied_bytes, _) = entry.prepare_expansion_request(
@@ -468,6 +491,7 @@ criterion_group!(
     bench_patch_map_new,
     bench_has_intersecting_patches_false,
     bench_has_intersecting_patches_true,
+    bench_safe_subset_cache,
     bench_shaper_has_intersecting,
     bench_intersecting_patches_new_subset,
     bench_intersecting_patches_all,
