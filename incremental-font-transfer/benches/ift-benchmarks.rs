@@ -2,11 +2,11 @@ use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criteri
 use font_types::{Fixed, Tag};
 use incremental_font_transfer::patch_group::{PatchGroup, UrlStatus};
 use incremental_font_transfer::patchmap::{
-    DesignSpace, FeatureSet, PatchMap, PatchUrl, SafeSubsetCache, SubsetDefinition,
+    DesignSpace, FeatureSet, PatchMap, PatchUrl, SafeSubsetCache, SubsetDefinition, SubsetQuery,
 };
-use read_fonts::collections::{IntSet, RangeSet};
+use read_fonts::collections::IntSet;
 use read_fonts::FontRef;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 type PatchData = HashMap<PatchUrl, UrlStatus>;
@@ -75,16 +75,15 @@ const SHAPING_DESIGN_SPACE: &[(Tag, i32)] = &[
 ];
 
 fn shaping_feature_set() -> FeatureSet {
-    FeatureSet::Set(BTreeSet::from_iter(SHAPING_FEATURES.iter().copied()))
+    FeatureSet::from_iter(SHAPING_FEATURES.iter().copied())
 }
 
 fn shaping_design_space() -> DesignSpace {
-    let mut map = HashMap::<Tag, RangeSet<Fixed>>::new();
+    let mut ds = DesignSpace::empty();
     for &(tag, val) in SHAPING_DESIGN_SPACE {
-        let fixed = Fixed::from_i32(val);
-        map.entry(tag).or_default().insert(fixed..=fixed);
+        ds.insert_point(tag, Fixed::from_i32(val));
     }
-    DesignSpace::Ranges(map)
+    ds
 }
 
 struct ExpansionRequest {
@@ -306,13 +305,12 @@ fn bench_shaper_has_intersecting(c: &mut Criterion) {
                 b.iter(|| {
                     let mut cp_set = IntSet::empty();
                     cp_set.extend_unsorted(cps.iter().copied());
-                    let features =
-                        FeatureSet::Set(BTreeSet::from_iter(SHAPING_FEATURES.iter().copied()));
-                    let mut ds = HashMap::<Tag, RangeSet<Fixed>>::new();
+                    let features = FeatureSet::from_iter(SHAPING_FEATURES.iter().copied());
+                    let mut ds = DesignSpace::empty();
                     for &(tag, val) in axes {
-                        ds.entry(tag).or_default().insert(val..=val);
+                        ds.insert_point(tag, val);
                     }
-                    let subset = SubsetDefinition::new(cp_set, features, DesignSpace::Ranges(ds));
+                    let subset = SubsetDefinition::new(cp_set, features, ds);
                     map.has_intersecting_patches(&subset)
                 });
             },
@@ -325,23 +323,41 @@ fn bench_shaper_has_intersecting(c: &mut Criterion) {
             |b, &(map, cps, axes)| {
                 let mut subset = SubsetDefinition::default();
                 b.iter(|| {
-                    subset.codepoints.clear();
+                    subset.clear();
                     subset.codepoints.extend_unsorted(cps.iter().copied());
-                    match &mut subset.feature_tags {
-                        FeatureSet::Set(s) => s.clear(),
-                        FeatureSet::All => subset.feature_tags = FeatureSet::default(),
-                    }
                     subset.feature_tags.extend(SHAPING_FEATURES.iter().copied());
-                    match &mut subset.design_space {
-                        DesignSpace::Ranges(r) => {
-                            r.clear();
-                            for &(tag, val) in axes {
-                                r.entry(tag).or_default().insert(val..=val);
-                            }
-                        }
-                        DesignSpace::All => subset.design_space = DesignSpace::default(),
+                    for &(tag, val) in axes {
+                        subset.design_space.insert_point(tag, val);
                     }
                     map.has_intersecting_patches(&subset)
+                });
+            },
+        );
+
+        // Zero-allocation borrowed SubsetQuery directly against PatchMap
+        c.bench_with_input(
+            BenchmarkId::new("shaper/has-intersecting/borrowed", entry.name),
+            &(&satisfied_map, codepoints.as_slice(), axes.as_slice()),
+            |b, &(map, cps, axes)| {
+                b.iter(|| {
+                    let query = SubsetQuery::new(cps, SHAPING_FEATURES, axes);
+                    map.has_intersecting_patches_for(&query)
+                });
+            },
+        );
+
+        // Zero-allocation borrowed SubsetQuery with SafeSubsetCache
+        let mut cache = SafeSubsetCache::new();
+        let warm_query = SubsetQuery::new(&codepoints, SHAPING_FEATURES, &axes);
+        assert!(!cache.has_intersecting_patches_for(&satisfied_map, &warm_query));
+        c.bench_with_input(
+            BenchmarkId::new("shaper/has-intersecting/borrowed-safe-cache", entry.name),
+            &(&satisfied_map, codepoints.as_slice(), axes.as_slice()),
+            |b, &(map, cps, axes)| {
+                let mut cache = cache.clone();
+                b.iter(|| {
+                    let query = SubsetQuery::new(cps, SHAPING_FEATURES, axes);
+                    cache.has_intersecting_patches_for(map, &query)
                 });
             },
         );
@@ -355,21 +371,31 @@ fn bench_shaper_has_intersecting(c: &mut Criterion) {
                     b.iter(|| {
                         let mut cp_set = IntSet::empty();
                         cp_set.extend_unsorted(cps.iter().copied());
-                        let features =
-                            FeatureSet::Set(BTreeSet::from_iter(SHAPING_FEATURES.iter().copied()));
-                        let mut ds = HashMap::<Tag, RangeSet<Fixed>>::new();
+                        let features = FeatureSet::from_iter(SHAPING_FEATURES.iter().copied());
+                        let mut ds = DesignSpace::empty();
                         for &(tag, val) in axes {
-                            ds.entry(tag).or_default().insert(val..=val);
+                            ds.insert_point(tag, val);
                         }
-                        let subset =
-                            SubsetDefinition::new(cp_set, features, DesignSpace::Ranges(ds));
+                        let subset = SubsetDefinition::new(cp_set, features, ds);
                         map.has_intersecting_patches(&subset)
+                    });
+                },
+            );
+
+            c.bench_with_input(
+                BenchmarkId::new("shaper/has-intersecting/borrowed-short", entry.name),
+                &(&satisfied_map, short_cps.as_slice(), axes.as_slice()),
+                |b, &(map, cps, axes)| {
+                    b.iter(|| {
+                        let query = SubsetQuery::new(cps, SHAPING_FEATURES, axes);
+                        map.has_intersecting_patches_for(&query)
                     });
                 },
             );
         }
     }
 }
+
 fn bench_intersecting_patches_new_subset(c: &mut Criterion) {
     for entry in FONTS {
         let (_, satisfied_bytes, _) = entry.prepare_expansion_request(

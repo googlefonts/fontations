@@ -6,18 +6,19 @@
 use std::cmp::Ordering;
 use std::collections::hash_map;
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::io::Read;
+use std::ops::RangeInclusive;
 use std::sync::OnceLock;
 
 use font_types::Fixed;
 use font_types::Int24;
 use font_types::Tag;
+use smallvec::SmallVec;
 
 use read_fonts::{
-    collections::{IntSet, RangeSet},
+    collections::IntSet,
     tables::ift::{CompatibilityId, EntryData, EntryFormatFlags, IftPatchMap, IFTX_TAG, IFT_TAG},
     types::Uint24,
     FontData, FontRead, FontRef, ReadError, TableProvider,
@@ -84,7 +85,44 @@ fn union_int_sets<'a>(sets: impl IntoIterator<Item = &'a IntSet<u32>>) -> IntSet
     result
 }
 
-/// Partitioned pre-filter index for accelerating [`IftTable::has_intersecting_patches`].
+/// Summary of codepoints present in a non-inverted `IntSet<u32>` for O(1) ASCII bitmask
+/// filtering on borrowed [`SubsetQuery`] calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CodepointSummary {
+    ascii_mask: u128,
+    has_non_ascii: bool,
+}
+
+impl CodepointSummary {
+    fn from_int_set(set: &IntSet<u32>) -> Self {
+        if set.is_empty() {
+            return Self::default();
+        }
+        let mut ascii_mask = 0u128;
+        for range in set.iter_ranges() {
+            let start = *range.start();
+            if start >= 128 {
+                break;
+            }
+            let end = (*range.end()).min(127);
+            let width = end - start + 1;
+            let bits = if width == 128 {
+                u128::MAX
+            } else {
+                ((1u128 << width) - 1) << start
+            };
+            ascii_mask |= bits;
+        }
+        let has_non_ascii = set.last().is_some_and(|cp| cp >= 128);
+        Self {
+            ascii_mask,
+            has_non_ascii,
+        }
+    }
+}
+
+/// Partitioned pre-filter index for accelerating [`IftTable::has_intersecting_patches`] and
+/// [`IftTable::has_intersecting_patches_for`].
 ///
 /// Built lazily on the first `has_intersecting_patches` call so [`PatchMap::new`] incurs
 /// zero extra decoding overhead.
@@ -94,19 +132,22 @@ struct IftTableIndex {
 
     // Non-ignored leaf entries with empty features, empty design space, and non-empty codepoints.
     // Exact equivalence: some entry matches iff query codepoints intersect `plain_cp_union`.
+    plain_cp_summary: CodepointSummary,
     plain_cp_union: IntSet<u32>,
 
     // Non-ignored leaf entries with empty features, empty codepoints, and non-empty design space.
     // Exact equivalence: some entry matches iff query design space intersects `ds_only_union`.
-    ds_only_union: HashMap<Tag, RangeSet<Fixed>>,
+    ds_only_union: SmallVec<[AxisRange; 1]>,
 
     // Non-ignored leaf entries with empty features, non-empty design space, and non-empty codepoints.
+    ds_and_cp_summary: CodepointSummary,
     ds_and_cp_union: IntSet<u32>,
     ds_and_cp_indices: Vec<usize>,
 
     // Non-ignored leaf entries with non-empty features.
     feature_union: Vec<Tag>,
     feature_has_empty_cp: bool,
+    feature_cp_summary: CodepointSummary,
     feature_cp_union: IntSet<u32>,
     feature_gated_indices: Vec<usize>,
 
@@ -115,6 +156,7 @@ struct IftTableIndex {
     parent_feature_union: Vec<Tag>,
     parent_feature_gated_indices: Vec<usize>,
 
+    parent_cp_summary: CodepointSummary,
     parent_cp_union: IntSet<u32>,
     parent_cp_gated_indices: Vec<usize>,
 
@@ -155,9 +197,9 @@ impl IftTableIndex {
             let has_ds = !entry.subset_definition.design_space.is_empty();
 
             if has_feat {
-                match &entry.subset_definition.feature_tags {
-                    FeatureSet::Set(tags) => index.feature_union.extend(tags.iter().copied()),
-                    FeatureSet::All => {
+                match &entry.subset_definition.feature_tags.0 {
+                    FeatureSetInner::Set(tags) => index.feature_union.extend_from_slice(tags),
+                    FeatureSetInner::All => {
                         index.parent_unrestricted_indices.push(order);
                         continue;
                     }
@@ -173,17 +215,11 @@ impl IftTableIndex {
                     ds_and_cp_sets.push(&entry.subset_definition.codepoints);
                     index.ds_and_cp_indices.push(order);
                 } else {
-                    match &entry.subset_definition.design_space {
-                        DesignSpace::Ranges(ranges) => {
-                            for (tag, segs) in ranges {
-                                index
-                                    .ds_only_union
-                                    .entry(*tag)
-                                    .or_default()
-                                    .extend(segs.iter());
-                            }
+                    match &entry.subset_definition.design_space.0 {
+                        DesignSpaceInner::Ranges(ranges) => {
+                            index.ds_only_union.extend_from_slice(ranges);
                         }
-                        DesignSpace::All => {
+                        DesignSpaceInner::All => {
                             index.parent_unrestricted_indices.push(order);
                         }
                     }
@@ -196,10 +232,14 @@ impl IftTableIndex {
         }
 
         index.plain_cp_union = union_int_sets(plain_cp_sets);
+        index.plain_cp_summary = CodepointSummary::from_int_set(&index.plain_cp_union);
         index.ds_and_cp_union = union_int_sets(ds_and_cp_sets);
+        index.ds_and_cp_summary = CodepointSummary::from_int_set(&index.ds_and_cp_union);
         if !index.feature_has_empty_cp {
             index.feature_cp_union = union_int_sets(feature_cp_sets);
+            index.feature_cp_summary = CodepointSummary::from_int_set(&index.feature_cp_union);
         }
+        normalize_axis_ranges(&mut index.ds_only_union);
         index.feature_union.sort_unstable();
         index.feature_union.dedup();
 
@@ -223,9 +263,9 @@ impl IftTableIndex {
             } else {
                 CpNecessity::EntryRef(i)
             };
-            let self_feat = match &entry.subset_definition.feature_tags {
-                FeatureSet::Set(tags) if !tags.is_empty() => {
-                    FeatNecessity::Restricted(tags.iter().copied().collect())
+            let self_feat = match &entry.subset_definition.feature_tags.0 {
+                FeatureSetInner::Set(tags) if !tags.is_empty() => {
+                    FeatNecessity::Restricted(tags.to_vec())
                 }
                 _ => FeatNecessity::Unrestricted,
             };
@@ -354,6 +394,7 @@ impl IftTableIndex {
         }
 
         self.parent_cp_union = union_int_sets(parent_cp_sets);
+        self.parent_cp_summary = CodepointSummary::from_int_set(&self.parent_cp_union);
         self.parent_feature_union.sort_unstable();
         self.parent_feature_union.dedup();
     }
@@ -414,8 +455,24 @@ impl PatchMap {
     /// # }
     /// ```
     pub fn has_intersecting_patches(&self, subset_definition: &SubsetDefinition) -> bool {
+        let query = OwnedQuery(subset_definition);
+        self.has_intersecting_patches_impl(&query)
+    }
+
+    /// Returns true if [`PatchMap::intersecting_patches`] will return any patches for the
+    /// given borrowed [`SubsetQuery`].
+    ///
+    /// Unlike [`PatchMap::has_intersecting_patches`], this avoids constructing a
+    /// [`SubsetDefinition`] and performs zero heap allocations on tables without large
+    /// (>1024 entry) active child graphs.
+    pub fn has_intersecting_patches_for(&self, query: &SubsetQuery<'_>) -> bool {
+        let borrowed = BorrowedQuery::new(query);
+        self.has_intersecting_patches_impl(&borrowed)
+    }
+
+    fn has_intersecting_patches_impl<Q: QueryView>(&self, query: &Q) -> bool {
         self.tables()
-            .any(|table| table.has_intersecting_patches(subset_definition))
+            .any(|table| table.has_intersecting_patches_impl(query))
     }
 
     /// Iterates over the mapping tables present in the font, "IFT" before "IFTX".
@@ -424,8 +481,191 @@ impl PatchMap {
     }
 }
 
+/// A borrowed, zero-allocation subset query for [`PatchMap::has_intersecting_patches_for`]
+/// and [`SafeSubsetCache::has_intersecting_patches_for`].
+///
+/// Input slices do not need to be sorted or deduplicated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SubsetQuery<'a> {
+    pub codepoints: &'a [u32],
+    pub feature_tags: &'a [Tag],
+    pub design_space: &'a [(Tag, Fixed)],
+}
+
+impl<'a> SubsetQuery<'a> {
+    /// Creates a new borrowed subset query from slices of codepoints, feature tags, and
+    /// axis coordinate points.
+    pub const fn new(
+        codepoints: &'a [u32],
+        feature_tags: &'a [Tag],
+        design_space: &'a [(Tag, Fixed)],
+    ) -> Self {
+        Self {
+            codepoints,
+            feature_tags,
+            design_space,
+        }
+    }
+
+    /// Creates a borrowed subset query containing only codepoints.
+    pub const fn codepoints(codepoints: &'a [u32]) -> Self {
+        Self {
+            codepoints,
+            feature_tags: &[],
+            design_space: &[],
+        }
+    }
+}
+
+trait QueryView {
+    fn intersects_codepoints_non_empty(&self, summary: CodepointSummary, set: &IntSet<u32>)
+        -> bool;
+    fn intersects_entry_codepoints(&self, entry: &Entry) -> bool;
+    fn is_features_empty(&self) -> bool;
+    fn is_features_all(&self) -> bool;
+    fn intersects_sorted_features(&self, sorted_tags: &[Tag]) -> bool;
+    fn is_design_space_empty(&self) -> bool;
+    fn is_design_space_all(&self) -> bool;
+    fn intersects_sorted_design_space(&self, sorted_ranges: &[AxisRange]) -> bool;
+}
+
+struct OwnedQuery<'a>(&'a SubsetDefinition);
+
+impl QueryView for OwnedQuery<'_> {
+    #[inline(always)]
+    fn intersects_codepoints_non_empty(
+        &self,
+        _summary: CodepointSummary,
+        set: &IntSet<u32>,
+    ) -> bool {
+        set.intersects_set(&self.0.codepoints)
+    }
+
+    #[inline(always)]
+    fn intersects_entry_codepoints(&self, entry: &Entry) -> bool {
+        entry.subset_definition.codepoints.is_empty()
+            || entry
+                .subset_definition
+                .codepoints
+                .intersects_set(&self.0.codepoints)
+    }
+
+    #[inline(always)]
+    fn is_features_empty(&self) -> bool {
+        self.0.feature_tags.is_empty()
+    }
+
+    #[inline(always)]
+    fn is_features_all(&self) -> bool {
+        self.0.feature_tags.is_all()
+    }
+
+    #[inline(always)]
+    fn intersects_sorted_features(&self, sorted_tags: &[Tag]) -> bool {
+        self.0.feature_tags.intersects_sorted(sorted_tags)
+    }
+
+    #[inline(always)]
+    fn is_design_space_empty(&self) -> bool {
+        self.0.design_space.is_empty()
+    }
+
+    #[inline(always)]
+    fn is_design_space_all(&self) -> bool {
+        self.0.design_space.is_all()
+    }
+
+    #[inline(always)]
+    fn intersects_sorted_design_space(&self, sorted_ranges: &[AxisRange]) -> bool {
+        self.0.design_space.intersects_sorted(sorted_ranges)
+    }
+}
+
+struct BorrowedQuery<'a> {
+    query: &'a SubsetQuery<'a>,
+    ascii_mask: u128,
+    has_non_ascii: bool,
+}
+
+impl<'a> BorrowedQuery<'a> {
+    #[inline]
+    fn new(query: &'a SubsetQuery<'a>) -> Self {
+        let mut words = [0u64; 2];
+        let mut has_non_ascii = false;
+        for &cp in query.codepoints {
+            if cp < 128 {
+                words[(cp >> 6) as usize] |= 1u64 << (cp & 63);
+            } else {
+                has_non_ascii = true;
+            }
+        }
+        let ascii_mask = u128::from(words[0]) | (u128::from(words[1]) << 64);
+        Self {
+            query,
+            ascii_mask,
+            has_non_ascii,
+        }
+    }
+}
+
+impl QueryView for BorrowedQuery<'_> {
+    #[inline(always)]
+    fn intersects_codepoints_non_empty(
+        &self,
+        summary: CodepointSummary,
+        set: &IntSet<u32>,
+    ) -> bool {
+        if (summary.ascii_mask & self.ascii_mask) != 0 {
+            return true;
+        }
+        if !summary.has_non_ascii || !self.has_non_ascii {
+            return false;
+        }
+        self.query
+            .codepoints
+            .iter()
+            .any(|&cp| cp >= 128 && set.contains(cp))
+    }
+
+    #[inline(always)]
+    fn intersects_entry_codepoints(&self, entry: &Entry) -> bool {
+        let set = &entry.subset_definition.codepoints;
+        set.is_empty() || self.query.codepoints.iter().any(|&cp| set.contains(cp))
+    }
+
+    #[inline(always)]
+    fn is_features_empty(&self) -> bool {
+        self.query.feature_tags.is_empty()
+    }
+
+    #[inline(always)]
+    fn is_features_all(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn intersects_sorted_features(&self, sorted_tags: &[Tag]) -> bool {
+        slice_intersects_sorted_tags(self.query.feature_tags, sorted_tags)
+    }
+
+    #[inline(always)]
+    fn is_design_space_empty(&self) -> bool {
+        self.query.design_space.is_empty()
+    }
+
+    #[inline(always)]
+    fn is_design_space_all(&self) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn intersects_sorted_design_space(&self, sorted_ranges: &[AxisRange]) -> bool {
+        axis_ranges_intersect_points(sorted_ranges, self.query.design_space)
+    }
+}
+
 /// A monotone cache that accelerates repeated [`PatchMap::has_intersecting_patches`]
-/// queries that return `false`.
+/// and [`PatchMap::has_intersecting_patches_for`] queries that return `false`.
 ///
 /// Because IFT patch map intersection (including conjunctive Format 2 child graphs) is
 /// strictly monotone, once a superset `S` is verified to have no intersecting patches,
@@ -437,6 +677,8 @@ impl PatchMap {
 #[derive(Clone, Debug, Default)]
 pub struct SafeSubsetCache {
     safe_subset: SubsetDefinition,
+    safe_ascii_mask: u128,
+    safe_has_non_ascii: bool,
     verified: bool,
 }
 
@@ -446,19 +688,13 @@ impl SafeSubsetCache {
         Self::default()
     }
 
-    /// Clears all cached safe-subset state.
+    /// Clears all cached safe-subset state while retaining allocated capacity.
     ///
     /// Must be called whenever the associated [`PatchMap`] changes (e.g. after applying patches).
     pub fn clear(&mut self) {
-        self.safe_subset.codepoints.clear();
-        match &mut self.safe_subset.feature_tags {
-            FeatureSet::Set(set) => set.clear(),
-            FeatureSet::All => self.safe_subset.feature_tags = FeatureSet::default(),
-        }
-        match &mut self.safe_subset.design_space {
-            DesignSpace::Ranges(ranges) => ranges.clear(),
-            DesignSpace::All => self.safe_subset.design_space = DesignSpace::default(),
-        }
+        self.safe_subset.clear();
+        self.safe_ascii_mask = 0;
+        self.safe_has_non_ascii = false;
         self.verified = false;
     }
 
@@ -476,6 +712,7 @@ impl SafeSubsetCache {
         if !self.verified {
             if !patch_map.has_intersecting_patches(subset_definition) {
                 self.safe_subset = subset_definition.clone();
+                self.refresh_codepoint_summary();
                 self.verified = true;
                 return false;
             }
@@ -488,10 +725,80 @@ impl SafeSubsetCache {
         candidate.union(subset_definition);
         if !patch_map.has_intersecting_patches(&candidate) {
             self.safe_subset = candidate;
+            self.refresh_codepoint_summary();
             return false;
         }
 
         patch_map.has_intersecting_patches(subset_definition)
+    }
+
+    /// Returns true if [`PatchMap::intersecting_patches`] will return any patches for the
+    /// borrowed `query`, using and updating the cached monotone safe superset with zero
+    /// heap allocations on cache hits.
+    pub fn has_intersecting_patches_for(
+        &mut self,
+        patch_map: &PatchMap,
+        query: &SubsetQuery<'_>,
+    ) -> bool {
+        let borrowed = BorrowedQuery::new(query);
+        if self.verified && self.is_superset_of_borrowed(&borrowed) {
+            return false;
+        }
+
+        if !self.verified {
+            if !patch_map.has_intersecting_patches_impl(&borrowed) {
+                self.safe_subset.clear();
+                self.safe_subset
+                    .codepoints
+                    .extend_unsorted(query.codepoints.iter().copied());
+                self.safe_subset
+                    .feature_tags
+                    .extend(query.feature_tags.iter().copied());
+                self.safe_subset
+                    .design_space
+                    .extend(query.design_space.iter().map(|&(t, v)| (t, v..=v)));
+                self.safe_ascii_mask = borrowed.ascii_mask;
+                self.safe_has_non_ascii = borrowed.has_non_ascii;
+                self.verified = true;
+                return false;
+            }
+            return true;
+        }
+
+        let mut candidate = self.safe_subset.clone();
+        candidate
+            .codepoints
+            .extend_unsorted(query.codepoints.iter().copied());
+        candidate
+            .feature_tags
+            .extend(query.feature_tags.iter().copied());
+        candidate
+            .design_space
+            .extend(query.design_space.iter().map(|&(t, v)| (t, v..=v)));
+        if !patch_map.has_intersecting_patches(&candidate) {
+            self.safe_subset = candidate;
+            if self.safe_subset.codepoints.is_inverted() {
+                self.safe_ascii_mask = 0;
+                self.safe_has_non_ascii = true;
+            } else {
+                self.safe_ascii_mask |= borrowed.ascii_mask;
+                self.safe_has_non_ascii |= borrowed.has_non_ascii;
+            }
+            return false;
+        }
+
+        patch_map.has_intersecting_patches_impl(&borrowed)
+    }
+
+    fn refresh_codepoint_summary(&mut self) {
+        if self.safe_subset.codepoints.is_inverted() {
+            self.safe_ascii_mask = 0;
+            self.safe_has_non_ascii = true;
+        } else {
+            let summary = CodepointSummary::from_int_set(&self.safe_subset.codepoints);
+            self.safe_ascii_mask = summary.ascii_mask;
+            self.safe_has_non_ascii = summary.has_non_ascii;
+        }
     }
 
     fn is_superset_of(&self, subset_definition: &SubsetDefinition) -> bool {
@@ -504,6 +811,48 @@ impl SafeSubsetCache {
             && subset_definition
                 .design_space
                 .is_subset(&self.safe_subset.design_space)
+    }
+
+    fn is_superset_of_borrowed(&self, borrowed: &BorrowedQuery<'_>) -> bool {
+        // 1. Codepoints
+        if self.safe_subset.codepoints.is_inverted() {
+            if borrowed
+                .query
+                .codepoints
+                .iter()
+                .any(|&cp| !self.safe_subset.codepoints.contains(cp))
+            {
+                return false;
+            }
+        } else {
+            if (borrowed.ascii_mask & !self.safe_ascii_mask) != 0 {
+                return false;
+            }
+            if borrowed.has_non_ascii
+                && (!self.safe_has_non_ascii
+                    || borrowed
+                        .query
+                        .codepoints
+                        .iter()
+                        .any(|&cp| cp >= 128 && !self.safe_subset.codepoints.contains(cp)))
+            {
+                return false;
+            }
+        }
+
+        // 2. Features
+        if !self
+            .safe_subset
+            .feature_tags
+            .contains_all(borrowed.query.feature_tags)
+        {
+            return false;
+        }
+
+        // 3. Design space
+        self.safe_subset
+            .design_space
+            .contains_all_points(borrowed.query.design_space)
     }
 }
 
@@ -658,15 +1007,15 @@ enum EntryIntersectionState {
     True = 2,
 }
 
-/// Compact memoized intersection evaluator used by [`IftTable::has_intersecting_patches`]
+/// Compact memoized intersection evaluator used by [`IftTable::has_intersecting_patches_impl`]
 /// when entries reference child entries, avoiding per-entry `Option<SubsetDefinition>` storage.
-struct EntryIntersectionBoolCache<'a> {
-    target_subset_definition: &'a SubsetDefinition,
+struct EntryIntersectionBoolCache<'a, Q: QueryView> {
+    query: &'a Q,
     entries: &'a [Entry],
     cache: &'a mut [EntryIntersectionState],
 }
 
-impl<'a> EntryIntersectionBoolCache<'a> {
+impl<'a, Q: QueryView> EntryIntersectionBoolCache<'a, Q> {
     #[inline(always)]
     fn intersects_entry(&mut self, index: usize, entry: &Entry) -> bool {
         match self.cache.get(index).copied() {
@@ -676,7 +1025,7 @@ impl<'a> EntryIntersectionBoolCache<'a> {
         }
 
         // See: https://w3c.github.io/IFT/Overview.html#abstract-opdef-check-entry-intersection
-        let result = if !entry.intersects(self.target_subset_definition) {
+        let result = if !entry.intersects_query(self.query) {
             false
         } else if entry.child_indices.is_empty() {
             true
@@ -717,37 +1066,6 @@ impl<'a> EntryIntersectionBoolCache<'a> {
     }
 }
 
-fn feature_set_intersects_sorted(feature_tags: &FeatureSet, sorted_tags: &[Tag]) -> bool {
-    if sorted_tags.is_empty() {
-        return false;
-    }
-    match feature_tags {
-        FeatureSet::All => true,
-        FeatureSet::Set(query) => {
-            if query.is_empty() {
-                return false;
-            }
-            if sorted_tags.len() <= query.len() {
-                sorted_tags.iter().any(|t| query.contains(t))
-            } else {
-                query.iter().any(|t| sorted_tags.binary_search(t).is_ok())
-            }
-        }
-    }
-}
-
-fn design_space_intersects_map(
-    query_ds: &DesignSpace,
-    target_ranges: &HashMap<Tag, RangeSet<Fixed>>,
-) -> bool {
-    match query_ds {
-        DesignSpace::All => !target_ranges.is_empty(),
-        DesignSpace::Ranges(query_ranges) => {
-            !query_ranges.is_empty() && Entry::design_space_intersects(target_ranges, query_ranges)
-        }
-    }
-}
-
 impl IftTable {
     fn new(data: FontData, tag: fn(CompatibilityId) -> IftTableTag) -> Result<IftTable, ReadError> {
         let map = IftPatchMap::read(data)?;
@@ -773,7 +1091,7 @@ impl IftTable {
             .get_or_init(|| IftTableIndex::build(&self.entries))
     }
 
-    fn has_intersecting_patches(&self, subset_definition: &SubsetDefinition) -> bool {
+    fn has_intersecting_patches_impl<Q: QueryView>(&self, query: &Q) -> bool {
         let idx = self.index();
         if idx.has_unconditional_leaf {
             return true;
@@ -781,29 +1099,24 @@ impl IftTable {
 
         // 1. Plain codepoint leaves (exact equivalence)
         if !idx.plain_cp_union.is_empty()
-            && idx
-                .plain_cp_union
-                .intersects_set(&subset_definition.codepoints)
+            && query.intersects_codepoints_non_empty(idx.plain_cp_summary, &idx.plain_cp_union)
         {
             return true;
         }
 
         // 2. Design-space-only leaves (exact equivalence)
-        if !idx.ds_only_union.is_empty()
-            && design_space_intersects_map(&subset_definition.design_space, &idx.ds_only_union)
+        if !idx.ds_only_union.is_empty() && query.intersects_sorted_design_space(&idx.ds_only_union)
         {
             return true;
         }
 
         // 3. Design-space + codepoints leaves
         if !idx.ds_and_cp_indices.is_empty()
-            && !subset_definition.design_space.is_empty()
-            && idx
-                .ds_and_cp_union
-                .intersects_set(&subset_definition.codepoints)
+            && !query.is_design_space_empty()
+            && query.intersects_codepoints_non_empty(idx.ds_and_cp_summary, &idx.ds_and_cp_union)
         {
             for &order in &idx.ds_and_cp_indices {
-                if self.entries[order].intersects(subset_definition) {
+                if self.entries[order].intersects_query(query) {
                     return true;
                 }
             }
@@ -811,14 +1124,13 @@ impl IftTable {
 
         // 4. Feature-gated leaves
         if !idx.feature_gated_indices.is_empty()
-            && feature_set_intersects_sorted(&subset_definition.feature_tags, &idx.feature_union)
+            && query.intersects_sorted_features(&idx.feature_union)
             && (idx.feature_has_empty_cp
-                || idx
-                    .feature_cp_union
-                    .intersects_set(&subset_definition.codepoints))
+                || query
+                    .intersects_codepoints_non_empty(idx.feature_cp_summary, &idx.feature_cp_union))
         {
             for &order in &idx.feature_gated_indices {
-                if self.entries[order].intersects(subset_definition) {
+                if self.entries[order].intersects_query(query) {
                     return true;
                 }
             }
@@ -826,21 +1138,15 @@ impl IftTable {
 
         // 5. Parent entries (with child indices), pre-filtered by bottom-up necessary conditions.
         let check_unrestricted = !idx.parent_unrestricted_indices.is_empty();
-        let check_ds =
-            !idx.parent_ds_gated_indices.is_empty() && !subset_definition.design_space.is_empty();
+        let check_ds = !idx.parent_ds_gated_indices.is_empty() && !query.is_design_space_empty();
         let check_cp = !idx.parent_cp_gated_indices.is_empty()
-            && idx
-                .parent_cp_union
-                .intersects_set(&subset_definition.codepoints);
+            && query.intersects_codepoints_non_empty(idx.parent_cp_summary, &idx.parent_cp_union);
         let check_feat = !idx.parent_feature_gated_indices.is_empty()
-            && feature_set_intersects_sorted(
-                &subset_definition.feature_tags,
-                &idx.parent_feature_union,
-            );
+            && query.intersects_sorted_features(&idx.parent_feature_union);
 
         if check_unrestricted || check_ds || check_cp || check_feat {
             return self.has_intersecting_parents(
-                subset_definition,
+                query,
                 idx,
                 check_unrestricted,
                 check_ds,
@@ -853,9 +1159,9 @@ impl IftTable {
     }
 
     #[inline(never)]
-    fn has_intersecting_parents(
+    fn has_intersecting_parents<Q: QueryView>(
         &self,
-        subset_definition: &SubsetDefinition,
+        query: &Q,
         idx: &IftTableIndex,
         check_unrestricted: bool,
         check_ds: bool,
@@ -866,7 +1172,7 @@ impl IftTable {
         if len <= 256 {
             let mut stack_cache = [EntryIntersectionState::Unknown; 256];
             self.has_intersecting_parents_with_cache(
-                subset_definition,
+                query,
                 idx,
                 &mut stack_cache[..len],
                 check_unrestricted,
@@ -877,7 +1183,7 @@ impl IftTable {
         } else if len <= 1024 {
             let mut stack_cache = [EntryIntersectionState::Unknown; 1024];
             self.has_intersecting_parents_with_cache(
-                subset_definition,
+                query,
                 idx,
                 &mut stack_cache[..len],
                 check_unrestricted,
@@ -888,7 +1194,7 @@ impl IftTable {
         } else {
             let mut heap_cache = vec![EntryIntersectionState::Unknown; len];
             self.has_intersecting_parents_with_cache(
-                subset_definition,
+                query,
                 idx,
                 &mut heap_cache,
                 check_unrestricted,
@@ -900,9 +1206,9 @@ impl IftTable {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn has_intersecting_parents_with_cache(
+    fn has_intersecting_parents_with_cache<Q: QueryView>(
         &self,
-        subset_definition: &SubsetDefinition,
+        query: &Q,
         idx: &IftTableIndex,
         cache: &mut [EntryIntersectionState],
         check_unrestricted: bool,
@@ -911,7 +1217,7 @@ impl IftTable {
         check_feat: bool,
     ) -> bool {
         let mut entry_intersection_cache = EntryIntersectionBoolCache {
-            target_subset_definition: subset_definition,
+            query,
             entries: &self.entries,
             cache,
         };
@@ -1109,7 +1415,7 @@ impl<'a, 'b> EntryDecoder<'a, 'b> {
 
         // Design space
         if let Some(design_space_segments) = entry_data.design_space_segments() {
-            let mut ranges = HashMap::<Tag, RangeSet<Fixed>>::new();
+            let mut design_space = DesignSpace::empty();
 
             for dss in design_space_segments {
                 if dss.start() > dss.end() {
@@ -1117,13 +1423,10 @@ impl<'a, 'b> EntryDecoder<'a, 'b> {
                         "Design space segment start > end.",
                     ));
                 }
-                ranges
-                    .entry(dss.axis_tag())
-                    .or_default()
-                    .insert(dss.start()..=dss.end());
+                design_space.insert(dss.axis_tag(), dss.start()..=dss.end());
             }
 
-            entry.subset_definition.design_space = DesignSpace::Ranges(ranges);
+            entry.subset_definition.design_space = design_space;
         }
 
         // Entry ID
@@ -1569,20 +1872,14 @@ impl IntersectionInfo {
     }
 
     fn design_space_size(value: &DesignSpace) -> BTreeMap<Tag, Fixed> {
-        match value {
-            DesignSpace::All => Default::default(),
-            DesignSpace::Ranges(value) => value
-                .iter()
-                .map(|(tag, ranges)| {
-                    let total = ranges
-                        .iter()
-                        .map(|range| *range.end() - *range.start())
-                        .fold(Fixed::ZERO, |acc, x| acc + x);
-
-                    (*tag, total)
-                })
-                .collect(),
+        let mut totals: BTreeMap<Tag, Fixed> = BTreeMap::new();
+        if let DesignSpaceInner::Ranges(ranges) = &value.0 {
+            for r in ranges {
+                let entry = totals.entry(r.tag).or_insert(Fixed::ZERO);
+                *entry += r.end - r.start;
+            }
         }
+        totals
     }
 
     pub(crate) fn entry_order(&self) -> usize {
@@ -1590,39 +1887,186 @@ impl IntersectionInfo {
     }
 }
 
-/// Stores a set of features tags, can additionally represent all features.
-#[derive(Debug, Clone, PartialEq)]
-pub enum FeatureSet {
-    Set(BTreeSet<Tag>),
+#[inline]
+fn sorted_tags_intersect(a: &[Tag], b: &[Tag]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if small.len() <= 4 && large.len() > 8 {
+        return small.iter().any(|t| large.binary_search(t).is_ok());
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < small.len() && j < large.len() {
+        match small[i].cmp(&large[j]) {
+            Ordering::Equal => return true,
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+        }
+    }
+    false
+}
+
+#[inline]
+fn sorted_tags_is_subset(sub: &[Tag], sup: &[Tag]) -> bool {
+    if sub.len() > sup.len() {
+        return false;
+    }
+    if sub == sup {
+        return true;
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < sub.len() {
+        let target = sub[i];
+        while j < sup.len() && sup[j] < target {
+            j += 1;
+        }
+        if j >= sup.len() || sup[j] != target {
+            return false;
+        }
+        i += 1;
+        j += 1;
+    }
+    true
+}
+
+#[inline]
+fn slice_intersects_sorted_tags(unsorted: &[Tag], sorted: &[Tag]) -> bool {
+    if unsorted.is_empty() || sorted.is_empty() {
+        return false;
+    }
+    if sorted.len() <= 8 {
+        unsorted.iter().any(|t| sorted.contains(t))
+    } else {
+        unsorted.iter().any(|t| sorted.binary_search(t).is_ok())
+    }
+}
+
+/// Stores a set of feature tags, or represents all features.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureSet(FeatureSetInner);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FeatureSetInner {
+    /// Sorted, deduplicated feature tags.
+    Set(SmallVec<[Tag; 4]>),
     All,
 }
 
 impl Default for FeatureSet {
     fn default() -> Self {
-        Self::Set(Default::default())
+        Self::empty()
     }
 }
 
 impl FeatureSet {
-    fn len(&self) -> usize {
-        match self {
-            Self::All => usize::MAX,
-            Self::Set(set) => set.len(),
+    /// Creates an empty feature set.
+    pub fn empty() -> Self {
+        Self(FeatureSetInner::Set(SmallVec::new()))
+    }
+
+    /// Creates a feature set representing all features.
+    pub fn all() -> Self {
+        Self(FeatureSetInner::All)
+    }
+
+    /// Returns true if this feature set represents all features.
+    pub fn is_all(&self) -> bool {
+        matches!(self.0, FeatureSetInner::All)
+    }
+
+    /// Returns true if this feature set contains no features.
+    pub fn is_empty(&self) -> bool {
+        match &self.0 {
+            FeatureSetInner::All => false,
+            FeatureSetInner::Set(set) => set.is_empty(),
         }
     }
 
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::All => false,
-            Self::Set(set) => set.is_empty(),
+    /// Returns the sorted slice of feature tags, or `None` if this set represents all features.
+    pub fn as_slice(&self) -> Option<&[Tag]> {
+        match &self.0 {
+            FeatureSetInner::All => None,
+            FeatureSetInner::Set(set) => Some(set.as_slice()),
+        }
+    }
+
+    /// Returns true if `tag` is in this feature set.
+    pub fn contains(&self, tag: Tag) -> bool {
+        match &self.0 {
+            FeatureSetInner::All => true,
+            FeatureSetInner::Set(set) => set.binary_search(&tag).is_ok(),
+        }
+    }
+
+    /// Clears all feature tags while retaining allocated capacity.
+    pub fn clear(&mut self) {
+        match &mut self.0 {
+            FeatureSetInner::Set(set) => set.clear(),
+            FeatureSetInner::All => self.0 = FeatureSetInner::Set(SmallVec::new()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match &self.0 {
+            FeatureSetInner::All => usize::MAX,
+            FeatureSetInner::Set(set) => set.len(),
         }
     }
 
     fn is_subset(&self, other: &Self) -> bool {
-        match (self, other) {
-            (_, Self::All) => true,
-            (Self::All, Self::Set(_)) => false,
-            (Self::Set(a), Self::Set(b)) => a.is_empty() || (a.len() <= b.len() && a.is_subset(b)),
+        match (&self.0, &other.0) {
+            (_, FeatureSetInner::All) => true,
+            (FeatureSetInner::All, FeatureSetInner::Set(_)) => false,
+            (FeatureSetInner::Set(a), FeatureSetInner::Set(b)) => sorted_tags_is_subset(a, b),
+        }
+    }
+
+    fn contains_all(&self, tags: &[Tag]) -> bool {
+        if tags.is_empty() {
+            return true;
+        }
+        match &self.0 {
+            FeatureSetInner::All => true,
+            FeatureSetInner::Set(set) => {
+                let slice = set.as_slice();
+                if slice.is_empty() {
+                    return false;
+                }
+                if tags == slice {
+                    return true;
+                }
+                // Adaptive single-pass scan for sorted inputs with binary-search fallback for
+                // unsorted slices.
+                let mut j = 0;
+                let mut prev: Option<Tag> = None;
+                for &tag in tags {
+                    if prev.is_some_and(|p| tag < p) {
+                        if slice.binary_search(&tag).is_err() {
+                            return false;
+                        }
+                        continue;
+                    }
+                    prev = Some(tag);
+                    while j < slice.len() && slice[j] < tag {
+                        j += 1;
+                    }
+                    if j >= slice.len() || slice[j] != tag {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn intersects_sorted(&self, sorted_tags: &[Tag]) -> bool {
+        if sorted_tags.is_empty() {
+            return false;
+        }
+        match &self.0 {
+            FeatureSetInner::All => true,
+            FeatureSetInner::Set(set) => sorted_tags_intersect(set, sorted_tags),
         }
     }
 
@@ -1630,78 +2074,488 @@ impl FeatureSet {
     ///
     /// Returns true if the tag was newly inserted.
     pub fn insert(&mut self, tag: Tag) -> bool {
-        match self {
-            FeatureSet::All => false,
-            FeatureSet::Set(feature_set) => feature_set.insert(tag),
+        match &mut self.0 {
+            FeatureSetInner::All => false,
+            FeatureSetInner::Set(set) => {
+                if set.last().is_none_or(|&last| last < tag) {
+                    set.push(tag);
+                    return true;
+                }
+                match set.binary_search(&tag) {
+                    Ok(_) => false,
+                    Err(pos) => {
+                        set.insert(pos, tag);
+                        true
+                    }
+                }
+            }
         }
     }
 
     pub fn extend<It>(&mut self, tags: It)
     where
-        It: Iterator<Item = Tag>,
+        It: IntoIterator<Item = Tag>,
     {
-        match self {
-            FeatureSet::All => {}
-            FeatureSet::Set(feature_set) => {
-                feature_set.extend(tags);
+        match &mut self.0 {
+            FeatureSetInner::All => {}
+            FeatureSetInner::Set(set) => {
+                let iter = tags.into_iter();
+                let (lower, _) = iter.size_hint();
+                set.reserve(lower);
+                let mut sorted_strictly = true;
+                let mut prev = set.last().copied();
+                for tag in iter {
+                    if let Some(p) = prev {
+                        if tag <= p {
+                            sorted_strictly = false;
+                        }
+                    }
+                    prev = Some(tag);
+                    set.push(tag);
+                }
+                if !sorted_strictly {
+                    set.sort_unstable();
+                    set.dedup();
+                }
+            }
+        }
+    }
+
+    fn union(&mut self, other: &Self) {
+        match &other.0 {
+            FeatureSetInner::All => self.0 = FeatureSetInner::All,
+            FeatureSetInner::Set(other_tags) => self.extend(other_tags.iter().copied()),
+        }
+    }
+
+    fn intersection(&self, other: &Self) -> Self {
+        match (&self.0, &other.0) {
+            (FeatureSetInner::All, FeatureSetInner::All) => Self::all(),
+            (FeatureSetInner::All, FeatureSetInner::Set(tags))
+            | (FeatureSetInner::Set(tags), FeatureSetInner::All) => {
+                Self(FeatureSetInner::Set(tags.clone()))
+            }
+            (FeatureSetInner::Set(a), FeatureSetInner::Set(b)) => {
+                let mut out = SmallVec::new();
+                let (mut i, mut j) = (0, 0);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp(&b[j]) {
+                        Ordering::Equal => {
+                            out.push(a[i]);
+                            i += 1;
+                            j += 1;
+                        }
+                        Ordering::Less => i += 1,
+                        Ordering::Greater => j += 1,
+                    }
+                }
+                Self(FeatureSetInner::Set(out))
             }
         }
     }
 }
 
-/// Stores a collection of ranges across zero or more axes.
-#[derive(Debug, Clone, PartialEq)]
-pub enum DesignSpace {
-    Ranges(HashMap<Tag, RangeSet<Fixed>>),
+impl Extend<Tag> for FeatureSet {
+    fn extend<T: IntoIterator<Item = Tag>>(&mut self, iter: T) {
+        FeatureSet::extend(self, iter);
+    }
+}
+
+impl FromIterator<Tag> for FeatureSet {
+    fn from_iter<T: IntoIterator<Item = Tag>>(iter: T) -> Self {
+        let mut set = Self::empty();
+        set.extend(iter);
+        set
+    }
+}
+
+impl<const N: usize> From<[Tag; N]> for FeatureSet {
+    fn from(tags: [Tag; N]) -> Self {
+        tags.into_iter().collect()
+    }
+}
+
+/// A closed interval `[start, end]` along a single variation axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct AxisRange {
+    tag: Tag,
+    start: Fixed,
+    end: Fixed,
+}
+
+#[inline]
+fn ranges_overlap_or_adjacent(a_start: Fixed, a_end: Fixed, b_start: Fixed, b_end: Fixed) -> bool {
+    (a_start <= b_end && b_start <= a_end)
+        || a_end.checked_add(Fixed::EPSILON) == Some(b_start)
+        || b_end.checked_add(Fixed::EPSILON) == Some(a_start)
+}
+
+fn insert_axis_range(ranges: &mut SmallVec<[AxisRange; 1]>, tag: Tag, start: Fixed, end: Fixed) {
+    if end < start {
+        return;
+    }
+
+    // Fast path: appending strictly after the last range (common when inserting axes in order).
+    if let Some(last) = ranges.last_mut() {
+        if last.tag < tag {
+            ranges.push(AxisRange { tag, start, end });
+            return;
+        }
+        if last.tag == tag {
+            if last.end < start && last.end.checked_add(Fixed::EPSILON) != Some(start) {
+                ranges.push(AxisRange { tag, start, end });
+                return;
+            }
+            if last.start <= start && ranges_overlap_or_adjacent(last.start, last.end, start, end) {
+                last.end = last.end.max(end);
+                return;
+            }
+        }
+    } else {
+        ranges.push(AxisRange { tag, start, end });
+        return;
+    }
+
+    let pos = ranges.partition_point(|r| (r.tag, r.start) < (tag, start));
+    let mut new_start = start;
+    let mut new_end = end;
+
+    // Check if the preceding range on the same tag overlaps or is adjacent.
+    let merge_start = if pos > 0
+        && ranges[pos - 1].tag == tag
+        && ranges_overlap_or_adjacent(
+            ranges[pos - 1].start,
+            ranges[pos - 1].end,
+            new_start,
+            new_end,
+        ) {
+        new_start = new_start.min(ranges[pos - 1].start);
+        new_end = new_end.max(ranges[pos - 1].end);
+        pos - 1
+    } else {
+        pos
+    };
+
+    // Absorb any following ranges on the same tag that overlap or are adjacent.
+    let mut merge_end = pos;
+    while merge_end < ranges.len()
+        && ranges[merge_end].tag == tag
+        && ranges_overlap_or_adjacent(
+            new_start,
+            new_end,
+            ranges[merge_end].start,
+            ranges[merge_end].end,
+        )
+    {
+        new_start = new_start.min(ranges[merge_end].start);
+        new_end = new_end.max(ranges[merge_end].end);
+        merge_end += 1;
+    }
+
+    let merged = AxisRange {
+        tag,
+        start: new_start,
+        end: new_end,
+    };
+    if merge_start == merge_end {
+        ranges.insert(merge_start, merged);
+    } else {
+        ranges[merge_start] = merged;
+        if merge_end > merge_start + 1 {
+            ranges.drain((merge_start + 1)..merge_end);
+        }
+    }
+}
+
+fn normalize_axis_ranges(ranges: &mut SmallVec<[AxisRange; 1]>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|r| (r.tag, r.start));
+    let mut write = 0;
+    for read in 1..ranges.len() {
+        let next = ranges[read];
+        let cur = &mut ranges[write];
+        if cur.tag == next.tag
+            && ranges_overlap_or_adjacent(cur.start, cur.end, next.start, next.end)
+        {
+            cur.end = cur.end.max(next.end);
+        } else {
+            write += 1;
+            ranges[write] = next;
+        }
+    }
+    ranges.truncate(write + 1);
+}
+
+#[inline]
+fn axis_ranges_intersect(a: &[AxisRange], b: &[AxisRange]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let ra = a[i];
+        let rb = b[j];
+        match ra.tag.cmp(&rb.tag) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
+                if ra.start <= rb.end && rb.start <= ra.end {
+                    return true;
+                }
+                if ra.end <= rb.end {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn axis_ranges_intersection(a: &[AxisRange], b: &[AxisRange]) -> SmallVec<[AxisRange; 1]> {
+    let mut result = SmallVec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let ra = a[i];
+        let rb = b[j];
+        match ra.tag.cmp(&rb.tag) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
+                if ra.start <= rb.end && rb.start <= ra.end {
+                    result.push(AxisRange {
+                        tag: ra.tag,
+                        start: ra.start.max(rb.start),
+                        end: ra.end.min(rb.end),
+                    });
+                }
+                if ra.end <= rb.end {
+                    i += 1;
+                }
+                if ra.end >= rb.end {
+                    j += 1;
+                }
+            }
+        }
+    }
+    result
+}
+
+#[inline]
+fn axis_ranges_is_subset(sub: &[AxisRange], sup: &[AxisRange]) -> bool {
+    if sub == sup {
+        return true;
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < sub.len() {
+        let rs = sub[i];
+        while j < sup.len()
+            && (sup[j].tag < rs.tag || (sup[j].tag == rs.tag && sup[j].end < rs.start))
+        {
+            j += 1;
+        }
+        if j >= sup.len() || sup[j].tag != rs.tag || sup[j].start > rs.start || sup[j].end < rs.end
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline]
+fn axis_ranges_contain_point(ranges: &[AxisRange], tag: Tag, value: Fixed) -> bool {
+    if ranges.len() <= 8 {
+        return ranges
+            .iter()
+            .any(|r| r.tag == tag && r.start <= value && value <= r.end);
+    }
+    let start = ranges.partition_point(|r| r.tag < tag);
+    for r in &ranges[start..] {
+        if r.tag != tag || r.start > value {
+            break;
+        }
+        if value <= r.end {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn axis_ranges_intersect_points(ranges: &[AxisRange], points: &[(Tag, Fixed)]) -> bool {
+    if ranges.is_empty() || points.is_empty() {
+        return false;
+    }
+    points
+        .iter()
+        .any(|&(tag, value)| axis_ranges_contain_point(ranges, tag, value))
+}
+
+/// Stores a collection of ranges across zero or more variation axes, or represents all design space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesignSpace(DesignSpaceInner);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DesignSpaceInner {
+    /// Sorted by `(tag, start)` with overlapping and adjacent ranges for the same tag merged.
+    Ranges(SmallVec<[AxisRange; 1]>),
     All,
 }
 
 impl Default for DesignSpace {
     fn default() -> Self {
-        Self::Ranges(Default::default())
+        Self::empty()
     }
 }
 
 impl DesignSpace {
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::All => false,
-            Self::Ranges(ranges) => ranges.is_empty(),
+    /// Creates an empty design space.
+    pub fn empty() -> Self {
+        Self(DesignSpaceInner::Ranges(SmallVec::new()))
+    }
+
+    /// Creates a design space representing all variation axis values.
+    pub fn all() -> Self {
+        Self(DesignSpaceInner::All)
+    }
+
+    /// Returns true if this design space represents all axes and values.
+    pub fn is_all(&self) -> bool {
+        matches!(self.0, DesignSpaceInner::All)
+    }
+
+    /// Returns true if this design space contains no axis ranges.
+    pub fn is_empty(&self) -> bool {
+        match &self.0 {
+            DesignSpaceInner::All => false,
+            DesignSpaceInner::Ranges(ranges) => ranges.is_empty(),
+        }
+    }
+
+    /// Inserts an inclusive range for `tag`, merging overlapping and adjacent ranges.
+    ///
+    /// Malformed ranges where `start > end` are ignored.
+    pub fn insert(&mut self, tag: Tag, range: RangeInclusive<Fixed>) {
+        if let DesignSpaceInner::Ranges(ranges) = &mut self.0 {
+            insert_axis_range(ranges, tag, *range.start(), *range.end());
+        }
+    }
+
+    /// Inserts a single point coordinate `value..=value` for `tag`.
+    pub fn insert_point(&mut self, tag: Tag, value: Fixed) {
+        self.insert(tag, value..=value);
+    }
+
+    /// Extends this design space with `(tag, range)` pairs, merging overlapping and adjacent ranges.
+    pub fn extend<It>(&mut self, iter: It)
+    where
+        It: IntoIterator<Item = (Tag, RangeInclusive<Fixed>)>,
+    {
+        if let DesignSpaceInner::Ranges(ranges) = &mut self.0 {
+            for (tag, range) in iter {
+                insert_axis_range(ranges, tag, *range.start(), *range.end());
+            }
+        }
+    }
+
+    /// Clears all axis ranges while retaining allocated capacity.
+    pub fn clear(&mut self) {
+        match &mut self.0 {
+            DesignSpaceInner::Ranges(ranges) => ranges.clear(),
+            DesignSpaceInner::All => self.0 = DesignSpaceInner::Ranges(SmallVec::new()),
+        }
+    }
+
+    /// Iterates over the contained `(tag, range)` pairs in sorted order, or returns `None`
+    /// if this design space represents all axes and values.
+    pub fn iter(&self) -> Option<impl Iterator<Item = (Tag, RangeInclusive<Fixed>)> + '_> {
+        match &self.0 {
+            DesignSpaceInner::All => None,
+            DesignSpaceInner::Ranges(ranges) => {
+                Some(ranges.iter().map(|r| (r.tag, r.start..=r.end)))
+            }
         }
     }
 
     fn is_subset(&self, other: &Self) -> bool {
-        match (self, other) {
-            (_, Self::All) => true,
-            (Self::All, Self::Ranges(_)) => false,
-            (Self::Ranges(a), Self::Ranges(b)) => {
-                for (tag, a_ranges) in a {
-                    if a_ranges.is_empty() {
-                        continue;
-                    }
-                    let Some(b_ranges) = b.get(tag) else {
-                        return false;
-                    };
-                    // Because RangeSet merges overlapping and adjacent ranges into disjoint
-                    // intervals, a range `ar` is covered by `b_ranges` iff a single interval
-                    // in `b_ranges` covers `ar`.
-                    for ar in a_ranges.iter() {
-                        if !b_ranges
-                            .iter()
-                            .any(|br| br.start() <= ar.start() && ar.end() <= br.end())
-                        {
-                            return false;
-                        }
-                    }
+        match (&self.0, &other.0) {
+            (_, DesignSpaceInner::All) => true,
+            (DesignSpaceInner::All, DesignSpaceInner::Ranges(_)) => false,
+            (DesignSpaceInner::Ranges(a), DesignSpaceInner::Ranges(b)) => {
+                axis_ranges_is_subset(a, b)
+            }
+        }
+    }
+
+    fn contains_all_points(&self, points: &[(Tag, Fixed)]) -> bool {
+        if points.is_empty() {
+            return true;
+        }
+        match &self.0 {
+            DesignSpaceInner::All => true,
+            DesignSpaceInner::Ranges(ranges) => {
+                !ranges.is_empty()
+                    && points
+                        .iter()
+                        .all(|&(tag, value)| axis_ranges_contain_point(ranges, tag, value))
+            }
+        }
+    }
+
+    fn intersects_sorted(&self, sorted_ranges: &[AxisRange]) -> bool {
+        if sorted_ranges.is_empty() {
+            return false;
+        }
+        match &self.0 {
+            DesignSpaceInner::All => true,
+            DesignSpaceInner::Ranges(ranges) => axis_ranges_intersect(ranges, sorted_ranges),
+        }
+    }
+
+    fn union(&mut self, other: &Self) {
+        match (&mut self.0, &other.0) {
+            (DesignSpaceInner::All, _) => {}
+            (_, DesignSpaceInner::All) => self.0 = DesignSpaceInner::All,
+            (DesignSpaceInner::Ranges(a), DesignSpaceInner::Ranges(b)) => {
+                if !b.is_empty() {
+                    a.extend_from_slice(b);
+                    normalize_axis_ranges(a);
                 }
-                true
+            }
+        }
+    }
+
+    fn intersection(&self, other: &Self) -> Self {
+        match (&self.0, &other.0) {
+            (DesignSpaceInner::All, DesignSpaceInner::All) => Self::all(),
+            (DesignSpaceInner::All, DesignSpaceInner::Ranges(ranges))
+            | (DesignSpaceInner::Ranges(ranges), DesignSpaceInner::All) => {
+                Self(DesignSpaceInner::Ranges(ranges.clone()))
+            }
+            (DesignSpaceInner::Ranges(a), DesignSpaceInner::Ranges(b)) => {
+                Self(DesignSpaceInner::Ranges(axis_ranges_intersection(a, b)))
             }
         }
     }
 }
 
+impl Extend<(Tag, RangeInclusive<Fixed>)> for DesignSpace {
+    fn extend<T: IntoIterator<Item = (Tag, RangeInclusive<Fixed>)>>(&mut self, iter: T) {
+        DesignSpace::extend(self, iter);
+    }
+}
+
+impl FromIterator<(Tag, RangeInclusive<Fixed>)> for DesignSpace {
+    fn from_iter<T: IntoIterator<Item = (Tag, RangeInclusive<Fixed>)>>(iter: T) -> Self {
+        let mut ds = Self::empty();
+        ds.extend(iter);
+        ds
+    }
+}
+
 /// Stores a description of a font subset over codepoints, feature tags, and design space.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SubsetDefinition {
     pub codepoints: IntSet<u32>,
     pub feature_tags: FeatureSet,
@@ -1724,8 +2578,8 @@ impl SubsetDefinition {
     pub fn codepoints(codepoints: IntSet<u32>) -> SubsetDefinition {
         SubsetDefinition {
             codepoints,
-            feature_tags: FeatureSet::Set(Default::default()),
-            design_space: Default::default(),
+            feature_tags: FeatureSet::empty(),
+            design_space: DesignSpace::empty(),
         }
     }
 
@@ -1733,72 +2587,33 @@ impl SubsetDefinition {
     pub fn all() -> SubsetDefinition {
         SubsetDefinition {
             codepoints: IntSet::all(),
-            feature_tags: FeatureSet::All,
-            design_space: DesignSpace::All,
+            feature_tags: FeatureSet::all(),
+            design_space: DesignSpace::all(),
         }
+    }
+
+    /// Clears codepoints, feature tags, and design space while retaining allocated capacity.
+    pub fn clear(&mut self) {
+        self.codepoints.clear();
+        self.feature_tags.clear();
+        self.design_space.clear();
     }
 
     pub fn union(&mut self, other: &SubsetDefinition) {
         self.codepoints.union(&other.codepoints);
-
-        match &other.feature_tags {
-            FeatureSet::All => self.feature_tags = FeatureSet::All,
-            FeatureSet::Set(set) => self.feature_tags.extend(set.iter().copied()),
-        };
-
-        match (&other.design_space, &mut self.design_space) {
-            (_, DesignSpace::All) | (DesignSpace::All, _) => self.design_space = DesignSpace::All,
-            (DesignSpace::Ranges(other_ranges), DesignSpace::Ranges(self_ranges)) => {
-                for (tag, segments) in other_ranges.iter() {
-                    self_ranges.entry(*tag).or_default().extend(segments.iter());
-                }
-            }
-        };
+        self.feature_tags.union(&other.feature_tags);
+        self.design_space.union(&other.design_space);
     }
 
     fn intersection(&self, other: &Self) -> Self {
-        let mut result: SubsetDefinition = self.clone();
-
-        result.codepoints.intersect(&other.codepoints);
-
-        match (&self.feature_tags, &other.feature_tags) {
-            (FeatureSet::All, FeatureSet::Set(tags)) => {
-                result.feature_tags = FeatureSet::Set(tags.clone());
-            }
-            (FeatureSet::Set(a), FeatureSet::Set(b)) => {
-                result.feature_tags = FeatureSet::Set(a.intersection(b).copied().collect());
-            }
-            // In these cases result already has the correct intersection
-            (FeatureSet::All, FeatureSet::All) => {}
-            (FeatureSet::Set(_), FeatureSet::All) => {}
-        };
-
-        result.design_space = self.design_space_intersection(&other.design_space);
-
-        result
-    }
-
-    fn design_space_intersection(&self, other_design_space: &DesignSpace) -> DesignSpace {
-        match (&self.design_space, other_design_space) {
-            (DesignSpace::All, DesignSpace::All) => DesignSpace::All,
-            (DesignSpace::All, DesignSpace::Ranges(ranges)) => DesignSpace::Ranges(ranges.clone()),
-            (DesignSpace::Ranges(ranges), DesignSpace::All) => DesignSpace::Ranges(ranges.clone()),
-            (DesignSpace::Ranges(self_ranges), DesignSpace::Ranges(other_ranges)) => {
-                let mut result: HashMap<Tag, RangeSet<Fixed>> = Default::default();
-                for (tag, input_segments) in other_ranges {
-                    let Some(entry_segments) = self_ranges.get(tag) else {
-                        continue;
-                    };
-
-                    let ranges: RangeSet<Fixed> =
-                        input_segments.intersection(entry_segments).collect();
-                    if !ranges.is_empty() {
-                        result.insert(*tag, ranges);
-                    }
-                }
-
-                DesignSpace::Ranges(result)
-            }
+        let mut codepoints = self.codepoints.clone();
+        codepoints.intersect(&other.codepoints);
+        let feature_tags = self.feature_tags.intersection(&other.feature_tags);
+        let design_space = self.design_space.intersection(&other.design_space);
+        SubsetDefinition {
+            codepoints,
+            feature_tags,
+            design_space,
         }
     }
 }
@@ -1836,39 +2651,32 @@ impl Entry {
     }
 
     fn intersects(&self, subset_definition: &SubsetDefinition) -> bool {
+        self.intersects_query(&OwnedQuery(subset_definition))
+    }
+
+    fn intersects_query<Q: QueryView>(&self, query: &Q) -> bool {
         // Intersection defined here: https://w3c.github.io/IFT/Overview.html#abstract-opdef-check-entry-intersection
-        let codepoints_intersects = self.subset_definition.codepoints.is_empty()
-            || self
-                .subset_definition
-                .codepoints
-                .intersects_set(&subset_definition.codepoints);
-        if !codepoints_intersects {
+        if !query.intersects_entry_codepoints(self) {
             return false;
         }
 
-        let features_intersects = match &self.subset_definition.feature_tags {
-            FeatureSet::All => !subset_definition.feature_tags.is_empty(),
-            FeatureSet::Set(set) => match &subset_definition.feature_tags {
-                FeatureSet::All => true,
-                FeatureSet::Set(other) => {
-                    set.is_empty() || set.intersection(other).next().is_some()
-                }
-            },
+        let features_intersects = match &self.subset_definition.feature_tags.0 {
+            FeatureSetInner::All => !query.is_features_empty(),
+            FeatureSetInner::Set(set) => {
+                set.is_empty() || query.is_features_all() || query.intersects_sorted_features(set)
+            }
         };
-
         if !features_intersects {
             return false;
         }
 
-        match &self.subset_definition.design_space {
-            DesignSpace::All => !subset_definition.design_space.is_empty(),
-            DesignSpace::Ranges(entry_ranges) => match &subset_definition.design_space {
-                DesignSpace::All => true,
-                DesignSpace::Ranges(other_ranges) => {
-                    entry_ranges.is_empty()
-                        || Self::design_space_intersects(entry_ranges, other_ranges)
-                }
-            },
+        match &self.subset_definition.design_space.0 {
+            DesignSpaceInner::All => !query.is_design_space_empty(),
+            DesignSpaceInner::Ranges(entry_ranges) => {
+                entry_ranges.is_empty()
+                    || query.is_design_space_all()
+                    || query.intersects_sorted_design_space(entry_ranges)
+            }
         }
     }
 
@@ -1899,27 +2707,11 @@ impl Entry {
 
         Ok(())
     }
-
-    fn design_space_intersects(
-        a: &HashMap<Tag, RangeSet<Fixed>>,
-        b: &HashMap<Tag, RangeSet<Fixed>>,
-    ) -> bool {
-        for (tag, a_segments) in a {
-            let Some(b_segments) = b.get(tag) else {
-                continue;
-            };
-
-            if a_segments.intersection(b_segments).next().is_some() {
-                return true;
-            }
-        }
-
-        false
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::str::FromStr;
 
     use super::*;
@@ -1929,20 +2721,21 @@ mod tests {
         string_ids_with_preloads, table_keyed_with_preload_urls, ABSOLUTE_URL_TEMPLATE,
         RELATIVE_URL_TEMPLATE,
     };
+    use read_fonts::collections::RangeSet;
     use read_fonts::tables::ift::{IFTX_TAG, IFT_TAG};
     use read_fonts::types::Int24;
     use read_fonts::FontRef;
     use write_fonts::FontBuilder;
 
-    impl FeatureSet {
-        fn from<const N: usize>(tags: [Tag; N]) -> FeatureSet {
-            FeatureSet::Set(BTreeSet::<Tag>::from(tags))
-        }
-    }
-
     impl DesignSpace {
         fn from<const N: usize>(design_space: [(Tag, RangeSet<Fixed>); N]) -> DesignSpace {
-            DesignSpace::Ranges(design_space.into_iter().collect())
+            let mut ds = DesignSpace::empty();
+            for (tag, ranges) in design_space {
+                for r in ranges.iter() {
+                    ds.insert(tag, r);
+                }
+            }
+            ds
         }
     }
 
@@ -2038,7 +2831,7 @@ mod tests {
         test_design_space_intersection(
             font,
             codepoints,
-            FeatureSet::Set(BTreeSet::<Tag>::from(tags)),
+            FeatureSet::from(tags),
             Default::default(),
             expected_entries,
         )
@@ -2059,6 +2852,22 @@ mod tests {
             !patches.is_empty(),
             "has_intersecting_patches disagrees with intersecting_patches for {subset:?}"
         );
+        // Also verify borrowed SubsetQuery whenever features aren't All and design_space is point-only.
+        if let (Some(feat_slice), Some(ds_iter)) =
+            (subset.feature_tags.as_slice(), subset.design_space.iter())
+        {
+            let ds_ranges: Vec<_> = ds_iter.collect();
+            if ds_ranges.iter().all(|(_, r)| r.start() == r.end()) {
+                let ds_points: Vec<(Tag, Fixed)> =
+                    ds_ranges.iter().map(|(t, r)| (*t, *r.start())).collect();
+                let query = SubsetQuery::new(&codepoints, feat_slice, &ds_points);
+                assert_eq!(
+                    patch_map.has_intersecting_patches_for(&query),
+                    !patches.is_empty(),
+                    "has_intersecting_patches_for disagrees with intersecting_patches for {query:?}"
+                );
+            }
+        }
 
         let expected: Vec<_> = expected_entries
             .iter()
@@ -2398,7 +3207,7 @@ mod tests {
         test_design_space_intersection(
             &font,
             [0x06],
-            FeatureSet::All,
+            FeatureSet::all(),
             DesignSpace::from([(
                 Tag::new(b"wdth"),
                 [Fixed::from_f64(0.7)..=Fixed::from_f64(2.2)]
@@ -2426,15 +3235,15 @@ mod tests {
             &font,
             [0x05],
             FeatureSet::from([Tag::new(b"smcp")]),
-            DesignSpace::All,
+            DesignSpace::all(),
             [e1.clone(), e3.clone()],
         );
 
         test_design_space_intersection(
             &font,
             [0x05],
-            FeatureSet::All,
-            DesignSpace::All,
+            FeatureSet::all(),
+            DesignSpace::all(),
             [e1, e2, e3],
         );
     }
@@ -3240,19 +4049,21 @@ mod tests {
         let bar = Tag::from_str("baar").unwrap();
         let baz = Tag::from_str("baaz").unwrap();
 
-        features.extend([foo, bar].into_iter());
+        features.extend([foo, bar]);
         features.insert(baz);
         features.insert(foo);
 
-        assert_eq!(features, FeatureSet::Set(BTreeSet::from([foo, bar, baz])));
+        assert_eq!(features, FeatureSet::from([foo, bar, baz]));
+        assert_eq!(features.as_slice(), Some([bar, baz, foo].as_slice()));
 
-        let mut features: FeatureSet = FeatureSet::All;
+        let mut features: FeatureSet = FeatureSet::all();
 
-        features.extend([foo, bar].into_iter());
+        features.extend([foo, bar]);
         features.insert(baz);
         features.insert(foo);
 
-        assert_eq!(features, FeatureSet::All);
+        assert_eq!(features, FeatureSet::all());
+        assert!(features.is_all());
     }
 
     #[test]
@@ -3655,5 +4466,159 @@ mod tests {
         };
         cache.clear();
         assert!(cache.has_intersecting_patches(&unconditional_map, &SubsetDefinition::default()));
+    }
+
+    #[test]
+    fn subset_definition_clear_and_design_space_merging() {
+        let wght = Tag::new(b"wght");
+        let wdth = Tag::new(b"wdth");
+        let mut ds = DesignSpace::empty();
+        // Out-of-order, overlapping, adjacent, and malformed ranges
+        ds.insert(wght, Fixed::from_i32(400)..=Fixed::from_i32(500));
+        ds.insert(wght, Fixed::from_i32(600)..=Fixed::from_i32(700));
+        ds.insert(wght, Fixed::from_i32(500)..=Fixed::from_i32(600));
+        // Adjacent via Fixed::EPSILON
+        ds.insert(
+            wght,
+            (Fixed::from_i32(700) + Fixed::EPSILON)..=Fixed::from_i32(800),
+        );
+        // Malformed range ignored
+        ds.insert(wght, Fixed::from_i32(900)..=Fixed::from_i32(850));
+        ds.insert_point(wdth, Fixed::from_i32(100));
+
+        let ranges: Vec<_> = ds.iter().unwrap().collect();
+        assert_eq!(
+            ranges,
+            vec![
+                (wdth, Fixed::from_i32(100)..=Fixed::from_i32(100)),
+                (wght, Fixed::from_i32(400)..=Fixed::from_i32(800)),
+            ]
+        );
+
+        let mut subset = SubsetDefinition::all();
+        assert!(subset.feature_tags.is_all());
+        assert!(subset.design_space.is_all());
+        subset.clear();
+        assert!(subset.codepoints.is_empty());
+        assert!(subset.feature_tags.is_empty());
+        assert!(!subset.feature_tags.is_all());
+        assert!(subset.design_space.is_empty());
+        assert!(!subset.design_space.is_all());
+
+        subset.codepoints.insert(b'a' as u32);
+        subset.feature_tags.insert(Tag::new(b"liga"));
+        subset.design_space.insert_point(wght, Fixed::from_i32(400));
+        assert!(subset.feature_tags.contains(Tag::new(b"liga")));
+        subset.clear();
+        assert_eq!(subset, SubsetDefinition::default());
+    }
+
+    #[test]
+    fn borrowed_query_and_safe_cache_for_match_owned_api() {
+        let wght = Tag::new(b"wght");
+        let smcp = Tag::new(b"smcp");
+        let liga = Tag::new(b"liga");
+
+        let entries = vec![
+            make_test_entry(
+                SubsetDefinition::codepoints(IntSet::from([0x0410, 0x0411])),
+                vec![],
+                false,
+                false,
+                0,
+            ),
+            make_test_entry(
+                SubsetDefinition::new(
+                    IntSet::from([0x0391]),
+                    Default::default(),
+                    DesignSpace::from_iter([(wght, Fixed::from_i32(100)..=Fixed::from_i32(400))]),
+                ),
+                vec![],
+                false,
+                false,
+                1,
+            ),
+            make_test_entry(
+                SubsetDefinition::new(
+                    IntSet::from([b'A' as u32]),
+                    FeatureSet::from([smcp]),
+                    Default::default(),
+                ),
+                vec![],
+                false,
+                false,
+                2,
+            ),
+            make_test_entry(
+                SubsetDefinition::codepoints(IntSet::from([b'X' as u32])),
+                vec![],
+                false,
+                true,
+                3,
+            ),
+            make_test_entry(
+                SubsetDefinition::codepoints(IntSet::from([b'Y' as u32])),
+                vec![],
+                false,
+                true,
+                4,
+            ),
+            make_test_entry(SubsetDefinition::default(), vec![3, 4], true, false, 5),
+        ];
+
+        let patch_map = PatchMap {
+            tables: [
+                Some(IftTable::from_entries(
+                    IftTableTag::Ift(compat_id()),
+                    entries,
+                )),
+                None,
+            ],
+        };
+        let mut cache = SafeSubsetCache::new();
+
+        // Unsorted slices on ready hit
+        let latin_feats = [liga, Tag::new(b"kern")];
+        let latin_ds = [(wght, Fixed::from_i32(400))];
+        let q_latin = SubsetQuery::new(
+            &[b'c' as u32, b'a' as u32, b'A' as u32],
+            &latin_feats,
+            &latin_ds,
+        );
+        assert!(!patch_map.has_intersecting_patches_for(&q_latin));
+        assert!(!cache.has_intersecting_patches_for(&patch_map, &q_latin));
+        // Second call hits cache with zero allocations
+        assert!(!cache.has_intersecting_patches_for(&patch_map, &q_latin));
+
+        // Cross-dimension conjunction: 'B' + smcp is safe, must not poison 'A' + smcp
+        let smcp_feats = [smcp];
+        let q_b_smcp = SubsetQuery::new(&[b'B' as u32], &smcp_feats, &[]);
+        assert!(!cache.has_intersecting_patches_for(&patch_map, &q_b_smcp));
+        let q_a_smcp = SubsetQuery::new(&[b'A' as u32], &smcp_feats, &[]);
+        assert!(patch_map.has_intersecting_patches_for(&q_a_smcp));
+        assert!(cache.has_intersecting_patches_for(&patch_map, &q_a_smcp));
+
+        // Non-ASCII plain_cp match
+        let q_cyrillic = SubsetQuery::codepoints(&[b'a' as u32, 0x0410]);
+        assert!(patch_map.has_intersecting_patches_for(&q_cyrillic));
+        assert!(cache.has_intersecting_patches_for(&patch_map, &q_cyrillic));
+
+        // ds_and_cp: Greek without wght -> false; Greek with wght=400 -> true
+        assert!(!patch_map.has_intersecting_patches_for(&SubsetQuery::codepoints(&[0x0391])));
+        assert!(patch_map.has_intersecting_patches_for(&SubsetQuery::new(
+            &[0x0391],
+            &[],
+            &[(wght, Fixed::from_i32(400))]
+        )));
+
+        // Conjunctive child graph: 'X' safe, 'Y' safe, 'X'+'Y' triggers parent
+        assert!(!cache
+            .has_intersecting_patches_for(&patch_map, &SubsetQuery::codepoints(&[b'X' as u32])));
+        assert!(!cache
+            .has_intersecting_patches_for(&patch_map, &SubsetQuery::codepoints(&[b'Y' as u32])));
+        assert!(cache.has_intersecting_patches_for(
+            &patch_map,
+            &SubsetQuery::codepoints(&[b'Y' as u32, b'X' as u32])
+        ));
     }
 }

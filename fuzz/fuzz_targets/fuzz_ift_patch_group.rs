@@ -9,10 +9,7 @@ use incremental_font_transfer::{
     patchmap::{DesignSpace, FeatureSet, PatchUrl, SubsetDefinition},
 };
 use libfuzzer_sys::{arbitrary, fuzz_target};
-use read_fonts::{
-    collections::{IntSet, RangeSet},
-    types::Tag,
-};
+use read_fonts::{collections::IntSet, types::Tag};
 use shared_brotli_patch_decoder::NoopBrotliDecoder;
 use skrifa::FontRef;
 use write_fonts::FontBuilder;
@@ -52,24 +49,20 @@ impl FuzzInput {
         let codepoints: IntSet<u32> = self.codepoints.iter().copied().collect();
 
         let feature_set = if let Some(tags) = &self.features {
-            FeatureSet::Set(tags.iter().copied().map(Tag::from_u32).collect())
+            tags.iter().copied().map(Tag::from_u32).collect()
         } else {
-            FeatureSet::All
+            FeatureSet::all()
         };
 
-        let design_space: HashMap<Tag, RangeSet<Fixed>> = self
-            .design_space
-            .iter()
-            .map(|(tag, v)| {
-                let v: RangeSet<Fixed> = v
-                    .iter()
-                    .map(|(start, end)| Fixed::from_i32(*start)..=Fixed::from_i32(*end))
-                    .collect();
-                (Tag::from_u32(*tag), v)
-            })
-            .collect();
+        let mut design_space = DesignSpace::empty();
+        for (tag, v) in &self.design_space {
+            let tag = Tag::from_u32(*tag);
+            for (start, end) in v {
+                design_space.insert(tag, Fixed::from_i32(*start)..=Fixed::from_i32(*end));
+            }
+        }
 
-        SubsetDefinition::new(codepoints, feature_set, DesignSpace::Ranges(design_space))
+        SubsetDefinition::new(codepoints, feature_set, design_space)
     }
 }
 
