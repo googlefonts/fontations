@@ -54,6 +54,7 @@ pub struct PatchMap {
 struct IftTable {
     tag: IftTableTag,
     entries: Vec<Entry>,
+    has_children: bool,
 }
 
 impl PatchMap {
@@ -256,6 +257,74 @@ impl<'a> EntryIntersectionCache<'a> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+#[repr(u8)]
+enum EntryIntersectionState {
+    #[default]
+    Unknown = 0,
+    False = 1,
+    True = 2,
+}
+
+/// Compact memoized intersection evaluator used by [`IftTable::has_intersecting_patches`]
+/// when entries reference child entries, avoiding per-entry `Option<SubsetDefinition>` storage.
+struct EntryIntersectionBoolCache<'a> {
+    target_subset_definition: &'a SubsetDefinition,
+    entries: &'a [Entry],
+    cache: &'a mut [EntryIntersectionState],
+}
+
+impl<'a> EntryIntersectionBoolCache<'a> {
+    #[inline(always)]
+    fn intersects_entry(&mut self, index: usize, entry: &Entry) -> bool {
+        match self.cache.get(index).copied() {
+            Some(EntryIntersectionState::False) => return false,
+            Some(EntryIntersectionState::True) => return true,
+            Some(EntryIntersectionState::Unknown) | None => {}
+        }
+
+        // See: https://w3c.github.io/IFT/Overview.html#abstract-opdef-check-entry-intersection
+        let result = if !entry.intersects(self.target_subset_definition) {
+            false
+        } else if entry.child_indices.is_empty() {
+            true
+        } else {
+            self.children_intersect(entry)
+        };
+
+        if let Some(slot) = self.cache.get_mut(index) {
+            *slot = if result {
+                EntryIntersectionState::True
+            } else {
+                EntryIntersectionState::False
+            };
+        }
+        result
+    }
+
+    fn intersects(&mut self, index: usize) -> bool {
+        let Some(entry) = self.entries.get(index) else {
+            return false;
+        };
+        self.intersects_entry(index, entry)
+    }
+
+    #[inline(never)]
+    fn children_intersect(&mut self, entry: &Entry) -> bool {
+        if entry.conjunctive_child_match {
+            entry
+                .child_indices
+                .iter()
+                .all(|&child_index| self.intersects(child_index))
+        } else {
+            entry
+                .child_indices
+                .iter()
+                .any(|&child_index| self.intersects(child_index))
+        }
+    }
+}
+
 impl IftTable {
     fn new(data: FontData, tag: fn(CompatibilityId) -> IftTableTag) -> Result<IftTable, ReadError> {
         let map = IftPatchMap::read(data)?;
@@ -265,20 +334,59 @@ impl IftTable {
         }
         let id = map.compatibility_id();
         let entries = Self::decode_entries(&map)?;
+        let has_children = entries
+            .iter()
+            .any(|e| !e.ignored && !e.child_indices.is_empty());
         Ok(IftTable {
             tag: tag(id),
             entries,
+            has_children,
         })
     }
 
     fn has_intersecting_patches(&self, subset_definition: &SubsetDefinition) -> bool {
-        let mut entry_intersection_cache =
-            EntryIntersectionCache::new(&self.entries, subset_definition);
-        self.entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| !entry.ignored)
-            .any(|(order, _)| entry_intersection_cache.intersects(order))
+        if !self.has_children {
+            return self
+                .entries
+                .iter()
+                .filter(|entry| !entry.ignored)
+                .any(|entry| entry.intersects(subset_definition));
+        }
+
+        self.has_intersecting_patches_with_children(subset_definition)
+    }
+
+    #[inline(never)]
+    fn has_intersecting_patches_with_children(&self, subset_definition: &SubsetDefinition) -> bool {
+        let len = self.entries.len();
+        if len <= 256 {
+            let mut stack_cache = [EntryIntersectionState::Unknown; 256];
+            self.has_intersecting_patches_with_cache(subset_definition, &mut stack_cache[..len])
+        } else if len <= 1024 {
+            let mut stack_cache = [EntryIntersectionState::Unknown; 1024];
+            self.has_intersecting_patches_with_cache(subset_definition, &mut stack_cache[..len])
+        } else {
+            let mut heap_cache = vec![EntryIntersectionState::Unknown; len];
+            self.has_intersecting_patches_with_cache(subset_definition, &mut heap_cache)
+        }
+    }
+
+    fn has_intersecting_patches_with_cache(
+        &self,
+        subset_definition: &SubsetDefinition,
+        cache: &mut [EntryIntersectionState],
+    ) -> bool {
+        let mut entry_intersection_cache = EntryIntersectionBoolCache {
+            target_subset_definition: subset_definition,
+            entries: &self.entries,
+            cache,
+        };
+        for (order, entry) in self.entries.iter().enumerate() {
+            if !entry.ignored && entry_intersection_cache.intersects_entry(order, entry) {
+                return true;
+            }
+        }
+        false
     }
 
     fn add_intersecting_patches(
@@ -2577,6 +2685,90 @@ mod tests {
                 expected,
                 "ApplicativeBitIndices did not produce sorted ints."
             );
+        }
+    }
+
+    #[test]
+    fn has_intersecting_patches_with_many_entries_and_children() {
+        let url = PatchUrl::new("patch");
+        // Test both the 257..=1024 inline tier and the >1024 heap fallback tier.
+        for total_entries in [300usize, 1100usize] {
+            let mut entries = Vec::with_capacity(total_entries);
+            let leaf_count = total_entries - 2;
+            for i in 0..leaf_count {
+                entries.push(Entry {
+                    subset_definition: SubsetDefinition::codepoints(IntSet::from(
+                        [1000 + i as u32],
+                    )),
+                    child_indices: vec![],
+                    conjunctive_child_match: false,
+                    ignored: true,
+                    url: url.clone(),
+                    preload_urls: vec![],
+                    format: PatchFormat::GlyphKeyed,
+                    application_flag_bit_index: i as u32,
+                });
+            }
+            let c1 = 10usize;
+            let c2 = leaf_count - 10;
+            let c3 = leaf_count - 5;
+            // Conjunctive parent requiring c1 AND c2
+            entries.push(Entry {
+                subset_definition: SubsetDefinition::default(),
+                child_indices: vec![c1, c2],
+                conjunctive_child_match: true,
+                ignored: false,
+                url: url.clone(),
+                preload_urls: vec![],
+                format: PatchFormat::GlyphKeyed,
+                application_flag_bit_index: leaf_count as u32,
+            });
+            // Disjunctive parent referencing conjunctive parent OR c3
+            entries.push(Entry {
+                subset_definition: SubsetDefinition::default(),
+                child_indices: vec![leaf_count, c3],
+                conjunctive_child_match: false,
+                ignored: false,
+                url: url.clone(),
+                preload_urls: vec![],
+                format: PatchFormat::GlyphKeyed,
+                application_flag_bit_index: (leaf_count + 1) as u32,
+            });
+
+            let table = IftTable {
+                tag: IftTableTag::Ift(compat_id()),
+                entries,
+                has_children: true,
+            };
+            let patch_map = PatchMap {
+                tables: [Some(table), None],
+            };
+
+            let cp1 = 1000 + c1 as u32;
+            let cp2 = 1000 + c2 as u32;
+            let cp3 = 1000 + c3 as u32;
+            for cps in [
+                vec![],
+                vec![cp1],
+                vec![cp2],
+                vec![cp1, cp2],
+                vec![cp3],
+                vec![9999],
+            ] {
+                let subset = SubsetDefinition::codepoints(IntSet::from_iter(cps));
+                let patches = patch_map.intersecting_patches(&subset).unwrap();
+                assert_eq!(
+                    patch_map.has_intersecting_patches(&subset),
+                    !patches.is_empty(),
+                    "disagreement for {subset:?} (total_entries={total_entries})"
+                );
+            }
+            assert!(!patch_map
+                .has_intersecting_patches(&SubsetDefinition::codepoints(IntSet::from([cp1]))));
+            assert!(patch_map
+                .has_intersecting_patches(&SubsetDefinition::codepoints(IntSet::from([cp1, cp2]))));
+            assert!(patch_map
+                .has_intersecting_patches(&SubsetDefinition::codepoints(IntSet::from([cp3]))));
         }
     }
 }
