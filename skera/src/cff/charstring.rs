@@ -141,6 +141,15 @@ impl PartialEq for RecordedProgram<'_> {
     }
 }
 impl Eq for RecordedProgram<'_> {}
+/// Memoized results for sharing global subroutines between Font DICTs.
+///
+/// A subroutine can be reached through many call paths, so each program and
+/// each pair of programs is examined at most once.
+#[derive(Default)]
+pub(super) struct Sharing {
+    fd_dependent: FastHashMap<Program, bool>,
+    share_global: FastHashMap<(Program, Program), bool>,
+}
 #[derive(Default)]
 pub(super) struct Recorder<'s> {
     programs: FastHashMap<Program, RecordedProgram<'s>>,
@@ -289,16 +298,19 @@ impl<'s> Recorder<'s> {
             edits.insert(start, edit);
         }
     }
-    fn only_hints(&self, key: Program, visiting: &mut BTreeSet<Program>) -> bool {
-        if !visiting.insert(key) {
-            return false;
+    fn only_hints(&self, key: Program, known: &mut FastHashMap<Program, bool>) -> bool {
+        // A subroutine can be reached through many call paths, so examine each
+        // program at most once. One reached from itself is conservatively kept.
+        if let Some(&result) = known.get(&key) {
+            return result;
         }
+        known.insert(key, false);
         let result = self.programs.get(&key).is_some_and(|p| {
             let mut pos = 0;
             for (&start, edit) in &p.edits {
                 if start < pos
                     || p.data[pos..start].iter().any(|&b| b != 11)
-                    || edit.call.is_some_and(|t| !self.only_hints(t, visiting))
+                    || edit.call.is_some_and(|t| !self.only_hints(t, known))
                 {
                     return false;
                 }
@@ -306,17 +318,16 @@ impl<'s> Recorder<'s> {
             }
             p.data[pos..].iter().all(|&b| b == 11)
         });
-        visiting.remove(&key);
+        known.insert(key, result);
         result
     }
     pub fn remove_hint_calls(&mut self) {
+        let mut known = FastHashMap::default();
         let dead: BTreeSet<_> = self
             .programs
             .keys()
             .copied()
-            .filter(|&p| {
-                !matches!(p, Program::Glyph(_)) && self.only_hints(p, &mut BTreeSet::new())
-            })
+            .filter(|&p| !matches!(p, Program::Glyph(_)) && self.only_hints(p, &mut known))
             .collect();
         for p in self.programs.values_mut() {
             for edit in p.edits.values_mut() {
@@ -344,24 +355,35 @@ impl<'s> Recorder<'s> {
         }
         Ok(result)
     }
-    pub fn fd_dependent(&self, key: Program) -> bool {
-        match key {
-            Program::Local(..) => true,
-            _ => self.programs[&key]
-                .edits
-                .values()
-                .filter_map(|e| e.call)
-                .any(|t| self.fd_dependent(t)),
+    pub fn fd_dependent(&self, key: Program, known: &mut Sharing) -> bool {
+        if matches!(key, Program::Local(..)) {
+            return true;
         }
+        if let Some(&result) = known.fd_dependent.get(&key) {
+            return result;
+        }
+        known.fd_dependent.insert(key, true);
+        let result = self.programs[&key]
+            .edits
+            .values()
+            .filter_map(|e| e.call)
+            .any(|t| self.fd_dependent(t, known));
+        known.fd_dependent.insert(key, result);
+        result
     }
-    pub fn share_global(&self, a: Program, b: Program) -> bool {
-        if self.fd_dependent(a) || self.fd_dependent(b) {
+    pub fn share_global(&self, a: Program, b: Program, known: &mut Sharing) -> bool {
+        if self.fd_dependent(a, known) || self.fd_dependent(b, known) {
             return false;
         }
+        let pair = if a <= b { (a, b) } else { (b, a) };
+        if let Some(&result) = known.share_global.get(&pair) {
+            return result;
+        }
+        known.share_global.insert(pair, false);
         let a = &self.programs[&a];
         let b = &self.programs[&b];
         // Both keys name the same global subroutine, once for each Font DICT.
-        std::ptr::eq(a.data, b.data)
+        let result = std::ptr::eq(a.data, b.data)
             && a.edits.len() == b.edits.len()
             && a.edits.iter().zip(&b.edits).all(|((s, a), (t, b))| {
                 s == t
@@ -369,11 +391,13 @@ impl<'s> Recorder<'s> {
                     && match (a.call, b.call) {
                         (None, None) => true,
                         (Some(a @ Program::Global(_, i)), Some(b @ Program::Global(_, j))) => {
-                            i == j && self.share_global(a, b)
+                            i == j && self.share_global(a, b, known)
                         }
                         _ => false,
                     }
-            })
+            });
+        known.share_global.insert(pair, result);
+        result
     }
     pub fn encode(
         &self,
@@ -961,8 +985,83 @@ mod tests {
         let key_fd2 = Program::Global(2, 0);
         first.program(key_fd1, &a_bytes);
         first.program(key_fd2, &b_bytes);
-        assert!(first.share_global(key, key_fd1));
-        assert!(!first.share_global(key, key_fd2));
+        let mut known = Sharing::default();
+        assert!(first.share_global(key, key_fd1, &mut known));
+        assert!(!first.share_global(key, key_fd2, &mut known));
+    }
+    #[test]
+    fn repeated_hint_only_calls_are_dropped() {
+        // Subroutine 1 calls subroutine 0 twice and neither draws anything,
+        // while subroutine 2 holds a live rmoveto.
+        let source = Source(vec![
+            vec![11],
+            vec![32, 10, 32, 10, 11],
+            vec![139, 139, 21, 11],
+        ]);
+        let mut rec = Recorder::default();
+        run_cff1(&source, &mut rec, &[33, 10, 33, 10, 34, 10, 14], true).unwrap();
+        assert!(!rec.needs_flatten);
+        rec.remove_hint_calls();
+        let live = Program::Local(0, 2);
+        assert_eq!(
+            rec.closure(&[Program::Glyph(0)]).unwrap(),
+            [Program::Glyph(0), live]
+        );
+        let mut remap = FastHashMap::default();
+        remap.insert(live, 0);
+        assert_eq!(
+            rec.encode(Program::Glyph(0), &remap, 0, &[1]).unwrap(),
+            [32, 10, 14]
+        );
+    }
+    #[test]
+    fn subroutine_graph_walks_are_memoized() {
+        // A 30-level binary call DAG has 2^30 paths: unmemoized walks would
+        // never finish, while memoized walks visit each node or pair once.
+        const DEPTH: u32 = 30;
+        let leaf = [11u8];
+        let caller = [32u8, 29, 32, 29, 11];
+        let mut rec = Recorder::default();
+        for fd in 0..2 {
+            rec.program(Program::Global(fd, 0), &leaf);
+            for level in 1..DEPTH {
+                let key = Program::Global(fd, level);
+                let target = Program::Global(fd, level - 1);
+                rec.program(key, &caller);
+                rec.edit(
+                    key,
+                    0,
+                    Edit {
+                        end: 2,
+                        call: Some(target),
+                    },
+                );
+                rec.edit(
+                    key,
+                    2,
+                    Edit {
+                        end: 4,
+                        call: Some(target),
+                    },
+                );
+            }
+        }
+        let top_a = Program::Global(0, DEPTH - 1);
+        let top_b = Program::Global(1, DEPTH - 1);
+        let mut known = Sharing::default();
+        assert!(rec.fd_dependent(Program::Local(0, 0), &mut known));
+        assert!(known.fd_dependent.is_empty());
+        assert!(!rec.fd_dependent(top_a, &mut known));
+        assert!(rec.share_global(top_a, top_b, &mut known));
+        assert!(rec.share_global(top_b, top_a, &mut known));
+        assert_eq!(known.fd_dependent.len(), 2 * DEPTH as usize);
+        assert_eq!(known.share_global.len(), DEPTH as usize);
+
+        rec.remove_hint_calls();
+        assert!(rec.programs[&top_a]
+            .edits
+            .values()
+            .all(|e| e.call.is_none()));
     }
     #[test]
     fn hints_with_local_literals_remain_subroutinized() {

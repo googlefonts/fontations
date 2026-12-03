@@ -2,7 +2,8 @@
 
 use super::{
     charstring::{
-        self, operand_stack, CharStringActions, Flattener, Interpreter, Program, Recorder, Value,
+        self, operand_stack, CharStringActions, Flattener, Interpreter, Program, Recorder, Sharing,
+        Value,
     },
     dict::{self, Entry},
     encoding,
@@ -339,11 +340,13 @@ pub(super) fn programs<F: CffFlavor>(source: &Source, plan: &Plan) -> Result<Pro
         let mut used = rec.closure(&roots)?;
         used.sort_unstable_by_key(|program| remap_order(*program));
         let mut remap = FastHashMap::default();
+        let mut known = Sharing::default();
+        let single_fd = source.fds.len() == 1;
         let mut shared_globals: BTreeMap<u32, Vec<Program>> = BTreeMap::new();
         for key in &used {
             match *key {
                 Program::Global(_, index) => {
-                    if rec.fd_dependent(*key) {
+                    if single_fd || rec.fd_dependent(*key, &mut known) {
                         remap.insert(*key, globals.len());
                         globals.push(vec![]);
                         continue;
@@ -351,7 +354,7 @@ pub(super) fn programs<F: CffFlavor>(source: &Source, plan: &Plan) -> Result<Pro
                     let candidates = shared_globals.entry(index).or_default();
                     if let Some(shared) = candidates
                         .iter()
-                        .find(|&&other| rec.share_global(*key, other))
+                        .find(|&&other| rec.share_global(*key, other, &mut known))
                     {
                         remap.insert(*key, remap[shared]);
                     } else {
