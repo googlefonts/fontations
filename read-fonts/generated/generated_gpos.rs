@@ -2099,11 +2099,15 @@ impl<'a> PairPosFormat2<'a> {
     }
 
     /// Number of classes in classDef1 table — includes Class 0.
+    /// For writing, used when the matrix has no records; otherwise computed from the records.
+    /// If absent in the owned table, inferred from the ClassDef.
     pub fn class1_count(&self) -> u16 {
         self.data.header().class1_count.get()
     }
 
     /// Number of classes in classDef2 table — includes Class 0.
+    /// For writing, used when the matrix has no records; otherwise computed from the records.
+    /// If absent in the owned table, inferred from the ClassDef.
     pub fn class2_count(&self) -> u16 {
         self.data.header().class2_count.get()
     }
@@ -4609,11 +4613,15 @@ impl<'a> PairPosFormat4<'a> {
     }
 
     /// Number of classes in classDef1 table — includes Class 0.
+    /// For writing, used when the matrix has no records; otherwise computed from the records.
+    /// If absent in the owned table, inferred from the ClassDef.
     pub fn class1_count(&self) -> u16 {
         self.data.header().class1_count.get()
     }
 
     /// Number of classes in classDef2 table — includes Class 0.
+    /// For writing, used when the matrix has no records; otherwise computed from the records.
+    /// If absent in the owned table, inferred from the ClassDef.
     pub fn class2_count(&self) -> u16 {
         self.data.header().class2_count.get()
     }

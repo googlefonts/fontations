@@ -284,10 +284,20 @@ table PairPosFormat2 {
     /// — for the second glyph of the pair.
     class_def2_offset: Offset16<ClassDef>,
     /// Number of classes in classDef1 table — includes Class 0.
-    #[compile(self.compute_class1_count())]
+    /// For writing, used when the matrix has no records; otherwise computed from the records.
+    /// If absent in the owned table, inferred from the ClassDef.
+    #[compile_type(Option<u16>)]
+    #[skip_constructor]
+    #[compile_with(class1_count_for_write)]
+    #[to_owned((obj.value_format1().is_empty() && obj.value_format2().is_empty()).then(|| obj.class1_count()))]
     class1_count: u16,
     /// Number of classes in classDef2 table — includes Class 0.
-    #[compile(self.compute_class2_count())]
+    /// For writing, used when the matrix has no records; otherwise computed from the records.
+    /// If absent in the owned table, inferred from the ClassDef.
+    #[compile_type(Option<u16>)]
+    #[skip_constructor]
+    #[compile_with(class2_count_for_write)]
+    #[to_owned((obj.value_format1().is_empty() && obj.value_format2().is_empty()).then(|| obj.class2_count()))]
     class2_count: u16,
     /// Array of Class1 records, ordered by classes in classDef1.
     #[read_with($class2_count, $value_format1, $value_format2)]
@@ -355,6 +365,7 @@ record EntryExitRecord {
 ////}
 
 /// [Mark-to-Base Attachment Positioning Format 1](https://docs.microsoft.com/en-us/typography/opentype/spec/gpos#mark-to-base-attachment-positioning-format-1-mark-to-base-attachment-point): Mark-to-base Attachment Point
+#[validate(check_class_count_conformance)]
 table MarkBasePosFormat1 {
     /// Format identifier: format = 1
     #[format = 1]
@@ -401,6 +412,7 @@ record BaseRecord<'a> {
 }
 
 /// [Mark-to-Ligature Positioning Format 1](https://docs.microsoft.com/en-us/typography/opentype/spec/gpos#mark-to-ligature-attachment-positioning-format-1-mark-to-ligature-attachment): Mark-to-Ligature Attachment
+#[validate(check_class_count_conformance)]
 table MarkLigPosFormat1 {
     /// Format identifier: format = 1
     #[format = 1]
@@ -461,6 +473,7 @@ record ComponentRecord<'a> {
 }
 
 /// [Mark-to-Mark Attachment Positioning Format 1](https://docs.microsoft.com/en-us/typography/opentype/spec/gpos#mark-to-mark-attachment-positioning-format-1-mark-to-mark-attachment): Mark-to-Mark Attachment
+#[validate(check_class_count_conformance)]
 table MarkMarkPosFormat1 {
     /// Format identifier: format = 1
     #[format = 1]
@@ -648,10 +661,20 @@ table PairPosFormat4 {
     /// — for the second glyph of the pair.
     class_def2_offset: Offset32<ClassDef>,
     /// Number of classes in classDef1 table — includes Class 0.
-    #[compile(self.compute_class1_count())]
+    /// For writing, used when the matrix has no records; otherwise computed from the records.
+    /// If absent in the owned table, inferred from the ClassDef.
+    #[compile_type(Option<u16>)]
+    #[skip_constructor]
+    #[compile_with(class1_count_for_write)]
+    #[to_owned((obj.value_format1().is_empty() && obj.value_format2().is_empty()).then(|| obj.class1_count()))]
     class1_count: u16,
     /// Number of classes in classDef2 table — includes Class 0.
-    #[compile(self.compute_class2_count())]
+    /// For writing, used when the matrix has no records; otherwise computed from the records.
+    /// If absent in the owned table, inferred from the ClassDef.
+    #[compile_type(Option<u16>)]
+    #[skip_constructor]
+    #[compile_with(class2_count_for_write)]
+    #[to_owned((obj.value_format1().is_empty() && obj.value_format2().is_empty()).then(|| obj.class2_count()))]
     class2_count: u16,
     /// Array of Class1 records, ordered by classes in classDef1.
     #[read_with($class2_count, $value_format1, $value_format2)]
