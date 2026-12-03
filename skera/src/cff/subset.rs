@@ -61,6 +61,11 @@ pub(super) fn closure(source: &Source, glyphs: &mut IntSet<GlyphId>) -> Result<(
         || source.fds.iter().any(|fd| index_contains(&fd.subrs, 14));
     let mut components = Vec::new();
     let mut stack = operand_stack::<Cff1>();
+    // Range-based charsets require a linear scan per random lookup. Decode the
+    // StandardEncoding SIDs (all <= 255) once on the first seac glyph so closure
+    // stays linear in the glyph count and ignores trailing range bytes.
+    // GID 0 (NOTDEF) marks an unresolved entry, matching HarfBuzz.
+    let mut sid_to_gid: Option<[GlyphId; 256]> = None;
     for gid in glyphs.iter() {
         let Ok(fd) = source.fd(gid) else { continue };
         let Some(data) = source.font.charstrings().get(gid.to_u32() as usize) else {
@@ -77,10 +82,24 @@ pub(super) fn closure(source: &Source, glyphs: &mut IntSet<GlyphId>) -> Result<(
         let Some((base, accent)) = interp.seac else {
             continue;
         };
+        let sid_to_gid = sid_to_gid.get_or_insert_with(|| {
+            let mut map = [GlyphId::NOTDEF; 256];
+            for (gid, sid) in charset.iter() {
+                let sid = usize::from(sid.to_u16());
+                if sid != 0 {
+                    if let Some(slot) = map.get_mut(sid) {
+                        if *slot == GlyphId::NOTDEF {
+                            *slot = gid;
+                        }
+                    }
+                }
+            }
+            map
+        });
         let resolved = [base, accent].map(|code| {
             PredefinedEncoding::Standard
                 .sid(code)
-                .and_then(|sid| charset.glyph_id(sid))
+                .and_then(|sid| sid_to_gid.get(usize::from(sid.to_u16())).copied())
                 // HarfBuzz uses GID 0 to mean an unresolved component.
                 .filter(|gid| gid.to_u32() != 0)
         });
@@ -809,6 +828,14 @@ mod tests {
 
     // A minimal name-keyed CFF with custom charstrings and standard A..E SIDs.
     fn closure_font(chars: &[Vec<u8>]) -> Vec<u8> {
+        let mut charset = vec![0];
+        for sid in 34..34 + chars.len() as u16 - 1 {
+            charset.extend(sid.to_be_bytes());
+        }
+        closure_font_with_charset(chars, &charset)
+    }
+
+    fn closure_font_with_charset(chars: &[Vec<u8>], charset: &[u8]) -> Vec<u8> {
         use crate::cff::{dict, encoding};
         let names = encoding::index(&[b"Closure".to_vec()], false).unwrap();
         let make_top = |charset, charstrings| {
@@ -818,10 +845,6 @@ mod tests {
         };
         let top_size = make_top(0, 0).len();
         let charset_offset = 4 + names.len() + top_size + 4; // empty String and Global Subr INDEXes
-        let mut charset = vec![0];
-        for sid in 34..34 + chars.len() as u16 - 1 {
-            charset.extend(sid.to_be_bytes());
-        }
         let mut bytes = vec![1, 0, 4, 4];
         bytes.extend(names);
         bytes.extend(make_top(charset_offset, charset_offset + charset.len()));
@@ -867,6 +890,44 @@ mod tests {
         assert_eq!(
             glyphs.iter().map(GlyphId::to_u32).collect::<Vec<_>>(),
             [1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn closure_resolves_seac_components_in_one_charset_pass() {
+        const NUM_SEAC_GLYPHS: u32 = 20_000;
+        const NUM_RANGES: usize = 100_000;
+        // notdef, the seac glyphs, then A and B (plus a duplicate A that must
+        // not override the first A's GID, and a SID 0 glyph that must stay
+        // unresolved for unencoded seac codes).
+        let mut chars = vec![vec![14]];
+        for i in 0..NUM_SEAC_GLYPHS {
+            // Every fourth glyph asks for C (only past num_glyphs) or unencoded
+            // code 0 instead of B.
+            let accent = match i % 8 {
+                3 => 206, // C (SID 36)
+                7 => 139, // code 0 (SID 0)
+                _ => 205, // B (SID 35)
+            };
+            chars.push(vec![139, 139, 204, accent, 14]);
+        }
+        chars.extend([vec![14], vec![14], vec![14], vec![14]]);
+        let mut ranges = vec![[1, 0, 0]; NUM_RANGES];
+        ranges[NUM_SEAC_GLYPHS as usize] = [0, 34, 1];
+        ranges[NUM_SEAC_GLYPHS as usize + 1] = [0, 34, 0];
+        ranges[NUM_SEAC_GLYPHS as usize + 2] = [0, 0, 0];
+        // A trailing range at the end (past the glyph count) naming C must not
+        // resolve and must not be scanned on every lookup.
+        ranges[NUM_RANGES - 1] = [0, 36, 0];
+        let mut charset = vec![1];
+        charset.extend(ranges.concat());
+        let bytes = closure_font_with_charset(&chars, &charset);
+        let source = Source::new(&bytes).unwrap();
+        let mut glyphs = (1..=NUM_SEAC_GLYPHS).map(GlyphId::new).collect();
+        super::closure(&source, &mut glyphs).unwrap();
+        assert_eq!(
+            glyphs.iter().map(GlyphId::to_u32).collect::<Vec<_>>(),
+            (1..=NUM_SEAC_GLYPHS + 2).collect::<Vec<_>>()
         );
     }
 
