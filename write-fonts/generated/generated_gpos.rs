@@ -1306,7 +1306,7 @@ impl FromObjRef<read_fonts::tables::gpos::PairValueRecord<'_>> for PairValueReco
 }
 
 /// [Pair Adjustment Positioning Format 2](https://docs.microsoft.com/en-us/typography/opentype/spec/gpos#pair-adjustment-positioning-format-2-class-pair-adjustment): Class Pair Adjustment
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PairPosFormat2 {
     /// Offset to Coverage table, from beginning of PairPos subtable.
@@ -1317,8 +1317,29 @@ pub struct PairPosFormat2 {
     /// Offset to ClassDef table, from beginning of PairPos subtable
     /// — for the second glyph of the pair.
     pub class_def2: OffsetMarker<ClassDef>,
+    /// Number of classes in classDef1 table — includes Class 0.
+    /// For writing, used when the matrix has no records; otherwise computed from the records.
+    /// If absent in the owned table, inferred from the ClassDef.
+    pub class1_count: Option<u16>,
+    /// Number of classes in classDef2 table — includes Class 0.
+    /// For writing, used when the matrix has no records; otherwise computed from the records.
+    /// If absent in the owned table, inferred from the ClassDef.
+    pub class2_count: Option<u16>,
     /// Array of Class1 records, ordered by classes in classDef1.
     pub class1_records: Vec<Class1Record>,
+}
+
+impl Default for PairPosFormat2 {
+    fn default() -> Self {
+        Self {
+            coverage: Default::default(),
+            class_def1: Default::default(),
+            class_def2: Default::default(),
+            class1_count: None,
+            class2_count: None,
+            class1_records: Default::default(),
+        }
+    }
 }
 
 impl PairPosFormat2 {
@@ -1334,6 +1355,7 @@ impl PairPosFormat2 {
             class_def1: class_def1.into(),
             class_def2: class_def2.into(),
             class1_records,
+            ..Default::default()
         }
     }
 }
@@ -1347,8 +1369,8 @@ impl FontWrite for PairPosFormat2 {
         (self.compute_value_format2() as ValueFormat).write_into(writer);
         self.class_def1.write_into(writer);
         self.class_def2.write_into(writer);
-        (self.compute_class1_count() as u16).write_into(writer);
-        (self.compute_class2_count() as u16).write_into(writer);
+        (self.class1_count_for_write()).write_into(writer);
+        (self.class2_count_for_write()).write_into(writer);
         self.class1_records.write_into(writer);
     }
     fn table_type(&self) -> TableType {
@@ -1386,6 +1408,10 @@ impl<'a> FromObjRef<read_fonts::tables::gpos::PairPosFormat2<'a>> for PairPosFor
             coverage: obj.coverage().to_owned_table(),
             class_def1: obj.class_def1().to_owned_table(),
             class_def2: obj.class_def2().to_owned_table(),
+            class1_count: (obj.value_format1().is_empty() && obj.value_format2().is_empty())
+                .then(|| obj.class1_count()),
+            class2_count: (obj.value_format1().is_empty() && obj.value_format2().is_empty())
+                .then(|| obj.class2_count()),
             class1_records: obj
                 .class1_records()
                 .iter()
@@ -2824,7 +2850,7 @@ impl FromObjRef<read_fonts::tables::gpos::PairValueRecord2<'_>> for PairValueRec
 }
 
 /// PairPosFormat4 (ISO/IEC 14496-22:2026).
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PairPosFormat4 {
     /// Offset to Coverage table, from beginning of PairPos subtable.
@@ -2835,8 +2861,29 @@ pub struct PairPosFormat4 {
     /// Offset to ClassDef table, from beginning of PairPos subtable
     /// — for the second glyph of the pair.
     pub class_def2: OffsetMarker<ClassDef, WIDTH_32>,
+    /// Number of classes in classDef1 table — includes Class 0.
+    /// For writing, used when the matrix has no records; otherwise computed from the records.
+    /// If absent in the owned table, inferred from the ClassDef.
+    pub class1_count: Option<u16>,
+    /// Number of classes in classDef2 table — includes Class 0.
+    /// For writing, used when the matrix has no records; otherwise computed from the records.
+    /// If absent in the owned table, inferred from the ClassDef.
+    pub class2_count: Option<u16>,
     /// Array of Class1 records, ordered by classes in classDef1.
     pub class1_records: Vec<Class1Record>,
+}
+
+impl Default for PairPosFormat4 {
+    fn default() -> Self {
+        Self {
+            coverage: Default::default(),
+            class_def1: Default::default(),
+            class_def2: Default::default(),
+            class1_count: None,
+            class2_count: None,
+            class1_records: Default::default(),
+        }
+    }
 }
 
 impl PairPosFormat4 {
@@ -2852,6 +2899,7 @@ impl PairPosFormat4 {
             class_def1: class_def1.into(),
             class_def2: class_def2.into(),
             class1_records,
+            ..Default::default()
         }
     }
 }
@@ -2865,8 +2913,8 @@ impl FontWrite for PairPosFormat4 {
         (self.compute_value_format2() as ValueFormat).write_into(writer);
         self.class_def1.write_into(writer);
         self.class_def2.write_into(writer);
-        (self.compute_class1_count() as u16).write_into(writer);
-        (self.compute_class2_count() as u16).write_into(writer);
+        (self.class1_count_for_write()).write_into(writer);
+        (self.class2_count_for_write()).write_into(writer);
         self.class1_records.write_into(writer);
     }
     fn table_type(&self) -> TableType {
@@ -2904,6 +2952,10 @@ impl<'a> FromObjRef<read_fonts::tables::gpos::PairPosFormat4<'a>> for PairPosFor
             coverage: obj.coverage().to_owned_table(),
             class_def1: obj.class_def1().to_owned_table(),
             class_def2: obj.class_def2().to_owned_table(),
+            class1_count: (obj.value_format1().is_empty() && obj.value_format2().is_empty())
+                .then(|| obj.class1_count()),
+            class2_count: (obj.value_format1().is_empty() && obj.value_format2().is_empty())
+                .then(|| obj.class2_count()),
             class1_records: obj
                 .class1_records()
                 .iter()

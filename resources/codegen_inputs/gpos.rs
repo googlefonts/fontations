@@ -284,10 +284,20 @@ table PairPosFormat2 {
     /// — for the second glyph of the pair.
     class_def2_offset: Offset16<ClassDef>,
     /// Number of classes in classDef1 table — includes Class 0.
-    #[compile(self.compute_class1_count())]
+    /// For writing, used when the matrix has no records; otherwise computed from the records.
+    /// If absent in the owned table, inferred from the ClassDef.
+    #[compile_type(Option<u16>)]
+    #[default(None)]
+    #[compile_with(class1_count_for_write)]
+    #[to_owned((obj.value_format1().is_empty() && obj.value_format2().is_empty()).then(|| obj.class1_count()))]
     class1_count: u16,
     /// Number of classes in classDef2 table — includes Class 0.
-    #[compile(self.compute_class2_count())]
+    /// For writing, used when the matrix has no records; otherwise computed from the records.
+    /// If absent in the owned table, inferred from the ClassDef.
+    #[compile_type(Option<u16>)]
+    #[default(None)]
+    #[compile_with(class2_count_for_write)]
+    #[to_owned((obj.value_format1().is_empty() && obj.value_format2().is_empty()).then(|| obj.class2_count()))]
     class2_count: u16,
     /// Array of Class1 records, ordered by classes in classDef1.
     #[read_with($class2_count, $value_format1, $value_format2)]
@@ -651,10 +661,20 @@ table PairPosFormat4 {
     /// — for the second glyph of the pair.
     class_def2_offset: Offset32<ClassDef>,
     /// Number of classes in classDef1 table — includes Class 0.
-    #[compile(self.compute_class1_count())]
+    /// For writing, used when the matrix has no records; otherwise computed from the records.
+    /// If absent in the owned table, inferred from the ClassDef.
+    #[compile_type(Option<u16>)]
+    #[default(None)]
+    #[compile_with(class1_count_for_write)]
+    #[to_owned((obj.value_format1().is_empty() && obj.value_format2().is_empty()).then(|| obj.class1_count()))]
     class1_count: u16,
     /// Number of classes in classDef2 table — includes Class 0.
-    #[compile(self.compute_class2_count())]
+    /// For writing, used when the matrix has no records; otherwise computed from the records.
+    /// If absent in the owned table, inferred from the ClassDef.
+    #[compile_type(Option<u16>)]
+    #[default(None)]
+    #[compile_with(class2_count_for_write)]
+    #[to_owned((obj.value_format1().is_empty() && obj.value_format2().is_empty()).then(|| obj.class2_count()))]
     class2_count: u16,
     /// Array of Class1 records, ordered by classes in classDef1.
     #[read_with($class2_count, $value_format1, $value_format2)]
