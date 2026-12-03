@@ -150,6 +150,20 @@ impl BitPage {
         None
     }
 
+    /// Last bit at or below the cursor with the requested membership.
+    pub(super) fn last_matching_from(&self, value: u32, member: bool) -> Option<u32> {
+        let index = Self::element_index(value);
+        let mut mask = Element::MAX >> (ELEM_MASK - (value & ELEM_MASK));
+        for (i, &word) in self.storage[..=index].iter().enumerate().rev() {
+            let bits = (if member { word } else { !word }) & mask;
+            if bits != 0 {
+                return Some(i as u32 * ELEM_BITS + (ELEM_MASK - bits.leading_zeros()));
+            }
+            mask = Element::MAX;
+        }
+        None
+    }
+
     /// Marks `(val % page width)` a member of this set and returns `true` if it is newly added.
     #[inline(always)]
     pub(crate) fn insert(&mut self, val: u32) -> bool {
@@ -270,6 +284,10 @@ impl BitPage {
 
     pub(crate) fn intersect(a: &BitPage, b: &BitPage) -> BitPage {
         a.process(b, |a, b| a & b)
+    }
+
+    pub(crate) fn symmetric_difference(a: &BitPage, b: &BitPage) -> BitPage {
+        a.process(b, |a, b| a ^ b)
     }
 
     pub(crate) fn subtract(a: &BitPage, b: &BitPage) -> BitPage {
@@ -558,6 +576,24 @@ mod test {
         let page = BitPage::new_zeroes();
         for value in 0..PAGE_BITS {
             assert_eq!(page.first_absent_from(value), Some(value));
+        }
+    }
+
+    #[test]
+    fn last_matching_from() {
+        let sparse = [1, 63, 64, 130, 510].into_iter().collect();
+        for page in [BitPage::new_zeroes(), sparse, BitPage::new_ones()] {
+            for cursor in 0..PAGE_BITS {
+                for member in [false, true] {
+                    let expected = (0..=cursor).rev().find(|&i| page.contains(i) == member);
+                    assert_eq!(page.last_matching_from(cursor, member), expected);
+                    // A global cursor addresses the same bit within the page.
+                    assert_eq!(
+                        page.last_matching_from(PAGE_BITS + cursor, member),
+                        expected
+                    );
+                }
+            }
         }
     }
 
@@ -935,6 +971,17 @@ mod test {
         assert_eq!(BitPage::intersect(&b, &a), a);
         assert_eq!(BitPage::intersect(&b, &c), d);
         assert_eq!(BitPage::intersect(&c, &b), d);
+    }
+
+    #[test]
+    fn symmetric_difference() {
+        let a: BitPage = [0, 63, 64, 511].into_iter().collect();
+        let b: BitPage = [63, 65, 256, 511].into_iter().collect();
+        let result = BitPage::symmetric_difference(&a, &b);
+        assert_eq!(result.iter().collect::<Vec<_>>(), [0, 64, 65, 256]);
+        assert_eq!(result.len(), 4);
+        assert!(BitPage::symmetric_difference(&a, &a).is_empty());
+        assert_eq!(BitPage::symmetric_difference(&a, &BitPage::new_zeroes()), a);
     }
 
     #[test]
