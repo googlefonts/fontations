@@ -172,25 +172,90 @@ impl<T: Domain> IntSet<T> {
 
     /// Returns the smallest member of this set that is after `value`, if any.
     ///
-    /// Equivalent to `self.iter_after(value).next()`, but cheaper since it doesn't construct an
-    /// iterator. Inverted sets over a discontinuous domain are the exception: they still use
-    /// `iter_after`.
+    /// Equivalent to `self.iter_after(value).next()`.
     pub fn next_after(&self, value: T) -> Option<T> {
-        match &self.0 {
-            Membership::Inclusive(s) => s
-                .next_after(value.to_u32())
-                .map(|v| T::from_u32(InDomain(v))),
-            // In a continuous domain every u32 value between the domain's min and max is a
-            // member of the domain, so the next member is the next value missing from `s`,
-            // if it doesn't exceed the max.
-            Membership::Exclusive(s) if T::is_continuous() => {
-                let max = T::ordered_values().next_back()?;
-                s.next_absent_after(value.to_u32())
+        self.next_matching_after(value, true)
+    }
+
+    /// Returns the greatest member strictly before `value`, if any.
+    pub fn previous_before(&self, value: T) -> Option<T> {
+        self.previous_matching_before(value, true)
+    }
+
+    fn next_matching_after(&self, value: T, member: bool) -> Option<T> {
+        let (stored, search_stored) = self.stored_membership(member);
+        let next = if search_stored {
+            stored.next_after(value.to_u32())
+        } else {
+            let max = T::ordered_values().next_back()?;
+            if T::is_continuous() {
+                stored
+                    .next_absent_after(value.to_u32())
                     .filter(|v| *v <= max)
-                    .map(|v| T::from_u32(InDomain(v)))
+            } else {
+                T::ordered_values_range(value..=T::from_u32(InDomain(max)))
+                    .skip(1)
+                    .find(|v| !stored.contains(*v))
             }
-            Membership::Exclusive(_) => self.iter_after(value).next(),
+        };
+        next.map(|v| T::from_u32(InDomain(v)))
+    }
+
+    fn previous_matching_before(&self, value: T, member: bool) -> Option<T> {
+        let (stored, search_stored) = self.stored_membership(member);
+        let prev = if search_stored {
+            stored.previous_matching_before(value.to_u32(), true)
+        } else {
+            let min = T::ordered_values().next()?;
+            if T::is_continuous() {
+                stored
+                    .previous_matching_before(value.to_u32(), false)
+                    .filter(|v| *v >= min)
+            } else {
+                T::ordered_values_range(T::from_u32(InDomain(min))..=value)
+                    .rev()
+                    .skip(1)
+                    .find(|v| !stored.contains(*v))
+            }
+        };
+        prev.map(|v| T::from_u32(InDomain(v)))
+    }
+
+    fn stored_membership(&self, member: bool) -> (&U32Set, bool) {
+        match &self.0 {
+            Membership::Inclusive(stored) => (stored, member),
+            Membership::Exclusive(stored) => (stored, !member),
         }
+    }
+
+    /// Returns the first contiguous member range at or after `value`.
+    /// If `value` is a member, the returned range starts at `value`.
+    pub fn next_range_from(&self, value: T) -> Option<RangeInclusive<T>> {
+        let first = if self.contains(value) {
+            value
+        } else {
+            self.next_after(value)?
+        };
+        let last = match self.next_matching_after(first, false) {
+            Some(gap) => T::ordered_values_range(first..=gap).nth_back(1)?,
+            None => T::ordered_values().next_back()?,
+        };
+        Some(first..=T::from_u32(InDomain(last)))
+    }
+
+    /// Returns the last contiguous member range at or before `value`.
+    /// If `value` is a member, the returned range ends at `value`.
+    pub fn previous_range_from(&self, value: T) -> Option<RangeInclusive<T>> {
+        let last = if self.contains(value) {
+            value
+        } else {
+            self.previous_before(value)?
+        };
+        let first = match self.previous_matching_before(last, false) {
+            Some(gap) => T::ordered_values_range(gap..=last).nth(1)?,
+            None => T::ordered_values().next()?,
+        };
+        Some(T::from_u32(InDomain(first))..=last)
     }
 
     /// Returns an iterator over members of this set that are in `range`.
@@ -398,6 +463,16 @@ impl<T: Domain> IntSet<T> {
         }
     }
 
+    /// Keeps values that belong to exactly one of the two sets.
+    pub fn symmetric_difference(&mut self, other: &IntSet<T>) {
+        let (Membership::Inclusive(a) | Membership::Exclusive(a)) = &mut self.0;
+        let (Membership::Inclusive(b) | Membership::Exclusive(b)) = &other.0;
+        a.symmetric_difference(b);
+        if other.is_inverted() {
+            self.invert();
+        }
+    }
+
     /// Sets the members of this set to self - other.
     pub fn subtract(&mut self, other: &IntSet<T>) {
         match (&mut self.0, &other.0) {
@@ -418,32 +493,16 @@ impl<T: Domain> IntSet<T> {
 
     /// Returns true if this set contains at least one element in 'other'.
     pub fn intersects_set(&self, other: &IntSet<T>) -> bool {
-        // Iterate the smaller set and check for member ship in the larger set
-        // Estimate the true size as the number of pages.
-        let (a, b) = match (&self.0, &other.0) {
-            (Membership::Inclusive(us), Membership::Inclusive(them)) => {
-                // Can utilize the bitset intersects method.
-                return us.intersects_set(them);
-            }
-
-            (
-                Membership::Inclusive(us) | Membership::Exclusive(us),
-                Membership::Inclusive(them) | Membership::Exclusive(them),
-            ) => {
-                if us.num_pages() > them.num_pages() {
-                    (self, other)
-                } else {
-                    (other, self)
-                }
-            }
-        };
-
-        for range in b.iter_ranges() {
-            if a.intersects_range(range) {
-                return true;
+        match (&self.0, &other.0) {
+            (Membership::Inclusive(a), Membership::Inclusive(b)) => a.intersects_set(b),
+            (Membership::Inclusive(a), Membership::Exclusive(b))
+            | (Membership::Exclusive(b), Membership::Inclusive(a)) => !a.is_subset(b),
+            (Membership::Exclusive(a), Membership::Exclusive(b)) => {
+                // The complements overlap unless the union of exclusions covers the domain.
+                let total = a.len() + b.len();
+                total < T::count() || total - a.intersection_len(b) < T::count()
             }
         }
-        false
     }
 
     /// Returns `true` if this set is a subset of `other`.
@@ -468,12 +527,22 @@ impl<T: Domain> IntSet<T> {
 
     /// Returns first element in the set, if any. This element is always the minimum of all elements in the set.
     pub fn first(&self) -> Option<T> {
-        return self.iter().next();
+        let min = T::from_u32(InDomain(T::ordered_values().next()?));
+        if self.contains(min) {
+            Some(min)
+        } else {
+            self.next_after(min)
+        }
     }
 
     /// Returns the last element in the set, if any. This element is always the maximum of all elements in the set.
     pub fn last(&self) -> Option<T> {
-        return self.iter().next_back();
+        let max = T::from_u32(InDomain(T::ordered_values().next_back()?));
+        if self.contains(max) {
+            Some(max)
+        } else {
+            self.previous_before(max)
+        }
     }
 
     /// Returns `true` if the set contains a value.
@@ -2021,6 +2090,99 @@ mod test {
                 .collect::<Vec<EvenInts>>(),
             vec![EvenInts(u16::MAX - 5), EvenInts(u16::MAX - 3),]
         );
+    }
+
+    #[test]
+    fn cursor_seeks_match_ranges_in_both_directions() {
+        fn check<T: Domain + Ord + Debug>(set: &IntSet<T>, cursors: &[T]) {
+            let ranges: Vec<_> = set.iter_ranges().collect();
+            for &at in cursors {
+                let next = ranges
+                    .iter()
+                    .find(|r| *r.end() >= at)
+                    .map(|r| at.max(*r.start())..=*r.end());
+                let previous = ranges
+                    .iter()
+                    .rev()
+                    .find(|r| *r.start() <= at)
+                    .map(|r| *r.start()..=at.min(*r.end()));
+                assert_eq!(set.next_range_from(at), next, "next from {at:?}");
+                assert_eq!(
+                    set.previous_range_from(at),
+                    previous,
+                    "previous from {at:?}"
+                );
+                let previous_value = ranges.iter().rev().find(|r| *r.start() < at).and_then(|r| {
+                    T::ordered_values_range(*r.start()..=at.min(*r.end()))
+                        .rev()
+                        .find(|&v| v < at.to_u32())
+                });
+                assert_eq!(set.previous_before(at).map(|v| v.to_u32()), previous_value);
+            }
+        }
+        let cursors = [
+            0,
+            1,
+            62,
+            63,
+            64,
+            65,
+            511,
+            512,
+            513,
+            1024,
+            1535,
+            1536,
+            2048,
+            3072,
+            u32::MAX - 2,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        let mut set = IntSet::new();
+        check(&set, &cursors);
+        set.invert();
+        check(&set, &cursors);
+        set.invert();
+        for range in [1..=1, 63..=65, 511..=1536, u32::MAX - 1..=u32::MAX] {
+            set.insert_range(range);
+        }
+        set.insert(2048);
+        set.remove(2048); // A mapped page with no remaining bits.
+        check(&set, &cursors);
+        set.invert();
+        check(&set, &cursors);
+
+        let cursors: Vec<_> = TwoParts::ordered_values()
+            .map(|v| TwoParts(v as u16))
+            .collect();
+        let mut sparse = IntSet::from([TwoParts(3), TwoParts(5), TwoParts(8), TwoParts(11)]);
+        check(&sparse, &cursors);
+        sparse.invert();
+        check(&sparse, &cursors);
+    }
+
+    #[test]
+    fn symmetric_difference_and_intersection_match_membership() {
+        let mut even: IntSet<u8> = (0..=u8::MAX).step_by(2).collect();
+        for _ in 0..2 {
+            let mut odd: IntSet<u8> = (1..=u8::MAX).step_by(2).collect();
+            for _ in 0..2 {
+                for other in [&even, &odd] {
+                    let mut difference = even.clone();
+                    difference.symmetric_difference(other);
+                    assert_eq!(
+                        even.intersects_set(other),
+                        (0..=u8::MAX).any(|v| even.contains(v) && other.contains(v))
+                    );
+                    for v in 0..=u8::MAX {
+                        assert_eq!(difference.contains(v), even.contains(v) ^ other.contains(v));
+                    }
+                }
+                odd.invert();
+            }
+            even.invert();
+        }
     }
 
     #[test]

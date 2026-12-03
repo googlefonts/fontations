@@ -150,6 +150,20 @@ impl BitPage {
         None
     }
 
+    /// Last bit at or below the cursor with the requested membership.
+    pub(super) fn last_matching_from(&self, value: u32, member: bool) -> Option<u32> {
+        let index = Self::element_index(value);
+        let mut mask = Element::MAX >> (ELEM_MASK - (value & ELEM_MASK));
+        for (i, &word) in self.storage[..=index].iter().enumerate().rev() {
+            let bits = (if member { word } else { !word }) & mask;
+            if bits != 0 {
+                return Some(i as u32 * ELEM_BITS + (ELEM_MASK - bits.leading_zeros()));
+            }
+            mask = Element::MAX;
+        }
+        None
+    }
+
     /// Marks `(val % page width)` a member of this set and returns `true` if it is newly added.
     #[inline(always)]
     pub(crate) fn insert(&mut self, val: u32) -> bool {
@@ -270,6 +284,10 @@ impl BitPage {
 
     pub(crate) fn intersect(a: &BitPage, b: &BitPage) -> BitPage {
         a.process(b, |a, b| a & b)
+    }
+
+    pub(crate) fn symmetric_difference(a: &BitPage, b: &BitPage) -> BitPage {
+        a.process(b, |a, b| a ^ b)
     }
 
     pub(crate) fn subtract(a: &BitPage, b: &BitPage) -> BitPage {

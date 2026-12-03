@@ -444,6 +444,7 @@ impl U32Set {
         self.length
     }
 
+    #[cfg(any(feature = "std", test))]
     pub(crate) fn num_pages(&self) -> usize {
         self.pages.len()
     }
@@ -461,6 +462,10 @@ impl U32Set {
     /// Sets the members of this set to self - other.
     pub fn subtract(&mut self, other: &U32Set) {
         self.process(BitPage::subtract, other);
+    }
+
+    pub(super) fn symmetric_difference(&mut self, other: &U32Set) {
+        self.process(BitPage::symmetric_difference, other);
     }
 
     /// Sets the members of this set to other - self.
@@ -603,6 +608,34 @@ impl U32Set {
             major_value += 1;
             page_map_index += 1;
         }
+    }
+
+    /// Greatest value below the cursor with the requested membership.
+    pub(super) fn previous_matching_before(&self, value: u32, member: bool) -> Option<u32> {
+        let mut candidate = value.checked_sub(1)?;
+        let major = Self::get_major_value(candidate);
+        let index = self.page_map_index_for_major_or_next(major);
+        let same_page = self
+            .page_map
+            .get(index)
+            .is_some_and(|info| info.major_value == major);
+        let end = index + usize::from(same_page);
+        for (i, info) in self.page_map[..end].iter().enumerate().rev() {
+            if info.major_value != Self::get_major_value(candidate) {
+                if !member {
+                    return Some(candidate); // The missing page contains no members.
+                }
+                candidate = Self::major_end(info.major_value);
+            }
+            let page = &self.pages[info.index as usize];
+            let base = Self::major_start(info.major_value);
+            if let Some(bit) = page.last_matching_from(candidate, member) {
+                self.set_last_page_map_index(i);
+                return Some(base + bit);
+            }
+            candidate = base.checked_sub(1)?;
+        }
+        (!member).then_some(candidate)
     }
 
     /// Returns the index in `page_map` of the page for `major_value` if it exists, otherwise the
