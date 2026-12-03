@@ -673,11 +673,10 @@ pub(super) fn assemble<F: CffFlavor>(
     let mut privates = Vec::new();
     let mut private_sizes = Vec::new();
     for &fd in fd_map.keys() {
-        let entries: Vec<_> = source.fds[fd]
-            .private
-            .iter()
+        let entries: Vec<_> = source
+            .private(fd)?
+            .into_iter()
             .filter(|e| !nohint || !dict::is_hint(e.op))
-            .cloned()
             .collect();
         let has_subrs = !programs.locals[fd].is_empty();
         let base = rewrite(&entries, &[(19, None)]);
