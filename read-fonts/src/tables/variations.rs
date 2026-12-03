@@ -1573,6 +1573,37 @@ impl ItemVariationStore<'_> {
         self.compute_delta_with_scalars(index, coords, &[])
     }
 
+    /// Computes the delta value for the specified index and set of normalized
+    /// variation coordinates in floating point, without quantizing region
+    /// scalars to 16.16 precision.
+    pub fn compute_delta_f64(&self, index: DeltaSetIndex, coords: &[F2Dot14]) -> Option<f64> {
+        if coords.is_empty() || index == DeltaSetIndex::NO_VARIATION_INDEX {
+            return Some(0.0);
+        }
+        let data = match self.item_variation_data().get(index.outer as usize) {
+            Some(data) => data.ok()?,
+            None => return Some(0.0),
+        };
+        let region_indices = data.region_indexes();
+        let mut regions = None;
+        let mut accum = 0.0f64;
+        for (region_index, region_delta) in region_indices.iter().zip(data.delta_set(index.inner)) {
+            let region_index = region_index.get() as usize;
+            let regions = match &regions {
+                Some(regions) => regions,
+                None => regions.insert(self.variation_region_list().ok()?.variation_regions()),
+            };
+            let region = regions.get(region_index).ok()?;
+            // A zero delta cannot contribute at any location. Still resolve
+            // its region so malformed indices fail as before.
+            if region_delta == 0 {
+                continue;
+            }
+            accum += region.compute_scalar_f64(coords) * region_delta as f64;
+        }
+        Some(accum)
+    }
+
     /// Computes the delta for `index` at `coords`, reusing `scalars`.
     ///
     /// `scalars` holds one entry per variation region, from
@@ -1661,6 +1692,58 @@ impl ItemVariationStore<'_> {
 }
 
 impl<'a> VariationRegion<'a> {
+    /// Computes the region scalar in floating point, without quantizing each
+    /// intermediate product to 16.16 precision.
+    pub fn compute_scalar_f32(&self, coords: &[F2Dot14]) -> f32 {
+        let mut scalar = 1f32;
+        for (i, peak, axis) in self.active_region_axes() {
+            let coord = coords.get(i).copied().unwrap_or_default().to_bits() as i32;
+            let peak = peak.to_bits() as i32;
+            if coord == peak {
+                continue;
+            }
+            let start = axis.start_coord().to_bits() as i32;
+            let end = axis.end_coord().to_bits() as i32;
+            if start > peak || peak > end || start < 0 && end > 0 {
+                continue;
+            }
+            if coord <= start || coord >= end {
+                return 0.;
+            }
+            scalar *= if coord < peak {
+                (coord - start) as f32 / (peak - start) as f32
+            } else {
+                (end - coord) as f32 / (end - peak) as f32
+            };
+        }
+        scalar
+    }
+
+    fn compute_scalar_f64(&self, coords: &[F2Dot14]) -> f64 {
+        let mut scalar = 1.0f64;
+        for (i, peak, axis) in self.active_region_axes() {
+            let coord = coords.get(i).copied().unwrap_or_default().to_bits() as i32;
+            let peak = peak.to_bits() as i32;
+            if coord == peak {
+                continue;
+            }
+            let start = axis.start_coord().to_bits() as i32;
+            let end = axis.end_coord().to_bits() as i32;
+            if start > peak || peak > end || start < 0 && end > 0 {
+                continue;
+            }
+            if coord <= start || coord >= end {
+                return 0.0;
+            }
+            scalar *= if coord < peak {
+                (coord - start) as f64 / (peak - start) as f64
+            } else {
+                (end - coord) as f64 / (end - peak) as f64
+            };
+        }
+        scalar
+    }
+
     /// Computes a scalar value for this region and the specified
     /// normalized variation coordinates.
     pub fn compute_scalar(&self, coords: &[F2Dot14]) -> Fixed {
@@ -1843,6 +1926,44 @@ mod tests {
 
     use super::*;
     use crate::{FontRef, TableProvider};
+
+    #[test]
+    fn region_float_scalars_preserve_fractional_products() {
+        let bytes = BeBuffer::new().extend([0i16, 3, 3, 0, 3, 3]);
+        let region = VariationRegion::read_with_args(FontData::new(&bytes), 2).unwrap();
+        let coords = [F2Dot14::from_bits(1); 2];
+        let expected = (1f32 / 3.) * (1f32 / 3.);
+        assert_eq!(region.compute_scalar_f32(&coords), expected);
+        assert_ne!(region.compute_scalar(&coords).to_f32(), expected);
+        assert_eq!(region.compute_scalar_f32(&[]), 0.);
+        assert_eq!(region.compute_scalar_f32(&[F2Dot14::from_bits(3); 2]), 1.);
+    }
+
+    #[test]
+    fn store_float_deltas_preserve_sub_16_16_products() {
+        let buf = BeBuffer::new()
+            // ItemVariationStore
+            .push(1u16) // format
+            .push(12u32) // variationRegionListOffset
+            .push(1u16) // itemVariationDataCount
+            .push(28u32) // itemVariationDataOffsets[0]
+            // VariationRegionList: 2 axes, 1 region: start=0, peak=end=512 on each axis
+            .extend([2u16, 1])
+            .extend([0i16, 512, 512, 0, 512, 512])
+            // ItemVariationData 0: 1 item, 1 short delta (-1), region 0
+            .extend([1u16, 1, 1, 0])
+            .push(-1i16);
+        let store = ItemVariationStore::read(buf.data().into()).unwrap();
+        let coords = [F2Dot14::from_bits(1); 2];
+        let index = DeltaSetIndex { outer: 0, inner: 0 };
+        // In 16.16, (1/512) * (1/512) = 1/262144 rounds to zero.
+        assert_eq!(store.compute_delta(index, &coords), Some(F48Dot16::ZERO));
+        assert_eq!(
+            store.compute_delta_f64(index, &coords),
+            Some(-1.0 / 262_144.0)
+        );
+        assert_eq!(store.compute_delta_f64(index, &[]), Some(0.0));
+    }
 
     #[test]
     fn zero_deltas_still_validate_their_regions() {
