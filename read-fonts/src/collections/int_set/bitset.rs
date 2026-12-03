@@ -1415,6 +1415,39 @@ mod test {
     }
 
     #[test]
+    fn previous_matching_before() {
+        let mut set = U32Set::empty();
+        assert_eq!(set.previous_matching_before(1, true), None);
+        assert_eq!(set.previous_matching_before(1, false), Some(0));
+
+        set.extend([0, 63, 64, 1600, 2565, u32::MAX - 1, u32::MAX]);
+        set.remove(1600); // Leave an empty page between populated pages.
+        set.insert_range(510..=1535);
+        for (cursor, member, absent) in [
+            (0, None, None),
+            (1, Some(0), None),
+            (64, Some(63), Some(62)),
+            (513, Some(512), Some(509)),
+            (1536, Some(1535), Some(509)),  // Skip two full pages.
+            (1601, Some(1535), Some(1600)), // Empty page.
+            (2049, Some(1535), Some(2048)), // Unmapped page.
+            (2566, Some(2565), Some(2564)),
+            (u32::MAX, Some(u32::MAX - 1), Some(u32::MAX - 2)),
+        ] {
+            assert_eq!(
+                set.previous_matching_before(cursor, true),
+                member,
+                "cursor {cursor}"
+            );
+            assert_eq!(
+                set.previous_matching_before(cursor, false),
+                absent,
+                "cursor {cursor}"
+            );
+        }
+    }
+
+    #[test]
     fn next_after_matches_iter_from() {
         let mut bitset = U32Set::empty();
         bitset.extend([0, 1, 62, 63, 64, 127, 128, 500, 511, 512, 1023, 1024, 2000]);

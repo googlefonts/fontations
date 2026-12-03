@@ -580,6 +580,24 @@ mod test {
     }
 
     #[test]
+    fn last_matching_from() {
+        let sparse = [1, 63, 64, 130, 510].into_iter().collect();
+        for page in [BitPage::new_zeroes(), sparse, BitPage::new_ones()] {
+            for cursor in 0..PAGE_BITS {
+                for member in [false, true] {
+                    let expected = (0..=cursor).rev().find(|&i| page.contains(i) == member);
+                    assert_eq!(page.last_matching_from(cursor, member), expected);
+                    // A global cursor addresses the same bit within the page.
+                    assert_eq!(
+                        page.last_matching_from(PAGE_BITS + cursor, member),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_iter_bit_indices_backwards() {
         let mut it = Iter::new(0);
         assert_eq!(None, it.next());
@@ -953,6 +971,17 @@ mod test {
         assert_eq!(BitPage::intersect(&b, &a), a);
         assert_eq!(BitPage::intersect(&b, &c), d);
         assert_eq!(BitPage::intersect(&c, &b), d);
+    }
+
+    #[test]
+    fn symmetric_difference() {
+        let a: BitPage = [0, 63, 64, 511].into_iter().collect();
+        let b: BitPage = [63, 65, 256, 511].into_iter().collect();
+        let result = BitPage::symmetric_difference(&a, &b);
+        assert_eq!(result.iter().collect::<Vec<_>>(), [0, 64, 65, 256]);
+        assert_eq!(result.len(), 4);
+        assert!(BitPage::symmetric_difference(&a, &a).is_empty());
+        assert_eq!(BitPage::symmetric_difference(&a, &BitPage::new_zeroes()), a);
     }
 
     #[test]
