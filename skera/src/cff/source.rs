@@ -115,15 +115,18 @@ impl<'a> Source<'a> {
             )
         };
         let cid = font.is_cid();
-        let fd_entries = if let Some(offset) = dict::offset(&top, 0x124, 0)? {
+        // A name-keyed font has exactly one Font DICT, with the Private DICT
+        // of the Top DICT. Like HarfBuzz, ignore an FDArray there: read-fonts
+        // did not accept it, and maps every glyph to Font DICT 0.
+        let fd_entries = if !cff2 && !cid {
+            vec![Vec::new()]
+        } else if let Some(offset) = dict::offset(&top, 0x124, 0)? {
             let index = Index::new(data.get(offset..).ok_or(Error)?, cff2).map_err(|_| Error)?;
             (0..index.count() as usize)
                 .map(|i| dict::parse(index.get(i).ok_or(Error)?))
                 .collect::<Result<Vec<_>>>()?
-        } else if cff2 || cid {
-            return Err(Error);
         } else {
-            vec![Vec::new()]
+            return Err(Error);
         };
         let mut fds = Vec::new();
         for entries in fd_entries {
@@ -183,5 +186,34 @@ impl<'a> Source<'a> {
             return Err(Error);
         }
         Ok(fd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_keyed_font_ignores_fdarray() {
+        // read-fonts reads the last FDArray operand, which is out of bounds,
+        // so the font is name-keyed. The first operand points at an INDEX
+        // of two Font DICTs.
+        #[rustfmt::skip]
+        let data = [
+            1, 0, 4, 4, // header
+            0, 1, 1, 1, 2, b'F', // Name INDEX
+            0, 1, 1, 1, 11, // Top DICT INDEX
+            168, 17, // 29 CharStrings
+            174, 29, 0x7f, 0xff, 0xff, 0xff, 12, 36, // 35 2147483647 FDArray
+            0, 0, // String INDEX
+            0, 0, // Global Subr INDEX
+            0, 1, 1, 1, 2, 14, // CharStrings INDEX at 29
+            0, 2, 1, 1, 1, 1, // FDArray INDEX at 35
+        ];
+        let source = Source::new(&data).unwrap();
+        assert!(!source.cid);
+        assert_eq!(source.font.num_subfonts(), 1);
+        assert_eq!(source.fds.len(), 1);
+        assert_eq!(source.fd(GlyphId::new(0)).unwrap(), 0);
     }
 }
