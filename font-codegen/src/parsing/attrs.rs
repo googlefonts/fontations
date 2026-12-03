@@ -69,6 +69,7 @@ pub(crate) struct FieldAttrs {
     pub(crate) nullable: Option<syn::Path>,
     pub(crate) conditional: Option<Attr<Condition>>,
     pub(crate) skip_getter: Option<syn::Path>,
+    pub(crate) skip_constructor: Option<syn::Path>,
     /// specify that an offset getter has a custom impl
     pub(crate) offset_getter: Option<Attr<syn::Ident>>,
     /// optionally a method on the parent type used to generate the offset data
@@ -305,6 +306,8 @@ impl Parse for FieldAttrs {
                 this.nullable = Some(attr.path().clone());
             } else if ident == SKIP_GETTER {
                 this.skip_getter = Some(attr.path().clone());
+            } else if ident == SKIP_CONSTRUCTOR {
+                this.skip_constructor = Some(attr.path().clone());
             } else if ident == OFFSET_GETTER {
                 this.offset_getter = Some(Attr::new(ident.clone(), attr.parse_args()?));
             } else if ident == OFFSET_DATA {

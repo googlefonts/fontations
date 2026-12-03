@@ -287,7 +287,7 @@ table PairPosFormat2 {
     /// For writing, used when the matrix has no records; otherwise computed from the records.
     /// If absent in the owned table, inferred from the ClassDef.
     #[compile_type(Option<u16>)]
-    #[default(None)]
+    #[skip_constructor]
     #[compile_with(class1_count_for_write)]
     #[to_owned((obj.value_format1().is_empty() && obj.value_format2().is_empty()).then(|| obj.class1_count()))]
     class1_count: u16,
@@ -295,7 +295,7 @@ table PairPosFormat2 {
     /// For writing, used when the matrix has no records; otherwise computed from the records.
     /// If absent in the owned table, inferred from the ClassDef.
     #[compile_type(Option<u16>)]
-    #[default(None)]
+    #[skip_constructor]
     #[compile_with(class2_count_for_write)]
     #[to_owned((obj.value_format1().is_empty() && obj.value_format2().is_empty()).then(|| obj.class2_count()))]
     class2_count: u16,
@@ -664,7 +664,7 @@ table PairPosFormat4 {
     /// For writing, used when the matrix has no records; otherwise computed from the records.
     /// If absent in the owned table, inferred from the ClassDef.
     #[compile_type(Option<u16>)]
-    #[default(None)]
+    #[skip_constructor]
     #[compile_with(class1_count_for_write)]
     #[to_owned((obj.value_format1().is_empty() && obj.value_format2().is_empty()).then(|| obj.class1_count()))]
     class1_count: u16,
@@ -672,7 +672,7 @@ table PairPosFormat4 {
     /// For writing, used when the matrix has no records; otherwise computed from the records.
     /// If absent in the owned table, inferred from the ClassDef.
     #[compile_type(Option<u16>)]
-    #[default(None)]
+    #[skip_constructor]
     #[compile_with(class2_count_for_write)]
     #[to_owned((obj.value_format1().is_empty() && obj.value_format2().is_empty()).then(|| obj.class2_count()))]
     class2_count: u16,

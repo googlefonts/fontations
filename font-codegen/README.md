@@ -212,6 +212,8 @@ The following annotations are supported on top-level objects:
   given type requires some custom implementation.
 - `#[compile_type(type)]`: specify an alternate type to be used in the struct
   generated for this type.
+- `#[skip_constructor]`: omit this field from the generated constructor arguments
+  and initialize it from the containing type's `Default` implementation.
 - `#[default(expr)]`: specify a value that will be used in the implementation of
   `Default` for the containing type. Unlike with `#[compile]`, this value is set
   when the type is created, and can be manually modified by the user.

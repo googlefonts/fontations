@@ -1077,7 +1077,9 @@ impl Field {
     }
 
     pub(crate) fn skipped_in_constructor(&self) -> bool {
-        self.attrs.default.is_some() || self.is_conditional()
+        self.attrs.skip_constructor.is_some()
+            || self.attrs.default.is_some()
+            || self.is_conditional()
     }
     /// If this field should be part of a generated constructor, returns the type to use.
     ///

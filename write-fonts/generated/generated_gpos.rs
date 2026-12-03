@@ -1306,7 +1306,7 @@ impl FromObjRef<read_fonts::tables::gpos::PairValueRecord<'_>> for PairValueReco
 }
 
 /// [Pair Adjustment Positioning Format 2](https://docs.microsoft.com/en-us/typography/opentype/spec/gpos#pair-adjustment-positioning-format-2-class-pair-adjustment): Class Pair Adjustment
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PairPosFormat2 {
     /// Offset to Coverage table, from beginning of PairPos subtable.
@@ -1327,19 +1327,6 @@ pub struct PairPosFormat2 {
     pub class2_count: Option<u16>,
     /// Array of Class1 records, ordered by classes in classDef1.
     pub class1_records: Vec<Class1Record>,
-}
-
-impl Default for PairPosFormat2 {
-    fn default() -> Self {
-        Self {
-            coverage: Default::default(),
-            class_def1: Default::default(),
-            class_def2: Default::default(),
-            class1_count: None,
-            class2_count: None,
-            class1_records: Default::default(),
-        }
-    }
 }
 
 impl PairPosFormat2 {
@@ -2850,7 +2837,7 @@ impl FromObjRef<read_fonts::tables::gpos::PairValueRecord2<'_>> for PairValueRec
 }
 
 /// PairPosFormat4 (ISO/IEC 14496-22:2026).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PairPosFormat4 {
     /// Offset to Coverage table, from beginning of PairPos subtable.
@@ -2871,19 +2858,6 @@ pub struct PairPosFormat4 {
     pub class2_count: Option<u16>,
     /// Array of Class1 records, ordered by classes in classDef1.
     pub class1_records: Vec<Class1Record>,
-}
-
-impl Default for PairPosFormat4 {
-    fn default() -> Self {
-        Self {
-            coverage: Default::default(),
-            class_def1: Default::default(),
-            class_def2: Default::default(),
-            class1_count: None,
-            class2_count: None,
-            class1_records: Default::default(),
-        }
-    }
 }
 
 impl PairPosFormat4 {
