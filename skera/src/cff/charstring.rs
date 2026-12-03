@@ -132,7 +132,12 @@ struct RecordedProgram<'s> {
 }
 impl PartialEq for RecordedProgram<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.data == other.data && self.edits == other.edits && self.masks == other.masks
+        // A key always names the same source slice. Its bytes can be long and
+        // shared by many keys, and reading them is not bounded by the
+        // interpreter's operation budget, so compare the slices by identity.
+        std::ptr::eq(self.data, other.data)
+            && self.edits == other.edits
+            && self.masks == other.masks
     }
 }
 impl Eq for RecordedProgram<'_> {}
@@ -355,7 +360,8 @@ impl<'s> Recorder<'s> {
         }
         let a = &self.programs[&a];
         let b = &self.programs[&b];
-        a.data == b.data
+        // Both keys name the same global subroutine, once for each Font DICT.
+        std::ptr::eq(a.data, b.data)
             && a.edits.len() == b.edits.len()
             && a.edits.iter().zip(&b.edits).all(|((s, a), (t, b))| {
                 s == t
@@ -933,6 +939,30 @@ mod tests {
         // Glyph 1 needs the subroutine's literals, which conflicts with the
         // deletions already merged, so it must be flattened instead.
         assert!(!merged.merge(record(&source, &[32, 10, 21, 14], 1)));
+    }
+    #[test]
+    fn merge_and_share_global_compare_program_slices_by_identity() {
+        let a_bytes = vec![11u8; 8];
+        let b_bytes = vec![11u8; 8];
+        assert!(!std::ptr::eq(a_bytes.as_slice(), b_bytes.as_slice()));
+
+        let key = Program::Global(0, 0);
+        let mut first = Recorder::default();
+        first.program(key, &a_bytes);
+        let mut same_slice = Recorder::default();
+        same_slice.program(key, &a_bytes);
+        assert!(first.merge(same_slice));
+
+        let mut other_slice = Recorder::default();
+        other_slice.program(key, &b_bytes);
+        assert!(!first.merge(other_slice));
+
+        let key_fd1 = Program::Global(1, 0);
+        let key_fd2 = Program::Global(2, 0);
+        first.program(key_fd1, &a_bytes);
+        first.program(key_fd2, &b_bytes);
+        assert!(first.share_global(key, key_fd1));
+        assert!(!first.share_global(key, key_fd2));
     }
     #[test]
     fn hints_with_local_literals_remain_subroutinized() {
