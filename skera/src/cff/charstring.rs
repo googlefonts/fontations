@@ -15,8 +15,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::ops::Range;
 
-const TRANSIENT_ARRAY_SIZE: usize = 32;
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(super) enum Program {
     Glyph(u32),
@@ -500,7 +498,6 @@ pub(super) struct Interpreter<'a, 's, F, S, A> {
     actions: &'a mut A,
     fd: usize,
     stack: &'a mut Vec<Value>,
-    transient: Vec<Value>,
     hints: usize,
     initial_ivs: usize,
     ivs: usize,
@@ -535,9 +532,6 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
             actions,
             fd,
             stack,
-            // Type 2's transient array is rarely used. Allocate its large
-            // symbolic values only when a program executes `put`.
-            transient: Vec::new(),
             hints: 0,
             initial_ivs,
             ivs: initial_ivs,
@@ -710,12 +704,6 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
                         self.actions.hint(key, start, p, &[]);
                     }
                 }
-                0x103..=0x105
-                | 0x109..=0x10c
-                | 0x10e..=0x10f
-                | 0x112
-                | 0x114..=0x118
-                | 0x11a..=0x11e => self.arithmetic(op)?,
                 1
                 | 3
                 | 4
@@ -755,7 +743,9 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
                         return Ok(true);
                     }
                 }
-                // Reserved operators are ignored and clear the stack, as by other consumers.
+                // Unsupported and reserved operators (including legacy Type 2
+                // arithmetic, storage, and stack ops) clear the stack, matching
+                // HarfBuzz.
                 _ => self.stack.clear(),
             }
         }
@@ -766,113 +756,6 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
             return Err(Error);
         }
         Ok(false)
-    }
-    // Evaluate Type 2 arithmetic and transient operators. HarfBuzz clears
-    // the stack for these operators.
-    fn arithmetic(&mut self, op: u16) -> Result<()> {
-        // Stack/transient operations may share values. Their producer is no
-        // longer a removable literal, even if the numeric result is unchanged.
-        for value in self.stack.iter_mut().chain(&mut self.transient) {
-            value.origin = None;
-        }
-        let mut a = self.pop()?;
-        if a.blend.is_some() {
-            return Err(Error);
-        }
-        match op {
-            0x109 => a.default = a.default.abs(),
-            0x10e => a.default = -a.default,
-            0x105 => a.default = f64::from(a.default == 0.),
-            0x11a => {
-                if a.default < 0. {
-                    return Err(Error);
-                }
-                a.default = a.default.sqrt();
-            }
-            0x112 => return Ok(()),
-            0x11b => {
-                self.push(a.clone())?;
-            }
-            0x114 => {
-                let idx = usize::try_from(a.int()?).map_err(|_| Error)?;
-                if idx >= TRANSIENT_ARRAY_SIZE {
-                    return Err(Error);
-                }
-                let v = self.pop()?;
-                if self.transient.is_empty() {
-                    self.transient
-                        .resize_with(TRANSIENT_ARRAY_SIZE, Value::default);
-                }
-                self.transient[idx] = v;
-                return Ok(());
-            }
-            0x115 => {
-                let idx = usize::try_from(a.int()?).map_err(|_| Error)?;
-                if idx >= TRANSIENT_ARRAY_SIZE {
-                    return Err(Error);
-                }
-                a = self.transient.get(idx).cloned().unwrap_or_default();
-            }
-            0x11d => {
-                let idx = a.int()?.max(0) as usize;
-                a = self
-                    .stack
-                    .get(
-                        self.stack
-                            .len()
-                            .checked_sub(idx.min(self.stack.len().saturating_sub(1)) + 1)
-                            .ok_or(Error)?,
-                    )
-                    .ok_or(Error)?
-                    .clone();
-            }
-            0x11c => {
-                let b = self.pop()?;
-                self.push(a)?;
-                a = b;
-            }
-            0x11e => {
-                let shift = a.int()?;
-                let n = usize::try_from(self.pop()?.int()?).map_err(|_| Error)?;
-                let start = self.stack.len().checked_sub(n).ok_or(Error)?;
-                if n > 0 {
-                    self.stack[start..].rotate_right(shift.rem_euclid(n as i32) as usize);
-                }
-                return Ok(());
-            }
-            0x116 => {
-                let b = self.pop()?;
-                let v2 = self.pop()?;
-                let v1 = self.pop()?;
-                a = if b.default <= a.default { v1 } else { v2 };
-            }
-            0x117 => {
-                return Err(Error);
-            } // Random-dependent programs cannot be deterministically flattened.
-            _ => {
-                let mut b = self.pop()?;
-                if b.blend.is_some() {
-                    return Err(Error);
-                }
-                b.default = match op {
-                    0x103 => f64::from(b.default != 0. && a.default != 0.),
-                    0x104 => f64::from(b.default != 0. || a.default != 0.),
-                    0x10a => b.default + a.default,
-                    0x10b => b.default - a.default,
-                    0x10c => {
-                        if a.default == 0. {
-                            return Err(Error);
-                        }
-                        b.default / a.default
-                    }
-                    0x10f => f64::from(b.default == a.default),
-                    0x118 => b.default * a.default,
-                    _ => return Err(Error),
-                };
-                a = b;
-            }
-        }
-        self.push(a)
     }
 }
 
@@ -983,24 +866,6 @@ mod tests {
         })
     }
 
-    #[test]
-    fn repeated_dup_add_has_bounded_state() {
-        let source = Source(vec![]);
-        let mut data = vec![139];
-        for _ in 0..40 {
-            data.extend([12, 27, 12, 10]);
-        }
-        data.extend([149, 1, 139, 139, 21, 14]);
-        let mut rec = Recorder::default();
-        run_cff1(&source, &mut rec, &data, true).unwrap();
-        assert!(rec.needs_flatten);
-        let mut flat = Flattener::default();
-        run_cff1(&source, &mut flat, &data, true).unwrap();
-        assert_eq!(
-            flatten(&flat.commands, None, false, 0).unwrap(),
-            [139, 139, 21, 14]
-        );
-    }
     #[test]
     fn hint_operands_from_subroutines_are_deleted_there() {
         // The local subroutine pushes the hstem operands for glyph 0, but the
@@ -1291,27 +1156,6 @@ mod tests {
     }
 
     #[test]
-    fn transient_array_is_allocated_only_by_put() {
-        let source = Source(vec![]);
-        let mut actions = ();
-        let mut stack = operand_stack::<Cff1>();
-        let mut ops = usize::MAX;
-        let mut interp =
-            Interpreter::<Cff1, _, _>::new(&source, &mut actions, 0, false, &mut stack, &mut ops);
-        assert!(interp.transient.is_empty());
-
-        interp.push(Value::default()).unwrap();
-        interp.arithmetic(0x115).unwrap();
-        assert!(interp.transient.is_empty());
-        assert_eq!(interp.pop().unwrap().default, 0.0);
-
-        interp.push(Value::default()).unwrap();
-        interp.push(Value::default()).unwrap();
-        interp.arithmetic(0x114).unwrap();
-        assert_eq!(interp.transient.len(), 32);
-    }
-
-    #[test]
     fn interpreters_share_the_operations_of_a_pass() {
         // The subroutine executes 3001 operators and operands, and a glyph's
         // call of it two more.
@@ -1326,5 +1170,22 @@ mod tests {
         assert!(run(1).is_ok());
         assert!(run(2).is_err());
         assert_eq!(ops, 0);
+    }
+
+    #[test]
+    fn unsupported_arithmetic_and_stack_ops_clear_stack() {
+        let source = Source(vec![]);
+        // Legacy Type 2 arithmetic, storage, and stack ops (e.g. add, put,
+        // index, roll) clear the stack without evaluating them, matching
+        // HarfBuzz.
+        for op in [10u8, 20, 27, 29, 30] {
+            let data = [139, 149, 12, op, 139, 139, 21, 14];
+            let mut flat = Flattener::default();
+            run_cff1(&source, &mut flat, &data, false).unwrap();
+            assert_eq!(
+                flatten(&flat.commands, None, false, 0).unwrap(),
+                [139, 139, 21, 14]
+            );
+        }
     }
 }
