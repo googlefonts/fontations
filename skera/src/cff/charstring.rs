@@ -98,24 +98,51 @@ pub(super) trait CharStringActions<'s> {
     fn width(&mut self, _origin: Option<Origin>) {}
     fn mask(&mut self, _key: Program, _start: usize, _end: usize) {}
     fn hint(&mut self, _key: Program, _start: usize, _end: usize, _args: &[Value]) {}
-    fn command(&mut self, _op: u16, _args: &[Value], _mask: &[u8]) {}
+    fn command(&mut self, _op: u16, _args: &[Value], _mask: &[u8]) -> Result<()> {
+        Ok(())
+    }
 }
 // seac closure only needs the interpreter's result.
 impl CharStringActions<'_> for () {
     const MATERIALIZE_BLENDS: bool = false;
 }
 
-#[derive(Default)]
 pub(super) struct Flattener {
     pub commands: Vec<Command>,
+    values_left: usize,
+}
+impl Default for Flattener {
+    fn default() -> Self {
+        Self::with_limit(usize::MAX)
+    }
+}
+impl Flattener {
+    pub fn with_limit(values_left: usize) -> Self {
+        Self {
+            commands: Vec::new(),
+            values_left,
+        }
+    }
 }
 impl CharStringActions<'_> for Flattener {
-    fn command(&mut self, op: u16, args: &[Value], mask: &[u8]) {
+    fn command(&mut self, op: u16, args: &[Value], mask: &[u8]) -> Result<()> {
+        // Every operator, operand, blend delta and mask byte takes at least one
+        // byte in the flattened charstring, so charging them here bounds memory
+        // during flattening before `flatten()` encodes the commands.
+        let cost = 1usize
+            .saturating_add(
+                args.iter()
+                    .map(|v| 1 + v.blend.as_ref().map_or(0, |(_, d)| d.len()))
+                    .sum::<usize>(),
+            )
+            .saturating_add(mask.len());
+        self.values_left = self.values_left.checked_sub(cost).ok_or(Error)?;
         self.commands.push(Command {
             op,
             args: args.to_vec(),
             mask: mask.to_vec(),
         });
+        Ok(())
     }
 }
 
@@ -154,6 +181,7 @@ pub(super) struct Sharing {
 pub(super) struct Recorder<'s> {
     programs: FastHashMap<Program, RecordedProgram<'s>>,
     pub needs_flatten: bool,
+    pub retained: usize,
 }
 impl<'s> CharStringActions<'s> for Recorder<'s> {
     const MATERIALIZE_BLENDS: bool = false;
@@ -262,6 +290,7 @@ impl<'s> Recorder<'s> {
                 foldhash::fast::FixedState::default(),
             ),
             needs_flatten: false,
+            retained: 0,
         }
     }
 
@@ -281,6 +310,9 @@ impl<'s> Recorder<'s> {
             let id = self.programs.len();
             self.programs.entry(key).or_insert_with(|| {
                 program.id = id;
+                self.retained = self
+                    .retained
+                    .saturating_add(1 + program.edits.len() + program.masks.len());
                 program
             });
         }
@@ -680,7 +712,7 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
                     if hint && self.drop_hints {
                         self.actions.hint(key, start, p, self.stack);
                     } else if !(F::CFF2 && op == 14) {
-                        self.actions.command(op, self.stack, mask);
+                        self.actions.command(op, self.stack, mask)?;
                     }
                     self.stack.clear();
                     if op == 14 {
@@ -1062,6 +1094,25 @@ mod tests {
             .edits
             .values()
             .all(|e| e.call.is_none()));
+    }
+    #[test]
+    fn flattener_bounds_materialized_values() {
+        let source = Source(vec![]);
+        // Two rmoveto commands, each costing 1 op + 2 operands = 3 values.
+        let data = [139, 139, 21, 139, 139, 21, 14];
+        let mut stack = operand_stack::<Cff1>();
+        let mut flat = Flattener::with_limit(7);
+        assert!(
+            Interpreter::<Cff1, _, _>::new(&source, &mut flat, 0, false, &mut stack)
+                .run(Program::Glyph(0), &data)
+                .is_ok()
+        );
+        let mut flat = Flattener::with_limit(5);
+        assert!(
+            Interpreter::<Cff1, _, _>::new(&source, &mut flat, 0, false, &mut stack)
+                .run(Program::Glyph(0), &data)
+                .is_err()
+        );
     }
     #[test]
     fn hints_with_local_literals_remain_subroutinized() {

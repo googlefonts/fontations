@@ -38,18 +38,13 @@ pub(crate) fn subset_data(
         }
         let data = font.data_for_tag(tag).ok_or(Error)?;
         let source = source::Source::new(data.as_bytes())?;
+        let mut budget = subset::Budget::new(data.as_bytes());
         if cff2 {
-            subset::assemble::<source::Cff2>(
-                &source,
-                plan,
-                subset::programs::<source::Cff2>(&source, plan)?,
-            )
+            let programs = subset::programs::<source::Cff2>(&source, plan, &mut budget)?;
+            subset::assemble::<source::Cff2>(&source, plan, programs, &mut budget)
         } else {
-            subset::assemble::<source::Cff1>(
-                &source,
-                plan,
-                subset::programs::<source::Cff1>(&source, plan)?,
-            )
+            let programs = subset::programs::<source::Cff1>(&source, plan, &mut budget)?;
+            subset::assemble::<source::Cff1>(&source, plan, programs, &mut budget)
         }
     })()
     .map_err(|_| SubsetError::SubsetTableError(tag))
