@@ -43,9 +43,9 @@ use crate::repack::resolve_overflows;
 use gdef::CollectUsedMarkSets;
 use inc_bimap::IncBiMap;
 use layout::{
-    collect_feature_variations_name_ids, collect_features_with_retained_subs,
-    collect_variable_feature_indices, find_duplicate_features, prune_features,
-    remap_feature_indices, OpsWalk, PruneLangSysContext, SubsetLayoutContext,
+    collect_features_with_retained_subs, collect_layout_name_ids, collect_variable_feature_indices,
+    find_duplicate_features, prune_features, remap_feature_indices, OpsWalk, PruneLangSysContext,
+    SubsetLayoutContext,
 };
 pub use parsing_util::{
     parse_glyph_map, parse_name_ids, parse_name_languages, parse_tag_list, parse_unicodes,
