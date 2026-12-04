@@ -14,6 +14,7 @@ use std::io::Read;
 use font_types::Fixed;
 use font_types::Int24;
 use font_types::Tag;
+use smallvec::{smallvec, SmallVec};
 
 use read_fonts::{
     collections::{IntSet, RangeSet},
@@ -127,12 +128,52 @@ pub fn intersecting_patches(
     PatchMap::new(font)?.intersecting_patches(subset_definition)
 }
 
+/// Compact 2-bit-per-entry cache for `Option<bool>` (4 entries per byte).
+///
+/// Inline storage covers up to 1,024 entries (256 bytes) without heap allocation.
+struct IntersectsCache {
+    len: usize,
+    // 2 bits per entry: 0 = unknown, 1 = false, 2 = true.
+    bits: SmallVec<[u8; 256]>,
+}
+
+impl IntersectsCache {
+    fn new(len: usize) -> Self {
+        Self {
+            len,
+            bits: smallvec![0u8; len.div_ceil(4)],
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<bool> {
+        if index >= self.len {
+            return None;
+        }
+        let byte = self.bits[index >> 2];
+        match (byte >> ((index & 3) << 1)) & 0b11 {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn set(&mut self, index: usize, value: bool) {
+        if index >= self.len {
+            return;
+        }
+        let byte = &mut self.bits[index >> 2];
+        let shift = (index & 3) << 1;
+        let encoded = if value { 2 } else { 1 };
+        *byte = (*byte & !(0b11 << shift)) | (encoded << shift);
+    }
+}
+
 struct EntryIntersectionCache<'a> {
     target_subset_definition: &'a SubsetDefinition,
     // The entries that we are inspecting.
     entries: &'a [Entry],
     // Cached intersection results for entries. Initialized to have the same length as `entries`.
-    intersects: Vec<Option<bool>>,
+    intersects: IntersectsCache,
     // Cached coverage intersections for entries. Lazily initialized on first `coverage_intersection`
     // call so callers that only check intersection (or only match non-invalidating entries) avoid
     // allocating `Option<SubsetDefinition>` per entry.
@@ -147,7 +188,7 @@ impl<'a> EntryIntersectionCache<'a> {
         EntryIntersectionCache {
             target_subset_definition,
             entries,
-            intersects: vec![None; entries.len()],
+            intersects: IntersectsCache::new(entries.len()),
             coverage: Vec::new(),
         }
     }
@@ -159,7 +200,7 @@ impl<'a> EntryIntersectionCache<'a> {
     /// Determine what to do when `index` is invalid. This should not happen in well-formed fonts,
     /// but `compute_intersection` may discover a child index that is out of bounds.
     fn intersects(&mut self, index: usize) -> bool {
-        if let Some(&Some(result)) = self.intersects.get(index) {
+        if let Some(result) = self.intersects.get(index) {
             return result;
         }
 
@@ -168,9 +209,7 @@ impl<'a> EntryIntersectionCache<'a> {
         };
 
         let result = self.compute_intersection(entry);
-        if let Some(slot) = self.intersects.get_mut(index) {
-            *slot = Some(result);
-        }
+        self.intersects.set(index, result);
         result
     }
 
@@ -2646,5 +2685,39 @@ mod tests {
             PatchMap::new(&err_font).unwrap_err(),
             ReadError::MalformedData("Child index nesting depth exceeded.")
         );
+    }
+
+    #[test]
+    fn intersects_cache_get_set_and_spill() {
+        // Test empty, non-multiple-of-4 inline, max inline (1024), and spilled (> 1024).
+        for len in [0, 1, 5, 1024, 1500] {
+            let mut cache = IntersectsCache::new(len);
+            assert_eq!(cache.bits.spilled(), len > 1024);
+
+            for i in 0..len {
+                assert_eq!(cache.get(i), None);
+            }
+            // Out-of-bounds indices (including within the same trailing byte) return None.
+            assert_eq!(cache.get(len), None);
+            assert_eq!(cache.get(len + 1), None);
+            cache.set(len, true);
+            assert_eq!(cache.get(len), None);
+
+            // Write alternating false/true across all 4 slots per byte.
+            for i in 0..len {
+                cache.set(i, i % 2 == 1);
+            }
+            for i in 0..len {
+                assert_eq!(cache.get(i), Some(i % 2 == 1));
+            }
+
+            // Overwrite every entry with the opposite value.
+            for i in 0..len {
+                cache.set(i, i % 2 == 0);
+            }
+            for i in 0..len {
+                assert_eq!(cache.get(i), Some(i % 2 == 0));
+            }
+        }
     }
 }
