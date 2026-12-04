@@ -20,10 +20,33 @@ pub(super) fn subset_coverage(
             .filter_map(|gid| map_gsub_glyph(&plan.glyph_map_gsub, gid))
             .collect()
     } else {
-        coverage
-            .iter()
-            .filter_map(|gid| map_gsub_glyph(&plan.glyph_map_gsub, gid))
-            .collect()
+        let mut retained = Vec::new();
+        match coverage {
+            CoverageTable::Format4(sub) => {
+                let mut last = 0u32;
+                for r in sub.range_records() {
+                    // Break out of loop for overlapping/reversed/broken tables.
+                    let start = r.start_glyph_id().to_u32();
+                    let end = r.end_glyph_id().to_u32();
+                    if start < last || end < start {
+                        break;
+                    }
+                    last = end + 1;
+                    retained.extend(
+                        r.iter()
+                            .filter_map(|gid| map_gsub_glyph(&plan.glyph_map_gsub, gid)),
+                    );
+                }
+            }
+            _ => {
+                retained.extend(
+                    coverage
+                        .iter()
+                        .filter_map(|gid| map_gsub_glyph(&plan.glyph_map_gsub, gid)),
+                );
+            }
+        }
+        retained
     };
     if retained_glyphs.is_empty() {
         return Err(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY);

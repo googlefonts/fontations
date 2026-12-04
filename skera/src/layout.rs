@@ -499,13 +499,22 @@ impl<'a> SubsetTable<'a> for CoverageFormat2<'a> {
                     })
                     .collect()
             } else {
-                self.range_records()
-                    .iter()
-                    .flat_map(|r| {
-                        r.iter()
-                            .filter_map(|g| map_gsub_glyph(&plan.glyph_map_gsub, GlyphId::from(g)))
-                    })
-                    .collect()
+                let mut retained = Vec::new();
+                let mut last = 0u32;
+                for r in self.range_records() {
+                    // Break out of loop for overlapping/reversed/broken tables.
+                    let start = r.start_glyph_id().to_u32();
+                    let end = r.end_glyph_id().to_u32();
+                    if start < last || end < start {
+                        break;
+                    }
+                    last = end + 1;
+                    retained
+                        .extend(r.iter().filter_map(|g| {
+                            map_gsub_glyph(&plan.glyph_map_gsub, GlyphId::from(g))
+                        }));
+                }
+                retained
             };
 
         if retained_glyphs.is_empty() {
@@ -2406,6 +2415,51 @@ mod test {
         let subsetted_data = s.copy_bytes();
         let expected_bytes: [u8; 6] = [0x00, 0x01, 0x00, 0x01, 0x00, 0x03];
         assert_eq!(subsetted_data, expected_bytes);
+    }
+
+    #[test]
+    fn test_subset_coverage_stops_at_broken_ranges() {
+        use font_test_data::bebuffer::BeBuffer;
+        use write_fonts::types::Uint24;
+
+        let mut plan = Plan {
+            font_num_glyphs: 32,
+            ..Default::default()
+        };
+        plan.glyph_map_gsub = (0..32u32).map(GlyphId::new).collect();
+        for g in 0..32u32 {
+            plan.glyphset_gsub.insert(GlyphId::new(g));
+        }
+
+        // Overlapping: (1..=3), (1..=3), (10..=12) -> stops at the overlap.
+        // Reversed: (1..=3), (5..=2), (10..=12) -> stops at the reversed range.
+        let cases: [&[(u32, u32)]; 2] = [&[(1, 3), (1, 3), (10, 12)], &[(1, 3), (5, 2), (10, 12)]];
+        for ranges in cases {
+            let mut cov2 = BeBuffer::new().extend([2u16, ranges.len() as u16]);
+            let mut cov4 = BeBuffer::new()
+                .push(4u16)
+                .push(Uint24::new(ranges.len() as u32));
+            for &(start, end) in ranges {
+                cov2 = cov2.extend([start as u16, end as u16, 0]);
+                cov4 = cov4
+                    .push(Uint24::new(start))
+                    .push(Uint24::new(end))
+                    .push(Uint24::new(0));
+            }
+            for bytes in [cov2.to_vec(), cov4.to_vec()] {
+                let coverage = CoverageTable::read(FontData::new(&bytes)).unwrap();
+                let mut s = Serializer::new(1024).unwrap();
+                s.start_serialize().unwrap();
+                coverage.subset(&plan, &mut s, ()).unwrap();
+                s.end_serialize();
+                let out = s.copy_bytes();
+                let subset = CoverageTable::read(FontData::new(&out)).unwrap();
+                assert_eq!(
+                    subset.iter().collect::<Vec<_>>(),
+                    [1, 2, 3].map(GlyphId::new)
+                );
+            }
+        }
     }
 
     #[test]

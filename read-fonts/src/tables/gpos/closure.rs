@@ -277,10 +277,24 @@ where
 {
     let num_bits = 32 - count.leading_zeros();
     if count as u64 > glyphs.len() * num_bits as u64 {
+        charge_records(
+            ops_left,
+            usize::try_from(glyphs.len()).unwrap_or(usize::MAX),
+        )?;
+        let set_count = pair_sets.len();
+        let mut next = 0u32;
         for gid in glyphs.iter() {
             let Some(index) = coverage.get(gid) else {
                 continue;
             };
+            // Coverage indices must increase with glyph id, as the coverage
+            // iterator enforces; otherwise a malformed coverage could scan the
+            // same PairSet once per glyph.
+            // ref: <https://github.com/harfbuzz/harfbuzz/blob/4c4ae97002cc46fff10ff40d6b7e0d1d967200dd/src/OT/Layout/GPOS/PairPosFormat1.hh#L64-L69>
+            if index < next || index as usize >= set_count {
+                continue;
+            }
+            next = index + 1;
             let set = match pair_sets.get(index as usize) {
                 Err(ReadError::NullOffset) => continue,
                 other => other,
@@ -463,5 +477,166 @@ impl Intersect for super::MarkMarkPos<'_> {
             Self::Format1(table) => table.intersects(glyphs, ops_left),
             Self::Format2(table) => table.intersects(glyphs, ops_left),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        limits::{max_ops, MAX_OPS_EXCEEDED},
+        FontData,
+    };
+    use font_test_data::bebuffer::BeBuffer;
+
+    /// A lookup list whose `n` entries name one PairPos lookup, whose `n`
+    /// subtable offsets name one PairPosFormat1 covering glyphs `0..n`, whose
+    /// `n` PairSet offsets name one PairSet of `n` records, none for a glyph
+    /// in `0..n`.
+    fn shared_offsets_pair_pos1(n: u16) -> Vec<u8> {
+        let coverage_offset = 10 + 2 * n;
+        let subtable = BeBuffer::new()
+            .extend([1u16, coverage_offset, 4, 0, n])
+            .extend((0..n).map(|_| coverage_offset + 10))
+            .extend([2u16, 1, 0, n - 1, 0])
+            .push(n)
+            .extend((0..n).flat_map(|_| [60000u16, 0]));
+        BeBuffer::new()
+            .push(n)
+            .extend((0..n).map(|_| 2 + 2 * n))
+            .extend([2u16, 0, n])
+            .extend((0..n).map(|_| 6 + 2 * n))
+            .extend(subtable.iter().copied())
+            .to_vec()
+    }
+
+    /// A lookup list with one PairPos lookup whose `subtables` offsets all
+    /// name one PairPosFormat2 referencing a ClassDefFormat2 of `ranges`
+    /// class-0 ranges (so it never intersects).
+    fn shared_offsets_pair_pos2(subtables: u16, ranges: u16) -> Vec<u8> {
+        let subtable = BeBuffer::new()
+            // format 2, coverage at 18, vf1 = 4, vf2 = 0, cd1 at 24, cd2 at 28,
+            // class1Count = 1, class2Count = 1, class1Record = 0
+            .extend([2u16, 18, 4, 0, 24, 28, 1, 1, 0])
+            // CoverageFormat1: glyph 0
+            .extend([1u16, 1, 0])
+            // ClassDef1: empty Format2
+            .extend([2u16, 0])
+            // ClassDef2: `ranges` class-0 ranges
+            .extend([2u16, ranges])
+            .extend((0..ranges).flat_map(|_| [100u16, 100, 0]));
+        BeBuffer::new()
+            .extend([1u16, 4])
+            .extend([2u16, 0, subtables])
+            .extend((0..subtables).map(|_| 6 + 2 * subtables))
+            .extend(subtable.iter().copied())
+            .to_vec()
+    }
+
+    /// Repeated offsets make checking PairPosFormat1 lookups cost n^4 record
+    /// reads in n * 10 bytes, and PairPosFormat2 lookups walk ClassDef2 once
+    /// per shared subtable; both stop once `max_ops` is spent.
+    #[test]
+    fn closure_lookups_charges_shared_pair_sets() {
+        let closure1 = |n: u16| {
+            let bytes = shared_offsets_pair_pos1(n);
+            let list = crate::tables::layout::LookupList::read(FontData::new(&bytes));
+            let list = PositionLookupList::from(list.unwrap());
+            let glyphs: IntSet<GlyphId> = (0..n as u32).map(GlyphId::new).collect();
+            let mut lookups: IntSet<u16> = (0..n).collect();
+            list.closure_lookups(&glyphs, &mut lookups, max_ops(bytes.len()))
+                .map(|()| lookups)
+        };
+        // With 8^4 reads every lookup is checked, and none intersects...
+        assert_eq!(closure1(8), Ok(IntSet::empty()));
+        // ...but 40^4 exceeds max_ops for this ~0.4 KB lookup list.
+        assert_eq!(closure1(40), Err(MAX_OPS_EXCEEDED));
+
+        let closure2 = |subtables: u16, ranges: u16| {
+            let bytes = shared_offsets_pair_pos2(subtables, ranges);
+            let list = crate::tables::layout::LookupList::read(FontData::new(&bytes));
+            let list = PositionLookupList::from(list.unwrap());
+            let glyphs: IntSet<GlyphId> = (0..1000u32).map(GlyphId::new).collect();
+            let mut lookups = IntSet::from([0u16]);
+            list.closure_lookups(&glyphs, &mut lookups, max_ops(bytes.len()))
+                .map(|()| lookups)
+        };
+        assert_eq!(closure2(4, 1000), Ok(IntSet::empty()));
+        assert_eq!(closure2(500, 1000), Err(MAX_OPS_EXCEEDED));
+    }
+
+    /// Exercises the by-glyph branch of `pair_pos_intersects`
+    /// (`count > glyphs.len() * num_bits`): budget charging on missed/null
+    /// lookups, skipping non-monotonic coverage indices, and skipping
+    /// out-of-range coverage indices.
+    #[test]
+    fn pair_pos_intersects_by_glyph_branch() {
+        // PairPosFormat1 with 64 PairSet slots (num_bits = 7), so any glyph set
+        // with <= 9 glyphs enters the by-glyph branch:
+        // - slot 0: null offset
+        // - slot 1: PairSet of 10 records for second_glyph = 99
+        // - slot 2: PairSet of 1 record for second_glyph = 20
+        // - slots 3..64: null offsets
+        let pair_set_count = 64u16;
+        let coverage_offset = 10 + 2 * pair_set_count;
+        let pair_set1_offset = coverage_offset + 4 + 5 * 6;
+        let pair_set2_offset = pair_set1_offset + 2 + 10 * 4;
+
+        let bytes = BeBuffer::new()
+            .extend([1u16, coverage_offset, 4, 0, pair_set_count])
+            .extend([0u16, pair_set1_offset, pair_set2_offset])
+            .extend(std::iter::repeat_n(0u16, pair_set_count as usize - 3))
+            // CoverageFormat2 with sorted glyph ranges whose coverage indices
+            // exercise: null slot (gid 5 -> 0), valid slot (gid 10 -> 1),
+            // non-monotonic duplicate index (gid 20 -> 1), next valid slot
+            // (gid 25 -> 2), and out-of-range index (gid 30 -> 100).
+            .extend([2u16, 5])
+            .extend([
+                5u16, 5, 0, // gid 5 -> index 0 (null)
+                10, 10, 1, // gid 10 -> index 1 (PairSet 1)
+                20, 20, 1, // gid 20 -> index 1 (non-monotonic)
+                25, 25, 2, // gid 25 -> index 2 (PairSet 2)
+                30, 30, 100, // gid 30 -> index 100 (>= pair_set_count)
+            ])
+            // PairSet 1: 10 records targeting glyph 99
+            .push(10u16)
+            .extend((0..10).flat_map(|_| [99u16, 0]))
+            // PairSet 2: 1 record targeting glyph 20
+            .extend([1u16, 20, 0])
+            .to_vec();
+        let pp = PairPosFormat1::read(FontData::new(&bytes)).unwrap();
+
+        // Missed coverage lookups (1, 2, 3) and null PairSet offset (5) still
+        // charge glyphs.len() = 4 ops.
+        let missed_and_null: IntSet<GlyphId> = [1, 2, 3, 5].map(GlyphId::new).into_iter().collect();
+        let mut ops = 4;
+        assert_eq!(pp.intersects(&missed_and_null, &mut ops), Ok(false));
+        assert_eq!(ops, 0);
+        let mut ops = 3;
+        assert_eq!(
+            pp.intersects(&missed_and_null, &mut ops),
+            Err(MAX_OPS_EXCEEDED)
+        );
+
+        // Non-monotonic coverage index (gid 20 -> index 1 after gid 10 -> 1) is
+        // skipped, so PairSet 1 (1 + 10 ops) is scanned once, not twice.
+        let dup_index: IntSet<GlyphId> = [10, 20].map(GlyphId::new).into_iter().collect();
+        let mut ops = 100;
+        assert_eq!(pp.intersects(&dup_index, &mut ops), Ok(false));
+        assert_eq!(ops, 100 - 2 - 11);
+
+        // A later monotonic index (gid 25 -> index 2) is still checked and
+        // matches glyph 20.
+        let with_match: IntSet<GlyphId> = [10, 20, 25].map(GlyphId::new).into_iter().collect();
+        let mut ops = 100;
+        assert_eq!(pp.intersects(&with_match, &mut ops), Ok(true));
+        assert_eq!(ops, 100 - 3 - 11 - 2);
+
+        // Out-of-range coverage index (gid 30 -> 100 >= 64) is skipped rather
+        // than returning ReadError::InvalidCollectionIndex.
+        let out_of_range: IntSet<GlyphId> = [30].map(GlyphId::new).into_iter().collect();
+        let mut ops = 100;
+        assert_eq!(pp.intersects(&out_of_range, &mut ops), Ok(false));
+        assert_eq!(ops, 99);
     }
 }

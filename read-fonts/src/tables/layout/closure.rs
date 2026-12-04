@@ -502,6 +502,7 @@ impl Intersect for ClassDef<'_> {
         glyph_set: &IntSet<GlyphId>,
         ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
+        charge_records(ops_left, 1 + self.record_count())?;
         match self {
             ClassDef::Format1(table) => table.intersects(glyph_set, ops_left),
             ClassDef::Format2(table) => table.intersects(glyph_set, ops_left),
