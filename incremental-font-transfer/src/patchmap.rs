@@ -17,6 +17,7 @@ use font_types::Tag;
 
 use read_fonts::{
     collections::{IntSet, RangeSet},
+    limits::MAX_RECURSION_DEPTH,
     tables::ift::{CompatibilityId, EntryData, EntryFormatFlags, IftPatchMap, IFTX_TAG, IFT_TAG},
     types::Uint24,
     FontData, FontRead, FontRef, ReadError, TableProvider,
@@ -199,6 +200,7 @@ impl<'a> EntryIntersectionCache<'a> {
 
     fn all_children_intersect(&mut self, entry: &Entry) -> bool {
         for child_index in entry.child_indices.iter() {
+            // RECURSION_BOUNDED: child_indices depth is bounded by MAX_RECURSION_DEPTH during PatchMap::new.
             if !self.intersects(*child_index) {
                 return false;
             }
@@ -208,6 +210,7 @@ impl<'a> EntryIntersectionCache<'a> {
 
     fn some_children_intersect(&mut self, entry: &Entry) -> bool {
         for child_index in entry.child_indices.iter() {
+            // RECURSION_BOUNDED: child_indices depth is bounded by MAX_RECURSION_DEPTH during PatchMap::new.
             if self.intersects(*child_index) {
                 return true;
             }
@@ -243,6 +246,7 @@ impl<'a> EntryIntersectionCache<'a> {
             .subset_definition
             .intersection(target_subset_definition);
         for child_index in entry.child_indices.iter() {
+            // RECURSION_BOUNDED: child_indices depth is bounded by MAX_RECURSION_DEPTH during PatchMap::new.
             let subset = Self::coverage_intersection_impl(
                 entries,
                 target_subset_definition,
@@ -390,6 +394,7 @@ impl IftTable {
         // ~22MiB. 100,000 is more entries than a normal IFT font would need.
         let entries_cap = (entry_count as usize).min(100_000);
         let mut entries = Vec::<Entry>::with_capacity(entries_cap);
+        let mut entry_depths = Vec::<usize>::with_capacity(entries_cap);
         for _ in 0..entry_count {
             let consumed_bytes;
             (entries_data, consumed_bytes) = EntryDecoder {
@@ -400,6 +405,7 @@ impl IftTable {
                 id_string_data: &mut id_string_data,
                 last_entry_id: &mut last_entry_id,
                 entries: &mut entries,
+                entry_depths: &mut entry_depths,
             }
             .decode_next()?;
             entry_start_byte += consumed_bytes;
@@ -417,6 +423,7 @@ struct EntryDecoder<'a, 'b> {
     id_string_data: &'b mut Option<Cursor<&'a [u8]>>,
     last_entry_id: &'b mut PatchId,
     entries: &'b mut Vec<Entry>,
+    entry_depths: &'b mut Vec<usize>,
 }
 
 impl<'a, 'b> EntryDecoder<'a, 'b> {
@@ -437,6 +444,7 @@ impl<'a, 'b> EntryDecoder<'a, 'b> {
         }
 
         // Copy indices
+        let mut depth = 0usize;
         if let (Some(child_indices), Some(match_mode)) = (
             entry_data.child_indices(),
             entry_data.match_mode_and_count(),
@@ -449,6 +457,12 @@ impl<'a, 'b> EntryDecoder<'a, 'b> {
                         "Child index must refer to only prior entries.",
                     ));
                 }
+                depth = depth.max(self.entry_depths[i] + 1);
+            }
+            if depth > MAX_RECURSION_DEPTH {
+                return Err(ReadError::MalformedData(
+                    "Child index nesting depth exceeded.",
+                ));
             }
             entry.child_indices = it.collect();
             entry.conjunctive_child_match = match_mode.conjunctive_match();
@@ -509,6 +523,7 @@ impl<'a, 'b> EntryDecoder<'a, 'b> {
             .contains(EntryFormatFlags::IGNORED);
 
         self.entries.push(entry);
+        self.entry_depths.push(depth);
 
         let consumed_bytes = entry_data.trailing_data_byte_range().end - trailing_data.len();
         Ok((FontData::new(trailing_data), consumed_bytes))
@@ -2578,5 +2593,62 @@ mod tests {
                 "ApplicativeBitIndices did not produce sorted ints."
             );
         }
+    }
+
+    #[test]
+    fn patch_map_child_indices_max_depth() {
+        // `codepoints_only()` has 4 entries (indices 0..4), with entry 0 at depth 0.
+        // Append a chain of `depth` entries where each references the previous entry.
+        let build_chain = |depth: usize| {
+            let mut data = codepoints_only();
+            let base_entries = 4u32;
+            data.write_at("entry_count", Uint24::new(base_entries + depth as u32));
+
+            let mut prev = 0u32;
+            for step in 0..depth {
+                let is_last = step + 1 == depth;
+                if is_last {
+                    // Non-ignored, invalidating entry so both `intersects` and
+                    // `coverage_intersection` traverse the full chain.
+                    let flags =
+                        (EntryFormatFlags::CHILD_INDICES | EntryFormatFlags::PATCH_FORMAT).bits();
+                    data = data
+                        .push(flags)
+                        .push(1u8) // 1 disjunctive child
+                        .push(Uint24::new(prev))
+                        .push(1u8); // TableKeyed { fully_invalidating: true }
+                } else {
+                    let flags =
+                        (EntryFormatFlags::CHILD_INDICES | EntryFormatFlags::IGNORED).bits();
+                    data = data
+                        .push(flags)
+                        .push(1u8) // 1 disjunctive child
+                        .push(Uint24::new(prev));
+                }
+                prev = base_entries + step as u32;
+            }
+
+            create_ift_font(
+                FontRef::new(test_data::ift::IFT_BASE).unwrap(),
+                Some(&data),
+                None,
+            )
+        };
+
+        // Exactly MAX_RECURSION_DEPTH is allowed and evaluates without error.
+        let ok_bytes = build_chain(MAX_RECURSION_DEPTH);
+        let ok_font = FontRef::new(&ok_bytes).unwrap();
+        let patch_map = PatchMap::new(&ok_font).unwrap();
+        let subset = SubsetDefinition::codepoints([0x02].into_iter().collect());
+        assert!(patch_map.has_intersecting_patches(&subset));
+        assert!(!patch_map.intersecting_patches(&subset).unwrap().is_empty());
+
+        // One deeper exceeds MAX_RECURSION_DEPTH and is rejected at decode time.
+        let err_bytes = build_chain(MAX_RECURSION_DEPTH + 1);
+        let err_font = FontRef::new(&err_bytes).unwrap();
+        assert_eq!(
+            PatchMap::new(&err_font).unwrap_err(),
+            ReadError::MalformedData("Child index nesting depth exceeded.")
+        );
     }
 }
