@@ -31,7 +31,8 @@ pub(crate) fn subset_data(
     (|| {
         // CFF1 and CFF2 require .notdef at GID 0, matching HarfBuzz
         // (hb-subset-cff1.cc / hb-subset-cff2.cc).
-        if plan.num_output_glyphs == 0
+        if plan.layout_ops_exceeded.contains(tag)
+            || plan.num_output_glyphs == 0
             || plan.reverse_glyph_map.get(&GlyphId::NOTDEF) != Some(&GlyphId::NOTDEF)
         {
             return Err(Error);
@@ -50,12 +51,12 @@ pub(crate) fn subset_data(
     .map_err(|_| SubsetError::SubsetTableError(tag))
 }
 
-pub(crate) fn closure(font: &FontRef, glyphs: &mut IntSet<GlyphId>) {
-    if let Some(data) = font.data_for_tag(Tag::new(b"CFF ")) {
-        if let Ok(source) = source::Source::new(data.as_bytes()) {
-            let _ = subset::closure(&source, glyphs);
-        }
-    }
+/// Returns `false` if CFF seac closure failed or ran out of budget, so the
+/// caller can mark `CFF ` as failed in `plan.layout_ops_exceeded`.
+pub(crate) fn closure(data: &[u8], glyphs: &mut IntSet<GlyphId>) -> bool {
+    source::Source::new(data)
+        .and_then(|source| subset::closure(&source, glyphs))
+        .is_ok()
 }
 
 // A glyph's own endchar must be its final byte for this precheck to find it.

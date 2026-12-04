@@ -468,6 +468,33 @@ pub(super) fn operand_stack<F: CffFlavor>() -> Vec<Value> {
     Vec::with_capacity(F::STACK_LIMIT.min(Cff1::STACK_LIMIT))
 }
 
+/// Operators and operands that one glyph may execute.
+///
+/// Matches HarfBuzz's `HB_CFF_MAX_OPS`.
+const MAX_GLYPH_OPS: usize = 200_000;
+
+/// Minimum operators and operands that the glyphs of a table may execute in
+/// one pass.
+///
+/// Matches HarfBuzz's `HB_BUDGET_SUBSET_CFF`.
+const MAX_PASS_OPS_MIN: usize = 1 << 25;
+
+/// Operators and operands that the glyphs of a table may execute in one pass,
+/// per byte of the table.
+///
+/// A short glyph calling shared nested subroutines can execute up to
+/// [`MAX_GLYPH_OPS`], so total work across glyphs is not bounded by table size.
+/// Matches HarfBuzz's `HB_BUDGET_SUBSET_CFF_PER_BYTE`.
+const MAX_OPS_PER_BYTE: usize = 96;
+
+/// Operators and operands that the glyphs of a table of `table_len` bytes may
+/// execute in one pass, matching HarfBuzz's `CFF::get_subset_budget`.
+pub(super) fn max_ops(table_len: usize) -> usize {
+    table_len
+        .saturating_mul(MAX_OPS_PER_BYTE)
+        .max(MAX_PASS_OPS_MIN)
+}
+
 pub(super) struct Interpreter<'a, 's, F, S, A> {
     source: &'s S,
     actions: &'a mut A,
@@ -483,6 +510,8 @@ pub(super) struct Interpreter<'a, 's, F, S, A> {
     pub width: Option<f64>,
     pub seac: Option<(u8, u8)>,
     remaining: usize,
+    initial_remaining: usize,
+    ops_left: &'a mut usize,
     drop_hints: bool,
     flavor: PhantomData<F>,
 }
@@ -495,10 +524,12 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
         fd: usize,
         drop_hints: bool,
         stack: &'a mut Vec<Value>,
+        ops_left: &'a mut usize,
     ) -> Self {
         debug_assert!(u32::try_from(fd).is_ok());
         stack.clear();
         let initial_ivs = if F::CFF2 { source.initial_ivs(fd) } else { 0 };
+        let limit = (*ops_left).min(MAX_GLYPH_OPS);
         Self {
             source,
             actions,
@@ -515,7 +546,9 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
             width_read: F::CFF2,
             width: None,
             seac: None,
-            remaining: 200_000,
+            remaining: limit,
+            initial_remaining: limit,
+            ops_left,
             drop_hints,
             flavor: PhantomData,
         }
@@ -556,7 +589,10 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
         Ok(())
     }
     pub fn run(&mut self, key: Program, data: &'s [u8]) -> Result<()> {
-        self.execute(key, data, 0).map(|_| ())
+        let result = self.execute(key, data, 0).map(|_| ());
+        *self.ops_left -= self.initial_remaining - self.remaining;
+        self.initial_remaining = self.remaining;
+        result
     }
     fn execute(&mut self, key: Program, data: &'s [u8], depth: usize) -> Result<bool> {
         if depth > 10 {
@@ -937,7 +973,9 @@ mod tests {
         drop_hints: bool,
     ) -> Result<Interpretation> {
         let mut stack = operand_stack::<Cff1>();
-        let mut interp = Interpreter::<Cff1, _, _>::new(source, actions, 0, drop_hints, &mut stack);
+        let mut ops = usize::MAX;
+        let mut interp =
+            Interpreter::<Cff1, _, _>::new(source, actions, 0, drop_hints, &mut stack, &mut ops);
         interp.run(Program::Glyph(0), data)?;
         Ok(Interpretation {
             width: interp.width,
@@ -970,7 +1008,8 @@ mod tests {
         let source = Source(vec![vec![139, 149, 11]]);
         fn record<'s>(source: &'s Source, glyph: &'s [u8], gid: u32) -> Recorder<'s> {
             let mut rec = Recorder::default();
-            Interpreter::<Cff1, _, _>::new(source, &mut rec, 0, true, &mut operand_stack::<Cff1>())
+            let (mut stack, mut ops) = (operand_stack::<Cff1>(), usize::MAX);
+            Interpreter::<Cff1, _, _>::new(source, &mut rec, 0, true, &mut stack, &mut ops)
                 .run(Program::Glyph(gid), glyph)
                 .unwrap();
             rec
@@ -1101,15 +1140,16 @@ mod tests {
         // Two rmoveto commands, each costing 1 op + 2 operands = 3 values.
         let data = [139, 139, 21, 139, 139, 21, 14];
         let mut stack = operand_stack::<Cff1>();
+        let mut ops = usize::MAX;
         let mut flat = Flattener::with_limit(7);
         assert!(
-            Interpreter::<Cff1, _, _>::new(&source, &mut flat, 0, false, &mut stack)
+            Interpreter::<Cff1, _, _>::new(&source, &mut flat, 0, false, &mut stack, &mut ops)
                 .run(Program::Glyph(0), &data)
                 .is_ok()
         );
         let mut flat = Flattener::with_limit(5);
         assert!(
-            Interpreter::<Cff1, _, _>::new(&source, &mut flat, 0, false, &mut stack)
+            Interpreter::<Cff1, _, _>::new(&source, &mut flat, 0, false, &mut stack, &mut ops)
                 .run(Program::Glyph(0), &data)
                 .is_err()
         );
@@ -1142,7 +1182,8 @@ mod tests {
         let source = Source(vec![]);
         let mut flat = Flattener::default();
         let data = [139, 149, 140, 141, 141, 16, 21];
-        Interpreter::<Cff2, _, _>::new(&source, &mut flat, 0, false, &mut operand_stack::<Cff2>())
+        let (mut stack, mut ops) = (operand_stack::<Cff2>(), usize::MAX);
+        Interpreter::<Cff2, _, _>::new(&source, &mut flat, 0, false, &mut stack, &mut ops)
             .run(Program::Glyph(0), &data)
             .unwrap();
         assert_eq!(flatten(&flat.commands, None, true, 0).unwrap(), data);
@@ -1155,8 +1196,9 @@ mod tests {
             let mut data = prefix.to_vec();
             data.extend([139, 149, 140, 141, 141, 16, 21]);
             let mut stack = operand_stack::<Cff2>();
+            let mut ops = usize::MAX;
             let mut interp =
-                Interpreter::<Cff2, _, _>::new(&source, &mut flat, 2, false, &mut stack);
+                Interpreter::<Cff2, _, _>::new(&source, &mut flat, 2, false, &mut stack, &mut ops);
             interp.run(Program::Glyph(0), &data).unwrap();
             let initial_ivs = interp.initial_variation_index();
             assert_eq!(initial_ivs, 2);
@@ -1218,14 +1260,20 @@ mod tests {
         let mut stack = operand_stack::<Cff1>();
         let buffer = stack.as_ptr();
         let mut actions = ();
+        let mut ops = usize::MAX;
         // Leave one live operand when callsubr fails, so reuse must clear it.
-        assert!(
-            Interpreter::<Cff1, _, _>::new(&source, &mut actions, 0, false, &mut stack)
-                .run(Program::Glyph(0), &[140, 139, 10])
-                .is_err()
-        );
+        assert!(Interpreter::<Cff1, _, _>::new(
+            &source,
+            &mut actions,
+            0,
+            false,
+            &mut stack,
+            &mut ops
+        )
+        .run(Program::Glyph(0), &[140, 139, 10])
+        .is_err());
         let mut interp =
-            Interpreter::<Cff1, _, _>::new(&source, &mut actions, 0, false, &mut stack);
+            Interpreter::<Cff1, _, _>::new(&source, &mut actions, 0, false, &mut stack, &mut ops);
         interp
             .run(Program::Glyph(1), &[139, 139, 204, 205, 14])
             .unwrap();
@@ -1247,8 +1295,9 @@ mod tests {
         let source = Source(vec![]);
         let mut actions = ();
         let mut stack = operand_stack::<Cff1>();
+        let mut ops = usize::MAX;
         let mut interp =
-            Interpreter::<Cff1, _, _>::new(&source, &mut actions, 0, false, &mut stack);
+            Interpreter::<Cff1, _, _>::new(&source, &mut actions, 0, false, &mut stack, &mut ops);
         assert!(interp.transient.is_empty());
 
         interp.push(Value::default()).unwrap();
@@ -1260,5 +1309,22 @@ mod tests {
         interp.push(Value::default()).unwrap();
         interp.arithmetic(0x114).unwrap();
         assert_eq!(interp.transient.len(), 32);
+    }
+
+    #[test]
+    fn interpreters_share_the_operations_of_a_pass() {
+        // The subroutine executes 3001 operators and operands, and a glyph's
+        // call of it two more.
+        let source = Source(vec![[[139, 139, 21].repeat(1000), vec![11]].concat()]);
+        let mut stack = operand_stack::<Cff2>();
+        let mut ops = 2 * 3003;
+        let mut run = |glyph| {
+            Interpreter::<Cff2, _, _>::new(&source, &mut (), 0, false, &mut stack, &mut ops)
+                .run(Program::Glyph(glyph), &[32, 10])
+        };
+        assert!(run(0).is_ok());
+        assert!(run(1).is_ok());
+        assert!(run(2).is_err());
+        assert_eq!(ops, 0);
     }
 }

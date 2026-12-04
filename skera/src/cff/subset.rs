@@ -69,6 +69,7 @@ pub(super) fn closure(source: &Source, glyphs: &mut IntSet<GlyphId>) -> Result<(
     // GID 0 (NOTDEF) marks an unresolved entry, matching HarfBuzz.
     let mut sid_to_gid: Option<[GlyphId; 256]> = None;
     let mut bytes_left = source.font.data().len();
+    let mut ops_left = charstring::max_ops(source.font.data().len());
     for gid in glyphs.iter() {
         let Ok(fd) = source.fd(gid) else { continue };
         let Some(data) = source.font.charstrings().get(gid.to_u32() as usize) else {
@@ -79,8 +80,12 @@ pub(super) fn closure(source: &Source, glyphs: &mut IntSet<GlyphId>) -> Result<(
             continue;
         }
         let mut rec = ();
-        let mut interp = Interpreter::<Cff1, _, _>::new(source, &mut rec, fd, false, &mut stack);
+        let mut interp =
+            Interpreter::<Cff1, _, _>::new(source, &mut rec, fd, false, &mut stack, &mut ops_left);
         if interp.run(Program::Glyph(gid.to_u32()), data).is_err() {
+            if ops_left == 0 {
+                return Err(Error);
+            }
             continue;
         }
         let Some((base, accent)) = interp.seac else {
@@ -268,7 +273,11 @@ impl<'s> CharStringActions<'s> for IdentityProgramCollector<'_, 's> {
     }
 }
 
-fn all_source_programs_reachable<F: CffFlavor>(source: &Source, plan: &Plan) -> Result<bool> {
+fn all_source_programs_reachable<F: CffFlavor>(
+    source: &Source,
+    plan: &Plan,
+    ops_left: &mut usize,
+) -> Result<bool> {
     let mut collector = IdentityProgramCollector {
         source,
         globals: IntSet::empty(),
@@ -281,7 +290,7 @@ fn all_source_programs_reachable<F: CffFlavor>(source: &Source, plan: &Plan) -> 
         let data = source.font.charstrings().get(orig as usize).ok_or(Error)?;
         let fd = source.fd(old)?;
         let mut interpreter =
-            Interpreter::<F, _, _>::new(source, &mut collector, fd, false, &mut stack);
+            Interpreter::<F, _, _>::new(source, &mut collector, fd, false, &mut stack, ops_left);
         interpreter.run(Program::Glyph(orig), data)?;
     }
     Ok(collector.copyable
@@ -308,7 +317,9 @@ pub(super) fn programs<F: CffFlavor>(
     plan: &Plan,
     budget: &mut Budget,
 ) -> Result<Programs> {
-    if can_copy_identity_programs(source, plan) && all_source_programs_reachable::<F>(source, plan)?
+    let mut ops_left = charstring::max_ops(source.font.data().len());
+    if can_copy_identity_programs(source, plan)
+        && all_source_programs_reachable::<F>(source, plan, &mut ops_left)?
     {
         return copy_identity_programs(source, budget);
     }
@@ -352,8 +363,14 @@ pub(super) fn programs<F: CffFlavor>(
                 let fd = source.fd(old)?;
                 let data = source.font.charstrings().get(orig as usize).ok_or(Error)?;
                 let mut actions = ();
-                let mut interpreter =
-                    Interpreter::<F, _, _>::new(source, &mut actions, fd, nohint, &mut stack);
+                let mut interpreter = Interpreter::<F, _, _>::new(
+                    source,
+                    &mut actions,
+                    fd,
+                    nohint,
+                    &mut stack,
+                    &mut ops_left,
+                );
                 interpreter.run(Program::Glyph(orig), data)?;
                 if let Some(width) = interpreter.width {
                     let mut empty = Vec::new();
@@ -368,16 +385,40 @@ pub(super) fn programs<F: CffFlavor>(
         let data = source.font.charstrings().get(orig as usize).unwrap_or(&[]);
         let key = Program::Glyph(orig);
         if desub {
-            chars[gid] = flatten_glyph::<F>(source, key, fd, data, nohint, &mut stack, budget)?;
+            chars[gid] = flatten_glyph::<F>(
+                source,
+                key,
+                fd,
+                data,
+                nohint,
+                &mut stack,
+                &mut ops_left,
+                budget,
+            )?;
         } else {
             let mut glyph = Recorder::with_capacity(16);
-            let mut interpreter =
-                Interpreter::<F, _, _>::new(source, &mut glyph, fd, nohint, &mut stack);
+            let mut interpreter = Interpreter::<F, _, _>::new(
+                source,
+                &mut glyph,
+                fd,
+                nohint,
+                &mut stack,
+                &mut ops_left,
+            );
             interpreter.run(key, data)?;
             let width = interpreter.width;
             let rec = rec.as_mut().ok_or(Error)?;
             if !rec.merge(glyph) {
-                chars[gid] = flatten_glyph::<F>(source, key, fd, data, nohint, &mut stack, budget)?;
+                chars[gid] = flatten_glyph::<F>(
+                    source,
+                    key,
+                    fd,
+                    data,
+                    nohint,
+                    &mut stack,
+                    &mut ops_left,
+                    budget,
+                )?;
             } else {
                 if rec.retained > max_retained {
                     return Err(Error);
@@ -466,6 +507,7 @@ pub(super) fn programs<F: CffFlavor>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flatten_glyph<F: CffFlavor>(
     source: &Source,
     key: Program,
@@ -473,10 +515,12 @@ fn flatten_glyph<F: CffFlavor>(
     data: &[u8],
     nohint: bool,
     stack: &mut Vec<Value>,
+    ops_left: &mut usize,
     budget: &mut Budget,
 ) -> Result<Vec<u8>> {
     let mut actions = Flattener::with_limit(budget.remaining());
-    let mut interpreter = Interpreter::<F, _, _>::new(source, &mut actions, fd, nohint, stack);
+    let mut interpreter =
+        Interpreter::<F, _, _>::new(source, &mut actions, fd, nohint, stack, ops_left);
     interpreter.run(key, data)?;
     let initial_ivs = interpreter.initial_variation_index();
     let width = interpreter.width;
@@ -1282,6 +1326,106 @@ mod tests {
         assert!(super::closure(&source, &mut glyphs).is_err());
     }
 
+    // Glyphs 9 to 8 + `heavy` call global subroutines that execute ~189,208
+    // operators and operands (within MAX_GLYPH_OPS = 200,000), and end in a
+    // seac of one of the glyphs 1 to 8.
+    fn shared_subr_font(heavy: u16) -> Vec<u8> {
+        use crate::cff::encoding;
+        let mut cmd = vec![139; 46];
+        cmd.push(21);
+        let work = [cmd.repeat(10), vec![11]].concat();
+        let calls = [[32, 29].repeat(400), vec![11]].concat();
+        let mut chars = vec![vec![14]; 9];
+        chars.extend((0..heavy).map(|i| {
+            let code = 204 + (i % 8) as u8;
+            vec![33, 29, 139, 139, code, code, 14]
+        }));
+        let mut charset = vec![0];
+        for sid in 34..34 + chars.len() as u16 - 1 {
+            charset.extend(sid.to_be_bytes());
+        }
+        name_keyed_font(
+            &encoding::index(&chars, false).unwrap(),
+            &[0, 0],
+            &encoding::index(&[work, calls], false).unwrap(),
+            &charset,
+        )
+    }
+
+    #[test]
+    fn closure_fails_when_the_glyphs_execute_too_much() {
+        // Two heavy glyphs stay well within the 2^25 floor, while 178 heavy
+        // glyphs (~33.7M ops) exceed it.
+        let bytes = shared_subr_font(2);
+        let source = Source::new(&bytes).unwrap();
+        let mut glyphs = (9..11).map(GlyphId::new).collect();
+        super::closure(&source, &mut glyphs).unwrap();
+        assert_eq!(
+            glyphs.iter().map(GlyphId::to_u32).collect::<Vec<_>>(),
+            [1, 2, 9, 10]
+        );
+
+        let heavy = 178u16;
+        let bytes = shared_subr_font(heavy);
+        let source = Source::new(&bytes).unwrap();
+        let mut glyphs = (9..9 + heavy as u32).map(GlyphId::new).collect();
+        assert!(super::closure(&source, &mut glyphs).is_err());
+
+        // Plan records the closure exhaustion so CFF subsetting fails immediately.
+        use crate::{subset_font, SubsetError};
+        use read_fonts::types::Tag;
+        use write_fonts::FontBuilder;
+        let num_glyphs = 9 + heavy;
+        let mut maxp = [0u8, 0, 0x50, 0, 0, 0];
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+        let font_bytes = FontBuilder::new()
+            .add_raw(Tag::new(b"maxp"), &maxp[..])
+            .add_raw(Tag::new(b"CFF "), bytes)
+            .build();
+        let font = FontRef::new(&font_bytes).unwrap();
+        let gids: read_fonts::collections::IntSet<GlyphId> =
+            (9..num_glyphs as u32).map(GlyphId::new).collect();
+        let plan = Plan::new(
+            &gids,
+            &Default::default(),
+            &font,
+            SubsetFlags::SUBSET_FLAGS_DEFAULT,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        assert!(plan.layout_ops_exceeded.contains(Tag::new(b"CFF ")));
+        assert!(matches!(
+            subset_font(&font, &plan),
+            Err(SubsetError::SubsetTableError(tag)) if tag == Tag::new(b"CFF ")
+        ));
+    }
+
+    #[test]
+    fn programs_fail_when_the_glyphs_execute_too_much() {
+        for flags in [
+            SubsetFlags::SUBSET_FLAGS_NOTDEF_OUTLINE,
+            SubsetFlags::SUBSET_FLAGS_DEFAULT,
+            SubsetFlags::SUBSET_FLAGS_DESUBROUTINIZE,
+        ] {
+            let programs = |heavy| {
+                let bytes = shared_subr_font(heavy);
+                let source = Source::new(&bytes).unwrap();
+                let mut plan = identity_plan(9 + heavy as u32);
+                plan.subset_flags = flags;
+                // Isolate the charstring op budget from the materialized-bytes
+                // Budget, which would otherwise reject the flattened output first.
+                let mut budget = Budget(usize::MAX);
+                super::programs::<Cff1>(&source, &plan, &mut budget)
+                    .map(|programs| programs.chars.len())
+            };
+            assert_eq!(programs(2).ok(), Some(11));
+            assert!(programs(178).is_err());
+        }
+    }
+
     #[test]
     fn identity_program_copy_supports_multiple_font_dicts() {
         let font = FontRef::new(include_bytes!(
@@ -1292,7 +1436,8 @@ mod tests {
         assert!(source.fds.len() > 1);
 
         let plan = identity_plan(source.font.num_glyphs());
-        assert!(all_source_programs_reachable::<Cff1>(&source, &plan).unwrap());
+        let mut ops_left = super::charstring::max_ops(source.font.data().len());
+        assert!(all_source_programs_reachable::<Cff1>(&source, &plan, &mut ops_left).unwrap());
     }
 
     #[test]
