@@ -8,8 +8,8 @@ mod single_subst;
 
 use crate::FastHashMap;
 use crate::{
-    collect_feature_variations_name_ids, collect_features_with_retained_subs,
-    collect_variable_feature_indices, find_duplicate_features,
+    collect_features_with_retained_subs, collect_layout_name_ids, collect_variable_feature_indices,
+    find_duplicate_features,
     layout::{OpsBudget, OpsWalk},
     offset::SerializeSubset,
     prune_features, remap_feature_indices, remap_indices,
@@ -35,30 +35,13 @@ impl NameIdClosure for Gsub<'_> {
         let Ok(feature_list) = self.feature_list() else {
             return;
         };
-        let feature_records = feature_list.feature_records();
-        let feature_count = feature_list.feature_count();
-
-        for (feature_record, i) in feature_records.iter().zip(0..feature_count) {
-            if !plan.gsub_features.contains_key(&i) {
-                continue;
-            }
-            let Ok(feature) = feature_record.feature(feature_list.offset_data()) else {
-                continue;
-            };
-            feature.collect_name_ids(plan);
-        }
-
-        if let Some(Ok(feature_variations)) = self.feature_variations() {
-            let mut budget = OpsBudget::new(self.offset_data());
-            collect_feature_variations_name_ids(
-                &feature_variations,
-                feature_records,
-                Gsub::TAG,
-                plan,
-                &mut budget,
-            );
-            budget.record(Gsub::TAG, plan);
-        }
+        collect_layout_name_ids(
+            self.offset_data(),
+            &feature_list,
+            self.feature_variations().and_then(Result::ok),
+            Gsub::TAG,
+            plan,
+        );
     }
 }
 
