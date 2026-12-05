@@ -15,8 +15,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::ops::Range;
 
-const TRANSIENT_ARRAY_SIZE: usize = 32;
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(super) enum Program {
     Glyph(u32),
@@ -98,24 +96,51 @@ pub(super) trait CharStringActions<'s> {
     fn width(&mut self, _origin: Option<Origin>) {}
     fn mask(&mut self, _key: Program, _start: usize, _end: usize) {}
     fn hint(&mut self, _key: Program, _start: usize, _end: usize, _args: &[Value]) {}
-    fn command(&mut self, _op: u16, _args: &[Value], _mask: &[u8]) {}
+    fn command(&mut self, _op: u16, _args: &[Value], _mask: &[u8]) -> Result<()> {
+        Ok(())
+    }
 }
 // seac closure only needs the interpreter's result.
 impl CharStringActions<'_> for () {
     const MATERIALIZE_BLENDS: bool = false;
 }
 
-#[derive(Default)]
 pub(super) struct Flattener {
     pub commands: Vec<Command>,
+    values_left: usize,
+}
+impl Default for Flattener {
+    fn default() -> Self {
+        Self::with_limit(usize::MAX)
+    }
+}
+impl Flattener {
+    pub fn with_limit(values_left: usize) -> Self {
+        Self {
+            commands: Vec::new(),
+            values_left,
+        }
+    }
 }
 impl CharStringActions<'_> for Flattener {
-    fn command(&mut self, op: u16, args: &[Value], mask: &[u8]) {
+    fn command(&mut self, op: u16, args: &[Value], mask: &[u8]) -> Result<()> {
+        // Every operator, operand, blend delta and mask byte takes at least one
+        // byte in the flattened charstring, so charging them here bounds memory
+        // during flattening before `flatten()` encodes the commands.
+        let cost = 1usize
+            .saturating_add(
+                args.iter()
+                    .map(|v| 1 + v.blend.as_ref().map_or(0, |(_, d)| d.len()))
+                    .sum::<usize>(),
+            )
+            .saturating_add(mask.len());
+        self.values_left = self.values_left.checked_sub(cost).ok_or(Error)?;
         self.commands.push(Command {
             op,
             args: args.to_vec(),
             mask: mask.to_vec(),
         });
+        Ok(())
     }
 }
 
@@ -132,14 +157,29 @@ struct RecordedProgram<'s> {
 }
 impl PartialEq for RecordedProgram<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.data == other.data && self.edits == other.edits && self.masks == other.masks
+        // A key always names the same source slice. Its bytes can be long and
+        // shared by many keys, and reading them is not bounded by the
+        // interpreter's operation budget, so compare the slices by identity.
+        std::ptr::eq(self.data, other.data)
+            && self.edits == other.edits
+            && self.masks == other.masks
     }
 }
 impl Eq for RecordedProgram<'_> {}
+/// Memoized results for sharing global subroutines between Font DICTs.
+///
+/// A subroutine can be reached through many call paths, so each program and
+/// each pair of programs is examined at most once.
+#[derive(Default)]
+pub(super) struct Sharing {
+    fd_dependent: FastHashMap<Program, bool>,
+    share_global: FastHashMap<(Program, Program), bool>,
+}
 #[derive(Default)]
 pub(super) struct Recorder<'s> {
     programs: FastHashMap<Program, RecordedProgram<'s>>,
     pub needs_flatten: bool,
+    pub retained: usize,
 }
 impl<'s> CharStringActions<'s> for Recorder<'s> {
     const MATERIALIZE_BLENDS: bool = false;
@@ -248,6 +288,7 @@ impl<'s> Recorder<'s> {
                 foldhash::fast::FixedState::default(),
             ),
             needs_flatten: false,
+            retained: 0,
         }
     }
 
@@ -267,6 +308,9 @@ impl<'s> Recorder<'s> {
             let id = self.programs.len();
             self.programs.entry(key).or_insert_with(|| {
                 program.id = id;
+                self.retained = self
+                    .retained
+                    .saturating_add(1 + program.edits.len() + program.masks.len());
                 program
             });
         }
@@ -284,16 +328,19 @@ impl<'s> Recorder<'s> {
             edits.insert(start, edit);
         }
     }
-    fn only_hints(&self, key: Program, visiting: &mut BTreeSet<Program>) -> bool {
-        if !visiting.insert(key) {
-            return false;
+    fn only_hints(&self, key: Program, known: &mut FastHashMap<Program, bool>) -> bool {
+        // A subroutine can be reached through many call paths, so examine each
+        // program at most once. One reached from itself is conservatively kept.
+        if let Some(&result) = known.get(&key) {
+            return result;
         }
+        known.insert(key, false);
         let result = self.programs.get(&key).is_some_and(|p| {
             let mut pos = 0;
             for (&start, edit) in &p.edits {
                 if start < pos
                     || p.data[pos..start].iter().any(|&b| b != 11)
-                    || edit.call.is_some_and(|t| !self.only_hints(t, visiting))
+                    || edit.call.is_some_and(|t| !self.only_hints(t, known))
                 {
                     return false;
                 }
@@ -301,17 +348,16 @@ impl<'s> Recorder<'s> {
             }
             p.data[pos..].iter().all(|&b| b == 11)
         });
-        visiting.remove(&key);
+        known.insert(key, result);
         result
     }
     pub fn remove_hint_calls(&mut self) {
+        let mut known = FastHashMap::default();
         let dead: BTreeSet<_> = self
             .programs
             .keys()
             .copied()
-            .filter(|&p| {
-                !matches!(p, Program::Glyph(_)) && self.only_hints(p, &mut BTreeSet::new())
-            })
+            .filter(|&p| !matches!(p, Program::Glyph(_)) && self.only_hints(p, &mut known))
             .collect();
         for p in self.programs.values_mut() {
             for edit in p.edits.values_mut() {
@@ -339,23 +385,35 @@ impl<'s> Recorder<'s> {
         }
         Ok(result)
     }
-    pub fn fd_dependent(&self, key: Program) -> bool {
-        match key {
-            Program::Local(..) => true,
-            _ => self.programs[&key]
-                .edits
-                .values()
-                .filter_map(|e| e.call)
-                .any(|t| self.fd_dependent(t)),
+    pub fn fd_dependent(&self, key: Program, known: &mut Sharing) -> bool {
+        if matches!(key, Program::Local(..)) {
+            return true;
         }
+        if let Some(&result) = known.fd_dependent.get(&key) {
+            return result;
+        }
+        known.fd_dependent.insert(key, true);
+        let result = self.programs[&key]
+            .edits
+            .values()
+            .filter_map(|e| e.call)
+            .any(|t| self.fd_dependent(t, known));
+        known.fd_dependent.insert(key, result);
+        result
     }
-    pub fn share_global(&self, a: Program, b: Program) -> bool {
-        if self.fd_dependent(a) || self.fd_dependent(b) {
+    pub fn share_global(&self, a: Program, b: Program, known: &mut Sharing) -> bool {
+        if self.fd_dependent(a, known) || self.fd_dependent(b, known) {
             return false;
         }
+        let pair = if a <= b { (a, b) } else { (b, a) };
+        if let Some(&result) = known.share_global.get(&pair) {
+            return result;
+        }
+        known.share_global.insert(pair, false);
         let a = &self.programs[&a];
         let b = &self.programs[&b];
-        a.data == b.data
+        // Both keys name the same global subroutine, once for each Font DICT.
+        let result = std::ptr::eq(a.data, b.data)
             && a.edits.len() == b.edits.len()
             && a.edits.iter().zip(&b.edits).all(|((s, a), (t, b))| {
                 s == t
@@ -363,11 +421,13 @@ impl<'s> Recorder<'s> {
                     && match (a.call, b.call) {
                         (None, None) => true,
                         (Some(a @ Program::Global(_, i)), Some(b @ Program::Global(_, j))) => {
-                            i == j && self.share_global(a, b)
+                            i == j && self.share_global(a, b, known)
                         }
                         _ => false,
                     }
-            })
+            });
+        known.share_global.insert(pair, result);
+        result
     }
     pub fn encode(
         &self,
@@ -406,12 +466,38 @@ pub(super) fn operand_stack<F: CffFlavor>() -> Vec<Value> {
     Vec::with_capacity(F::STACK_LIMIT.min(Cff1::STACK_LIMIT))
 }
 
+/// Operators and operands that one glyph may execute.
+///
+/// Matches HarfBuzz's `HB_CFF_MAX_OPS`.
+const MAX_GLYPH_OPS: usize = 200_000;
+
+/// Minimum operators and operands that the glyphs of a table may execute in
+/// one pass.
+///
+/// Matches HarfBuzz's `HB_BUDGET_SUBSET_CFF`.
+const MAX_PASS_OPS_MIN: usize = 1 << 25;
+
+/// Operators and operands that the glyphs of a table may execute in one pass,
+/// per byte of the table.
+///
+/// A short glyph calling shared nested subroutines can execute up to
+/// [`MAX_GLYPH_OPS`], so total work across glyphs is not bounded by table size.
+/// Matches HarfBuzz's `HB_BUDGET_SUBSET_CFF_PER_BYTE`.
+const MAX_OPS_PER_BYTE: usize = 96;
+
+/// Operators and operands that the glyphs of a table of `table_len` bytes may
+/// execute in one pass, matching HarfBuzz's `CFF::get_subset_budget`.
+pub(super) fn max_ops(table_len: usize) -> usize {
+    table_len
+        .saturating_mul(MAX_OPS_PER_BYTE)
+        .max(MAX_PASS_OPS_MIN)
+}
+
 pub(super) struct Interpreter<'a, 's, F, S, A> {
     source: &'s S,
     actions: &'a mut A,
     fd: usize,
     stack: &'a mut Vec<Value>,
-    transient: Vec<Value>,
     hints: usize,
     initial_ivs: usize,
     ivs: usize,
@@ -421,6 +507,8 @@ pub(super) struct Interpreter<'a, 's, F, S, A> {
     pub width: Option<f64>,
     pub seac: Option<(u8, u8)>,
     remaining: usize,
+    initial_remaining: usize,
+    ops_left: &'a mut usize,
     drop_hints: bool,
     flavor: PhantomData<F>,
 }
@@ -433,18 +521,17 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
         fd: usize,
         drop_hints: bool,
         stack: &'a mut Vec<Value>,
+        ops_left: &'a mut usize,
     ) -> Self {
         debug_assert!(u32::try_from(fd).is_ok());
         stack.clear();
         let initial_ivs = if F::CFF2 { source.initial_ivs(fd) } else { 0 };
+        let limit = (*ops_left).min(MAX_GLYPH_OPS);
         Self {
             source,
             actions,
             fd,
             stack,
-            // Type 2's transient array is rarely used. Allocate its large
-            // symbolic values only when a program executes `put`.
-            transient: Vec::new(),
             hints: 0,
             initial_ivs,
             ivs: initial_ivs,
@@ -453,7 +540,9 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
             width_read: F::CFF2,
             width: None,
             seac: None,
-            remaining: 200_000,
+            remaining: limit,
+            initial_remaining: limit,
+            ops_left,
             drop_hints,
             flavor: PhantomData,
         }
@@ -494,7 +583,10 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
         Ok(())
     }
     pub fn run(&mut self, key: Program, data: &'s [u8]) -> Result<()> {
-        self.execute(key, data, 0).map(|_| ())
+        let result = self.execute(key, data, 0).map(|_| ());
+        *self.ops_left -= self.initial_remaining - self.remaining;
+        self.initial_remaining = self.remaining;
+        result
     }
     fn execute(&mut self, key: Program, data: &'s [u8], depth: usize) -> Result<bool> {
         if depth > 10 {
@@ -612,12 +704,6 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
                         self.actions.hint(key, start, p, &[]);
                     }
                 }
-                0x103..=0x105
-                | 0x109..=0x10c
-                | 0x10e..=0x10f
-                | 0x112
-                | 0x114..=0x118
-                | 0x11a..=0x11e => self.arithmetic(op)?,
                 1
                 | 3
                 | 4
@@ -650,14 +736,16 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
                     if hint && self.drop_hints {
                         self.actions.hint(key, start, p, self.stack);
                     } else if !(F::CFF2 && op == 14) {
-                        self.actions.command(op, self.stack, mask);
+                        self.actions.command(op, self.stack, mask)?;
                     }
                     self.stack.clear();
                     if op == 14 {
                         return Ok(true);
                     }
                 }
-                // Reserved operators are ignored and clear the stack, as by other consumers.
+                // Unsupported and reserved operators (including legacy Type 2
+                // arithmetic, storage, and stack ops) clear the stack, matching
+                // HarfBuzz.
                 _ => self.stack.clear(),
             }
         }
@@ -668,113 +756,6 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
             return Err(Error);
         }
         Ok(false)
-    }
-    // Evaluate Type 2 arithmetic and transient operators. HarfBuzz clears
-    // the stack for these operators.
-    fn arithmetic(&mut self, op: u16) -> Result<()> {
-        // Stack/transient operations may share values. Their producer is no
-        // longer a removable literal, even if the numeric result is unchanged.
-        for value in self.stack.iter_mut().chain(&mut self.transient) {
-            value.origin = None;
-        }
-        let mut a = self.pop()?;
-        if a.blend.is_some() {
-            return Err(Error);
-        }
-        match op {
-            0x109 => a.default = a.default.abs(),
-            0x10e => a.default = -a.default,
-            0x105 => a.default = f64::from(a.default == 0.),
-            0x11a => {
-                if a.default < 0. {
-                    return Err(Error);
-                }
-                a.default = a.default.sqrt();
-            }
-            0x112 => return Ok(()),
-            0x11b => {
-                self.push(a.clone())?;
-            }
-            0x114 => {
-                let idx = usize::try_from(a.int()?).map_err(|_| Error)?;
-                if idx >= TRANSIENT_ARRAY_SIZE {
-                    return Err(Error);
-                }
-                let v = self.pop()?;
-                if self.transient.is_empty() {
-                    self.transient
-                        .resize_with(TRANSIENT_ARRAY_SIZE, Value::default);
-                }
-                self.transient[idx] = v;
-                return Ok(());
-            }
-            0x115 => {
-                let idx = usize::try_from(a.int()?).map_err(|_| Error)?;
-                if idx >= TRANSIENT_ARRAY_SIZE {
-                    return Err(Error);
-                }
-                a = self.transient.get(idx).cloned().unwrap_or_default();
-            }
-            0x11d => {
-                let idx = a.int()?.max(0) as usize;
-                a = self
-                    .stack
-                    .get(
-                        self.stack
-                            .len()
-                            .checked_sub(idx.min(self.stack.len().saturating_sub(1)) + 1)
-                            .ok_or(Error)?,
-                    )
-                    .ok_or(Error)?
-                    .clone();
-            }
-            0x11c => {
-                let b = self.pop()?;
-                self.push(a)?;
-                a = b;
-            }
-            0x11e => {
-                let shift = a.int()?;
-                let n = usize::try_from(self.pop()?.int()?).map_err(|_| Error)?;
-                let start = self.stack.len().checked_sub(n).ok_or(Error)?;
-                if n > 0 {
-                    self.stack[start..].rotate_right(shift.rem_euclid(n as i32) as usize);
-                }
-                return Ok(());
-            }
-            0x116 => {
-                let b = self.pop()?;
-                let v2 = self.pop()?;
-                let v1 = self.pop()?;
-                a = if b.default <= a.default { v1 } else { v2 };
-            }
-            0x117 => {
-                return Err(Error);
-            } // Random-dependent programs cannot be deterministically flattened.
-            _ => {
-                let mut b = self.pop()?;
-                if b.blend.is_some() {
-                    return Err(Error);
-                }
-                b.default = match op {
-                    0x103 => f64::from(b.default != 0. && a.default != 0.),
-                    0x104 => f64::from(b.default != 0. || a.default != 0.),
-                    0x10a => b.default + a.default,
-                    0x10b => b.default - a.default,
-                    0x10c => {
-                        if a.default == 0. {
-                            return Err(Error);
-                        }
-                        b.default / a.default
-                    }
-                    0x10f => f64::from(b.default == a.default),
-                    0x118 => b.default * a.default,
-                    _ => return Err(Error),
-                };
-                a = b;
-            }
-        }
-        self.push(a)
     }
 }
 
@@ -875,7 +856,9 @@ mod tests {
         drop_hints: bool,
     ) -> Result<Interpretation> {
         let mut stack = operand_stack::<Cff1>();
-        let mut interp = Interpreter::<Cff1, _, _>::new(source, actions, 0, drop_hints, &mut stack);
+        let mut ops = usize::MAX;
+        let mut interp =
+            Interpreter::<Cff1, _, _>::new(source, actions, 0, drop_hints, &mut stack, &mut ops);
         interp.run(Program::Glyph(0), data)?;
         Ok(Interpretation {
             width: interp.width,
@@ -884,31 +867,14 @@ mod tests {
     }
 
     #[test]
-    fn repeated_dup_add_has_bounded_state() {
-        let source = Source(vec![]);
-        let mut data = vec![139];
-        for _ in 0..40 {
-            data.extend([12, 27, 12, 10]);
-        }
-        data.extend([149, 1, 139, 139, 21, 14]);
-        let mut rec = Recorder::default();
-        run_cff1(&source, &mut rec, &data, true).unwrap();
-        assert!(rec.needs_flatten);
-        let mut flat = Flattener::default();
-        run_cff1(&source, &mut flat, &data, true).unwrap();
-        assert_eq!(
-            flatten(&flat.commands, None, false, 0).unwrap(),
-            [139, 139, 21, 14]
-        );
-    }
-    #[test]
     fn hint_operands_from_subroutines_are_deleted_there() {
         // The local subroutine pushes the hstem operands for glyph 0, but the
         // rmoveto operands for glyph 1.
         let source = Source(vec![vec![139, 149, 11]]);
         fn record<'s>(source: &'s Source, glyph: &'s [u8], gid: u32) -> Recorder<'s> {
             let mut rec = Recorder::default();
-            Interpreter::<Cff1, _, _>::new(source, &mut rec, 0, true, &mut operand_stack::<Cff1>())
+            let (mut stack, mut ops) = (operand_stack::<Cff1>(), usize::MAX);
+            Interpreter::<Cff1, _, _>::new(source, &mut rec, 0, true, &mut stack, &mut ops)
                 .run(Program::Glyph(gid), glyph)
                 .unwrap();
             rec
@@ -933,6 +899,125 @@ mod tests {
         // Glyph 1 needs the subroutine's literals, which conflicts with the
         // deletions already merged, so it must be flattened instead.
         assert!(!merged.merge(record(&source, &[32, 10, 21, 14], 1)));
+    }
+    #[test]
+    fn merge_and_share_global_compare_program_slices_by_identity() {
+        let a_bytes = vec![11u8; 8];
+        let b_bytes = vec![11u8; 8];
+        assert!(!std::ptr::eq(a_bytes.as_slice(), b_bytes.as_slice()));
+
+        let key = Program::Global(0, 0);
+        let mut first = Recorder::default();
+        first.program(key, &a_bytes);
+        let mut same_slice = Recorder::default();
+        same_slice.program(key, &a_bytes);
+        assert!(first.merge(same_slice));
+
+        let mut other_slice = Recorder::default();
+        other_slice.program(key, &b_bytes);
+        assert!(!first.merge(other_slice));
+
+        let key_fd1 = Program::Global(1, 0);
+        let key_fd2 = Program::Global(2, 0);
+        first.program(key_fd1, &a_bytes);
+        first.program(key_fd2, &b_bytes);
+        let mut known = Sharing::default();
+        assert!(first.share_global(key, key_fd1, &mut known));
+        assert!(!first.share_global(key, key_fd2, &mut known));
+    }
+    #[test]
+    fn repeated_hint_only_calls_are_dropped() {
+        // Subroutine 1 calls subroutine 0 twice and neither draws anything,
+        // while subroutine 2 holds a live rmoveto.
+        let source = Source(vec![
+            vec![11],
+            vec![32, 10, 32, 10, 11],
+            vec![139, 139, 21, 11],
+        ]);
+        let mut rec = Recorder::default();
+        run_cff1(&source, &mut rec, &[33, 10, 33, 10, 34, 10, 14], true).unwrap();
+        assert!(!rec.needs_flatten);
+        rec.remove_hint_calls();
+        let live = Program::Local(0, 2);
+        assert_eq!(
+            rec.closure(&[Program::Glyph(0)]).unwrap(),
+            [Program::Glyph(0), live]
+        );
+        let mut remap = FastHashMap::default();
+        remap.insert(live, 0);
+        assert_eq!(
+            rec.encode(Program::Glyph(0), &remap, 0, &[1]).unwrap(),
+            [32, 10, 14]
+        );
+    }
+    #[test]
+    fn subroutine_graph_walks_are_memoized() {
+        // A 30-level binary call DAG has 2^30 paths: unmemoized walks would
+        // never finish, while memoized walks visit each node or pair once.
+        const DEPTH: u32 = 30;
+        let leaf = [11u8];
+        let caller = [32u8, 29, 32, 29, 11];
+        let mut rec = Recorder::default();
+        for fd in 0..2 {
+            rec.program(Program::Global(fd, 0), &leaf);
+            for level in 1..DEPTH {
+                let key = Program::Global(fd, level);
+                let target = Program::Global(fd, level - 1);
+                rec.program(key, &caller);
+                rec.edit(
+                    key,
+                    0,
+                    Edit {
+                        end: 2,
+                        call: Some(target),
+                    },
+                );
+                rec.edit(
+                    key,
+                    2,
+                    Edit {
+                        end: 4,
+                        call: Some(target),
+                    },
+                );
+            }
+        }
+        let top_a = Program::Global(0, DEPTH - 1);
+        let top_b = Program::Global(1, DEPTH - 1);
+        let mut known = Sharing::default();
+        assert!(rec.fd_dependent(Program::Local(0, 0), &mut known));
+        assert!(known.fd_dependent.is_empty());
+        assert!(!rec.fd_dependent(top_a, &mut known));
+        assert!(rec.share_global(top_a, top_b, &mut known));
+        assert!(rec.share_global(top_b, top_a, &mut known));
+        assert_eq!(known.fd_dependent.len(), 2 * DEPTH as usize);
+        assert_eq!(known.share_global.len(), DEPTH as usize);
+
+        rec.remove_hint_calls();
+        assert!(rec.programs[&top_a]
+            .edits
+            .values()
+            .all(|e| e.call.is_none()));
+    }
+    #[test]
+    fn flattener_bounds_materialized_values() {
+        let source = Source(vec![]);
+        // Two rmoveto commands, each costing 1 op + 2 operands = 3 values.
+        let data = [139, 139, 21, 139, 139, 21, 14];
+        let mut stack = operand_stack::<Cff1>();
+        let mut ops = usize::MAX;
+        let mut flat = Flattener::with_limit(7);
+        assert!(
+            Interpreter::<Cff1, _, _>::new(&source, &mut flat, 0, false, &mut stack, &mut ops)
+                .run(Program::Glyph(0), &data)
+                .is_ok()
+        );
+        let mut flat = Flattener::with_limit(5);
+        assert!(
+            Interpreter::<Cff1, _, _>::new(&source, &mut flat, 0, false, &mut stack, &mut ops)
+                .run(Program::Glyph(0), &data)
+                .is_err()
+        );
     }
     #[test]
     fn hints_with_local_literals_remain_subroutinized() {
@@ -962,7 +1047,8 @@ mod tests {
         let source = Source(vec![]);
         let mut flat = Flattener::default();
         let data = [139, 149, 140, 141, 141, 16, 21];
-        Interpreter::<Cff2, _, _>::new(&source, &mut flat, 0, false, &mut operand_stack::<Cff2>())
+        let (mut stack, mut ops) = (operand_stack::<Cff2>(), usize::MAX);
+        Interpreter::<Cff2, _, _>::new(&source, &mut flat, 0, false, &mut stack, &mut ops)
             .run(Program::Glyph(0), &data)
             .unwrap();
         assert_eq!(flatten(&flat.commands, None, true, 0).unwrap(), data);
@@ -975,8 +1061,9 @@ mod tests {
             let mut data = prefix.to_vec();
             data.extend([139, 149, 140, 141, 141, 16, 21]);
             let mut stack = operand_stack::<Cff2>();
+            let mut ops = usize::MAX;
             let mut interp =
-                Interpreter::<Cff2, _, _>::new(&source, &mut flat, 2, false, &mut stack);
+                Interpreter::<Cff2, _, _>::new(&source, &mut flat, 2, false, &mut stack, &mut ops);
             interp.run(Program::Glyph(0), &data).unwrap();
             let initial_ivs = interp.initial_variation_index();
             assert_eq!(initial_ivs, 2);
@@ -1038,14 +1125,20 @@ mod tests {
         let mut stack = operand_stack::<Cff1>();
         let buffer = stack.as_ptr();
         let mut actions = ();
+        let mut ops = usize::MAX;
         // Leave one live operand when callsubr fails, so reuse must clear it.
-        assert!(
-            Interpreter::<Cff1, _, _>::new(&source, &mut actions, 0, false, &mut stack)
-                .run(Program::Glyph(0), &[140, 139, 10])
-                .is_err()
-        );
+        assert!(Interpreter::<Cff1, _, _>::new(
+            &source,
+            &mut actions,
+            0,
+            false,
+            &mut stack,
+            &mut ops
+        )
+        .run(Program::Glyph(0), &[140, 139, 10])
+        .is_err());
         let mut interp =
-            Interpreter::<Cff1, _, _>::new(&source, &mut actions, 0, false, &mut stack);
+            Interpreter::<Cff1, _, _>::new(&source, &mut actions, 0, false, &mut stack, &mut ops);
         interp
             .run(Program::Glyph(1), &[139, 139, 204, 205, 14])
             .unwrap();
@@ -1063,22 +1156,36 @@ mod tests {
     }
 
     #[test]
-    fn transient_array_is_allocated_only_by_put() {
+    fn interpreters_share_the_operations_of_a_pass() {
+        // The subroutine executes 3001 operators and operands, and a glyph's
+        // call of it two more.
+        let source = Source(vec![[[139, 139, 21].repeat(1000), vec![11]].concat()]);
+        let mut stack = operand_stack::<Cff2>();
+        let mut ops = 2 * 3003;
+        let mut run = |glyph| {
+            Interpreter::<Cff2, _, _>::new(&source, &mut (), 0, false, &mut stack, &mut ops)
+                .run(Program::Glyph(glyph), &[32, 10])
+        };
+        assert!(run(0).is_ok());
+        assert!(run(1).is_ok());
+        assert!(run(2).is_err());
+        assert_eq!(ops, 0);
+    }
+
+    #[test]
+    fn unsupported_arithmetic_and_stack_ops_clear_stack() {
         let source = Source(vec![]);
-        let mut actions = ();
-        let mut stack = operand_stack::<Cff1>();
-        let mut interp =
-            Interpreter::<Cff1, _, _>::new(&source, &mut actions, 0, false, &mut stack);
-        assert!(interp.transient.is_empty());
-
-        interp.push(Value::default()).unwrap();
-        interp.arithmetic(0x115).unwrap();
-        assert!(interp.transient.is_empty());
-        assert_eq!(interp.pop().unwrap().default, 0.0);
-
-        interp.push(Value::default()).unwrap();
-        interp.push(Value::default()).unwrap();
-        interp.arithmetic(0x114).unwrap();
-        assert_eq!(interp.transient.len(), 32);
+        // Legacy Type 2 arithmetic, storage, and stack ops (e.g. add, put,
+        // index, roll) clear the stack without evaluating them, matching
+        // HarfBuzz.
+        for op in [10u8, 20, 27, 29, 30] {
+            let data = [139, 149, 12, op, 139, 139, 21, 14];
+            let mut flat = Flattener::default();
+            run_cff1(&source, &mut flat, &data, false).unwrap();
+            assert_eq!(
+                flatten(&flat.commands, None, false, 0).unwrap(),
+                [139, 139, 21, 14]
+            );
+        }
     }
 }

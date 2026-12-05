@@ -380,8 +380,9 @@ pub struct Plan {
     /// The tables with a walk that ran out of its [`layout::OpsBudget`], which
     /// fail to subset: layout tables, COLR, and cmap and DMAP for their UVS
     /// tables. Also GDEF, COLR and BASE when their variation store has a
-    /// subtable that can't be read, and glyf when the retained glyphs exceed
-    /// [`MAX_GLYF_BYTES_FACTOR`].
+    /// subtable that can't be read, glyf when the retained glyphs exceed
+    /// [`MAX_GLYF_BYTES_FACTOR`], and CFF when seac closure exceeds its byte
+    /// or charstring operation budget.
     layout_ops_exceeded: IntSet<Tag>,
 
     //active old->new feature index map after removing redundant langsys and prune_features
@@ -854,18 +855,21 @@ impl Plan {
             if bytes_budget < 0 {
                 self.layout_ops_exceeded.insert(Glyf::TAG);
             }
-            remove_invalid_gids(&mut self.glyphset, self.font_num_glyphs);
         } else {
             self.glyphset = self.glyphset_colred.clone();
-            // seac components cannot add anything when every valid glyph is
-            // already retained.
-            if !self.drop_tables.contains(Cff::TAG)
-                && self.glyphset.len() != self.font_num_glyphs as u64
-            {
-                cff::closure(font, &mut self.glyphset);
-                remove_invalid_gids(&mut self.glyphset, self.font_num_glyphs);
+        }
+        // seac components cannot add anything when every valid glyph is
+        // already retained.
+        if !self.drop_tables.contains(Cff::TAG)
+            && self.glyphset.len() != self.font_num_glyphs as u64
+        {
+            if let Some(data) = font.data_for_tag(Cff::TAG) {
+                if !cff::closure(data.as_bytes(), &mut self.glyphset) {
+                    self.layout_ops_exceeded.insert(Cff::TAG);
+                }
             }
         }
+        remove_invalid_gids(&mut self.glyphset, self.font_num_glyphs);
 
         self.nameid_closure(font);
         self.collect_layout_var_indices(font);
