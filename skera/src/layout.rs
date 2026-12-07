@@ -39,8 +39,7 @@ use read_fonts::{
             DeviceOrVariationIndex, Feature, FeatureList, FeatureParams, FeatureRecord,
             FeatureTableSubstitution, FeatureTableSubstitutionRecord, FeatureVariationRecord,
             FeatureVariations, Intersect, LangSys, LangSysRecord, LookupList, LookupList2,
-            RangeRecord, Script, ScriptList, ScriptRecord, SizeParams, StylisticSetParams,
-            VariationIndex,
+            RangeRecord, Script, ScriptList, ScriptRecord, VariationIndex,
         },
         variations::NO_VARIATION_INDEX,
     },
@@ -188,72 +187,123 @@ impl OpsWalk<'_> {
     }
 }
 
-impl NameIdClosure for StylisticSetParams<'_> {
-    fn collect_name_ids(&self, plan: &mut Plan) {
-        plan.name_ids.insert(self.ui_name_id());
-    }
-}
-
-impl NameIdClosure for SizeParams<'_> {
-    fn collect_name_ids(&self, plan: &mut Plan) {
-        plan.name_ids.insert(NameId::new(self.name_entry()));
-    }
-}
-
 // ref: <https://github.com/harfbuzz/harfbuzz/blob/a69b43c1fd86f43d66f6d84e087d79a5b1e0cf04/src/hb-ot-layout-common.hh#L663-L674>
+fn collect_character_variant_name_ids(
+    params: &CharacterVariantParams<'_>,
+    name_ids: &mut IntSet<NameId>,
+) {
+    // A zero name ID means there is no such name.
+    for name_id in [
+        params.feat_ui_label_name_id(),
+        params.feat_ui_tooltip_text_name_id(),
+        params.sample_text_name_id(),
+    ] {
+        if name_id != NameId::COPYRIGHT_NOTICE {
+            name_ids.insert(name_id);
+        }
+    }
+
+    let first_name_id = params.first_param_ui_label_name_id();
+    let num_named_params = params.num_named_parameters();
+    if first_name_id == NameId::COPYRIGHT_NOTICE
+        || num_named_params == 0
+        || num_named_params >= 0x7FFF
+    {
+        return;
+    }
+
+    // Name IDs past 0xFFFF don't exist, so clamp the range rather than let it
+    // wrap around.
+    let last_name_id =
+        (first_name_id.to_u16() as u32 + num_named_params as u32 - 1).min(u16::MAX as u32) as u16;
+    name_ids.insert_range(first_name_id..=NameId::new(last_name_id));
+}
+
 impl NameIdClosure for CharacterVariantParams<'_> {
     fn collect_name_ids(&self, plan: &mut Plan) {
-        // A zero name ID means there is no such name.
-        for name_id in [
-            self.feat_ui_label_name_id(),
-            self.feat_ui_tooltip_text_name_id(),
-            self.sample_text_name_id(),
-        ] {
-            if name_id != NameId::COPYRIGHT_NOTICE {
-                plan.name_ids.insert(name_id);
+        collect_character_variant_name_ids(self, &mut plan.name_ids);
+    }
+}
+
+fn collect_feature_name_ids(
+    feature: &Feature,
+    table_head: usize,
+    visited_params: &mut IntSet<u32>,
+    name_ids: &mut IntSet<NameId>,
+) {
+    let Some(Ok(feature_params)) = feature.feature_params() else {
+        return;
+    };
+    match feature_params {
+        FeatureParams::StylisticSet(table) => {
+            name_ids.insert(table.ui_name_id());
+        }
+        FeatureParams::Size(table) => {
+            name_ids.insert(NameId::new(table.name_entry()));
+        }
+        // An alternate or shared feature counts for as little as its 4 bytes,
+        // but its CharacterVariantParams may name a range of up to 32766 IDs.
+        // Adding that range on every visit is far more work than the walk
+        // counts, so add it once per params table offset. The params are told
+        // apart by where they are, not by the feature that leads to them: any
+        // cvXX feature may share them, while ssXX/size interpretations of the
+        // same bytes are still collected above.
+        FeatureParams::CharacterVariant(params) => {
+            let params_head = params.offset_data().as_bytes().as_ptr() as usize;
+            if params_head
+                .checked_sub(table_head)
+                .and_then(|off| u32::try_from(off).ok())
+                .is_none_or(|off| visited_params.insert(off))
+            {
+                collect_character_variant_name_ids(&params, name_ids);
             }
         }
-
-        let first_name_id = self.first_param_ui_label_name_id();
-        let num_named_params = self.num_named_parameters();
-        if first_name_id == NameId::COPYRIGHT_NOTICE
-            || num_named_params == 0
-            || num_named_params >= 0x7FFF
-        {
-            return;
-        }
-
-        // Name IDs past 0xFFFF don't exist, so clamp the range rather than let it
-        // wrap around.
-        let last_name_id = (first_name_id.to_u16() as u32 + num_named_params as u32 - 1)
-            .min(u16::MAX as u32) as u16;
-        plan.name_ids
-            .insert_range(first_name_id..=NameId::new(last_name_id));
     }
 }
 
-impl NameIdClosure for Feature<'_> {
-    fn collect_name_ids(&self, plan: &mut Plan) {
-        let Some(Ok(feature_params)) = self.feature_params() else {
-            return;
-        };
-        match feature_params {
-            FeatureParams::StylisticSet(table) => table.collect_name_ids(plan),
-            FeatureParams::Size(table) => table.collect_name_ids(plan),
-            FeatureParams::CharacterVariant(table) => table.collect_name_ids(plan),
-        }
-    }
-}
-
-/// Whether the feature at `feature_index` of the GSUB or GPOS table with
-/// `table_tag` is retained.
-fn is_retained_feature(plan: &Plan, table_tag: Tag, feature_index: u16) -> bool {
+/// Collect the name IDs referenced by the FeatureParams of retained features in
+/// a GSUB or GPOS table's FeatureList and FeatureVariations.
+pub(crate) fn collect_layout_name_ids(
+    table_data: FontData,
+    feature_list: &FeatureList,
+    feature_variations: Option<FeatureVariations>,
+    table_tag: Tag,
+    plan: &mut Plan,
+) {
     let feature_index_map = if table_tag == Gsub::TAG {
         &plan.gsub_features
     } else {
         &plan.gpos_features
     };
-    feature_index_map.contains_key(&feature_index)
+    let name_ids = &mut plan.name_ids;
+    let table_head = table_data.as_bytes().as_ptr() as usize;
+    let mut visited_params = IntSet::<u32>::empty();
+    let feature_records = feature_list.feature_records();
+    let feature_count = feature_list.feature_count();
+
+    for (feature_record, i) in feature_records.iter().zip(0..feature_count) {
+        if !feature_index_map.contains_key(&i) {
+            continue;
+        }
+        let Ok(feature) = feature_record.feature(feature_list.offset_data()) else {
+            continue;
+        };
+        collect_feature_name_ids(&feature, table_head, &mut visited_params, name_ids);
+    }
+
+    if let Some(feature_variations) = feature_variations {
+        let mut budget = OpsBudget::new(table_data);
+        collect_feature_variations_name_ids(
+            &feature_variations,
+            feature_records,
+            feature_index_map,
+            table_head,
+            &mut visited_params,
+            name_ids,
+            &mut budget,
+        );
+        budget.record(table_tag, plan);
+    }
 }
 
 /// Collect the name IDs referenced by the FeatureParams of the alternate
@@ -262,11 +312,13 @@ fn is_retained_feature(plan: &Plan, table_tag: Tag, feature_index: u16) -> bool 
 /// `feature_records` are the FeatureRecords of the table's FeatureList.
 // ref: <https://github.com/harfbuzz/harfbuzz/blob/a69b43c1fd86f43d66f6d84e087d79a5b1e0cf04/src/hb-ot-layout-common.hh#L6046-L6058>
 // ref: <https://github.com/harfbuzz/harfbuzz/blob/a69b43c1fd86f43d66f6d84e087d79a5b1e0cf04/src/hb-ot-layout-common.hh#L5456-L5464>
-pub(crate) fn collect_feature_variations_name_ids(
+fn collect_feature_variations_name_ids(
     feature_variations: &FeatureVariations,
     feature_records: &[FeatureRecord],
-    table_tag: Tag,
-    plan: &mut Plan,
+    feature_index_map: &FastHashMap<u16, u16>,
+    table_head: usize,
+    visited_params: &mut IntSet<u32>,
+    name_ids: &mut IntSet<NameId>,
     budget: &mut OpsBudget,
 ) {
     let font_data = feature_variations.offset_data();
@@ -282,7 +334,7 @@ pub(crate) fn collect_feature_variations_name_ids(
         for rec in subs.substitutions() {
             let feature_index = rec.feature_index();
             if rec.alternate_feature_offset().is_null()
-                || !is_retained_feature(plan, table_tag, feature_index)
+                || !feature_index_map.contains_key(&feature_index)
             {
                 continue;
             }
@@ -297,7 +349,7 @@ pub(crate) fn collect_feature_variations_name_ids(
                 if !ops.visit(&alternate) {
                     return;
                 }
-                alternate.collect_name_ids(plan);
+                collect_feature_name_ids(&alternate, table_head, visited_params, name_ids);
             }
         }
     }
@@ -2882,6 +2934,51 @@ mod test {
         let variable =
             collect_variable_feature_indices(&table, &mut OpsBudget::new(table.offset_data()));
         assert!(variable.contains(0) && variable.contains(u16::MAX));
+    }
+
+    #[test]
+    fn feature_variations_name_ids_of_shared_params() {
+        let feature_list = BeBuffer::new()
+            .push(4_u16)
+            .extend(*b"cv01\0\0cv02\0\0cv03\0\0ss01\0\0")
+            .to_vec();
+        let feature_list = FeatureList::read(FontData::new(&feature_list)).unwrap();
+        // Two FeatureVariationRecords share one FeatureTableSubstitution. The
+        // alternates of cv01 (listed twice) and cv02 are different Features
+        // that share one FeatureParams table, cv03 has its own, and ss01
+        // shares the alternate of cv02.
+        let bytes = BeBuffer::new()
+            .extend([1_u16, 0])
+            .extend([2_u32, 0, 24, 0, 24])
+            .extend([1_u16, 0, 5])
+            .extend([0_u16, 0, 36, 0, 0, 36, 1, 0, 40, 2, 0, 44, 3, 0, 40])
+            // the alternate Features, without lookups, and their FeatureParams
+            .extend([12_u16, 0, 8, 0, 18, 0])
+            .extend(character_variant_params([0, 257, 0], 2, 300))
+            .extend(character_variant_params([256, 0, 0], 1, 400))
+            .to_vec();
+        let table = FeatureVariations::read(FontData::new(&bytes)).unwrap();
+
+        let mut plan = Plan::default();
+        plan.gsub_features.extend((0..4).map(|i| (i, i)));
+        let mut budget = OpsBudget::new(table.offset_data());
+        let mut visited_params = IntSet::empty();
+        collect_feature_variations_name_ids(
+            &table,
+            feature_list.feature_records(),
+            &plan.gsub_features,
+            table.offset_data().as_bytes().as_ptr() as usize,
+            &mut visited_params,
+            &mut plan.name_ids,
+            &mut budget,
+        );
+        assert!(!budget.exceeded);
+        assert_eq!(visited_params.len(), 2);
+        // Each params table is collected, however often it is reached. The
+        // shared one is also read as the StylisticSetParams of ss01, whose UI
+        // name ID is the zero that cvXX has for its label.
+        let name_ids = plan.name_ids.iter().map(|id| id.to_u16());
+        assert!(name_ids.eq([0, 256, 257, 300, 301, 400]));
     }
 
     // A FeatureList whose `count` liga records all point at one Feature that

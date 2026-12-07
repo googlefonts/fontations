@@ -43,9 +43,9 @@ use crate::repack::resolve_overflows;
 use gdef::CollectUsedMarkSets;
 use inc_bimap::IncBiMap;
 use layout::{
-    collect_feature_variations_name_ids, collect_features_with_retained_subs,
-    collect_variable_feature_indices, find_duplicate_features, prune_features,
-    remap_feature_indices, OpsWalk, PruneLangSysContext, SubsetLayoutContext,
+    collect_features_with_retained_subs, collect_layout_name_ids, collect_variable_feature_indices,
+    find_duplicate_features, prune_features, remap_feature_indices, OpsWalk, PruneLangSysContext,
+    SubsetLayoutContext,
 };
 pub use parsing_util::{
     parse_glyph_map, parse_name_ids, parse_name_languages, parse_tag_list, parse_unicodes,
@@ -781,14 +781,22 @@ impl Plan {
         }
     }
 
-    /// Counts what the glyph closure and the subsetter read of the UVS tables of
-    /// `cmap`, the `table_tag` table, and records in the plan if that is more than
-    /// its budget allows: the table then fails to subset.
-    fn uvs_ops_within_budget(&mut self, cmap: &Cmap, table_tag: Tag) -> bool {
-        let mut budget = layout::OpsBudget::new(cmap.offset_data());
-        let within_budget = crate::cmap::count_uvs_ops(cmap, &self.unicodes, &mut budget.walk());
-        budget.record(table_tag, self);
-        within_budget
+    /// Checks that the UVS tables of `cmap`, the `table_tag` table, stay within
+    /// its ops budget and closes its UVS glyphs; records `table_tag` in
+    /// `layout_ops_exceeded` if either runs out of budget so the table fails
+    /// to subset.
+    fn closure_cmap_glyphs(&mut self, cmap: &Cmap, table_tag: Tag) {
+        let mut walk = OpsWalk::new(cmap.offset_data());
+        if !crate::cmap::count_uvs_ops(cmap, &self.unicodes, &mut walk) {
+            self.layout_ops_exceeded.insert(table_tag);
+            return;
+        }
+        if cmap
+            .closure_glyphs(&self.unicodes, &mut self.glyphset_gsub)
+            .is_err()
+        {
+            self.layout_ops_exceeded.insert(table_tag);
+        }
     }
 
     fn populate_gids_to_retain(&mut self, font: &FontRef) {
@@ -797,16 +805,11 @@ impl Plan {
 
         //glyph closure for cmap
         if let Ok(cmap) = font.cmap() {
-            if self.uvs_ops_within_budget(&cmap, Cmap::TAG) {
-                cmap.closure_glyphs(&self.unicodes, &mut self.glyphset_gsub);
-            }
+            self.closure_cmap_glyphs(&cmap, Cmap::TAG);
         }
         if let Ok(dmap) = font.dmap() {
             // Keep cmap variants too: a zero DMAP variant falls back to cmap.
-            let dmap = dmap.as_cmap();
-            if self.uvs_ops_within_budget(&dmap, Dmap::TAG) {
-                dmap.closure_glyphs(&self.unicodes, &mut self.glyphset_gsub);
-            }
+            self.closure_cmap_glyphs(&dmap.as_cmap(), Dmap::TAG);
         }
 
         // Preserve MATH-to-GSUB dependencies before layout closure.

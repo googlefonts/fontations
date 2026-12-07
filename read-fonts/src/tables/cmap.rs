@@ -3,7 +3,10 @@
 include!("../../generated/generated_cmap.rs");
 
 #[cfg(feature = "std")]
-use crate::collections::IntSet;
+use crate::{
+    collections::IntSet,
+    limits::{max_ops, MAX_OPS_EXCEEDED},
+};
 use crate::{FontRef, TableProvider};
 use std::ops::{Range, RangeInclusive};
 
@@ -149,10 +152,19 @@ impl<'a> Cmap<'a> {
     }
 
     #[cfg(feature = "std")]
-    pub fn closure_glyphs(&self, unicodes: &IntSet<u32>, glyph_set: &mut IntSet<GlyphId>) {
+    pub fn closure_glyphs(
+        &self,
+        unicodes: &IntSet<u32>,
+        glyph_set: &mut IntSet<GlyphId>,
+    ) -> Result<(), ReadError> {
         if let Some((_, subtable)) = self.uvs_subtable() {
-            subtable.closure_glyphs(unicodes, glyph_set);
+            subtable.closure_glyphs_with_budget(
+                unicodes,
+                glyph_set,
+                max_ops(self.offset_data().len()),
+            )?;
         }
+        Ok(())
     }
 }
 
@@ -917,8 +929,12 @@ impl<'a> Cmap14<'a> {
 
     /// Adds the glyphs that variation sequences of `unicodes` map to.
     #[cfg(feature = "std")]
-    pub fn closure_glyphs(&self, unicodes: &IntSet<u32>, glyph_set: &mut IntSet<GlyphId>) {
-        UvsSubtable::from(self.clone()).closure_glyphs(unicodes, glyph_set);
+    pub fn closure_glyphs(
+        &self,
+        unicodes: &IntSet<u32>,
+        glyph_set: &mut IntSet<GlyphId>,
+    ) -> Result<(), ReadError> {
+        UvsSubtable::from(self.clone()).closure_glyphs(unicodes, glyph_set)
     }
 }
 
@@ -950,8 +966,12 @@ impl<'a> Cmap15<'a> {
 
     /// Adds the glyphs that variation sequences of `unicodes` map to.
     #[cfg(feature = "std")]
-    pub fn closure_glyphs(&self, unicodes: &IntSet<u32>, glyph_set: &mut IntSet<GlyphId>) {
-        UvsSubtable::from(self.clone()).closure_glyphs(unicodes, glyph_set);
+    pub fn closure_glyphs(
+        &self,
+        unicodes: &IntSet<u32>,
+        glyph_set: &mut IntSet<GlyphId>,
+    ) -> Result<(), ReadError> {
+        UvsSubtable::from(self.clone()).closure_glyphs(unicodes, glyph_set)
     }
 }
 
@@ -1061,12 +1081,31 @@ impl<'a> UvsSubtable<'a> {
     }
 
     #[cfg(feature = "std")]
-    pub fn closure_glyphs(&self, unicodes: &IntSet<u32>, glyph_set: &mut IntSet<GlyphId>) {
+    pub fn closure_glyphs(
+        &self,
+        unicodes: &IntSet<u32>,
+        glyph_set: &mut IntSet<GlyphId>,
+    ) -> Result<(), ReadError> {
+        self.closure_glyphs_with_budget(unicodes, glyph_set, max_ops(self.data.len()))
+    }
+
+    #[cfg(feature = "std")]
+    fn closure_glyphs_with_budget(
+        &self,
+        unicodes: &IntSet<u32>,
+        glyph_set: &mut IntSet<GlyphId>,
+        mut ops_left: usize,
+    ) -> Result<(), ReadError> {
         for selector in self.selectors {
             if !unicodes.contains(selector.var_selector().to_u32()) {
                 continue;
             }
             if let Some(mappings) = self.non_default_uvs(selector) {
+                let cost = mappings.mappings.len().saturating_add(4);
+                if cost > ops_left {
+                    return Err(MAX_OPS_EXCEEDED);
+                }
+                ops_left -= cost;
                 glyph_set.extend(
                     mappings
                         .filter(|(codepoint, _)| unicodes.contains(*codepoint))
@@ -1074,6 +1113,7 @@ impl<'a> UvsSubtable<'a> {
                 );
             }
         }
+        Ok(())
     }
 
     /// The non-default mappings of a selector record, if present and readable.
@@ -1449,7 +1489,7 @@ mod tests {
             {
                 let unicodes = [65, 0xe0100].into_iter().collect();
                 let mut glyphs = IntSet::empty();
-                cmap.closure_glyphs(&unicodes, &mut glyphs);
+                cmap.closure_glyphs(&unicodes, &mut glyphs).unwrap();
                 assert_eq!(glyphs.iter().collect::<Vec<_>>(), vec![GlyphId::new(70000)]);
             }
         }
@@ -1545,7 +1585,7 @@ mod tests {
 
         let mut glyph_set = IntSet::empty();
         glyph_set.insert(GlyphId::new(18));
-        cmap.closure_glyphs(&unicodes, &mut glyph_set);
+        cmap.closure_glyphs(&unicodes, &mut glyph_set).unwrap();
 
         assert_eq!(glyph_set.len(), 2);
         assert!(glyph_set.contains(GlyphId::new(18)));
@@ -2355,5 +2395,50 @@ mod tests {
         let cmap = font.cmap().unwrap();
         let (index, _) = cmap.uvs_subtable().unwrap();
         assert_eq!(index, 0);
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn uvs_closure_respects_ops_budget() {
+        // Build a format 14 subtable where `num_records` records share one
+        // non-default UVS table of `num_mappings` entries (5 bytes each).
+        let build = |num_records: u32, num_mappings: u32| {
+            let table_off = 10 + 11 * num_records;
+            let mut buf = BeBuffer::new().push(14u16).push(0u32).push(num_records);
+            for i in 0..num_records {
+                buf = buf
+                    .push(Uint24::new(0xE0100 + i))
+                    .push(0u32)
+                    .push(table_off);
+            }
+            buf = buf.push(num_mappings);
+            for i in 0..num_mappings {
+                buf = buf.push(Uint24::new(0x41 + i)).push((i as u16) + 1);
+            }
+            let mut bytes = buf.to_vec();
+            let len = bytes.len() as u32;
+            bytes[2..6].copy_from_slice(&len.to_be_bytes());
+            bytes
+        };
+
+        // 2 records sharing 200 mappings (~2 KB total < 16384 min budget): ok.
+        let small = build(2, 200);
+        let subtable = UvsSubtable::from(Cmap14::read(FontData::new(&small)).unwrap());
+        let unicodes = IntSet::from([0xE0100, 0xE0101, 0x41]);
+        let mut glyphs = IntSet::empty();
+        assert!(subtable.closure_glyphs(&unicodes, &mut glyphs).is_ok());
+        assert_eq!(glyphs, IntSet::from([GlyphId::new(1)]));
+
+        // 200 records sharing 200 mappings (~3.2 KB subtable, budget 205 KB,
+        // 200 * 1004 = 200,800 bytes — use 300 records to exceed 64 * len).
+        let over = build(300, 200);
+        let subtable = UvsSubtable::from(Cmap14::read(FontData::new(&over)).unwrap());
+        let mut unicodes = IntSet::from_iter(0xE0100..0xE0100 + 300);
+        unicodes.insert(0x41);
+        let mut glyphs = IntSet::empty();
+        assert_eq!(
+            subtable.closure_glyphs(&unicodes, &mut glyphs),
+            Err(MAX_OPS_EXCEEDED)
+        );
     }
 }
