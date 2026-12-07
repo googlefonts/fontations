@@ -15,7 +15,6 @@ use read_fonts::{
     ps::{cff::index::Index, PredefinedEncoding},
     types::GlyphId,
 };
-use std::collections::BTreeMap;
 
 fn gid_list(plan: &Plan) -> Vec<usize> {
     (0..plan.num_output_glyphs)
@@ -263,7 +262,7 @@ pub(super) fn programs<F: CffFlavor>(source: &Source, plan: &Plan) -> Result<Pro
                 .min(MAX_INITIAL_PROGRAM_CAPACITY),
         )
     });
-    let mut widths = BTreeMap::new();
+    let mut widths = FastHashMap::default();
     let mut roots = Vec::new();
     let mut chars = vec![F::empty_glyph(); plan.num_output_glyphs];
     let mut stack = operand_stack::<F>();
@@ -320,7 +319,7 @@ pub(super) fn programs<F: CffFlavor>(source: &Source, plan: &Plan) -> Result<Pro
         let mut used = rec.closure(&roots)?;
         used.sort_unstable_by_key(|program| remap_order(*program));
         let mut remap = FastHashMap::default();
-        let mut shared_globals: BTreeMap<u32, Vec<Program>> = BTreeMap::new();
+        let mut shared_globals: FastHashMap<u32, Vec<Program>> = FastHashMap::default();
         for key in &used {
             match *key {
                 Program::Global(_, index) => {
@@ -413,7 +412,7 @@ fn sid_args(op: u16) -> usize {
 }
 fn map_sids<'a>(
     entries: &[Entry<'a>],
-    map: &mut BTreeMap<usize, usize>,
+    map: &mut FastHashMap<usize, usize>,
     strings: &mut Vec<Vec<u8>>,
     source: &Source,
 ) -> Result<Vec<Entry<'a>>> {
@@ -439,7 +438,7 @@ fn map_sids<'a>(
 }
 fn remap_sid(
     sid: usize,
-    map: &mut BTreeMap<usize, usize>,
+    map: &mut FastHashMap<usize, usize>,
     strings: &mut Vec<Vec<u8>>,
     source: &Source,
 ) -> Result<usize> {
@@ -498,7 +497,7 @@ fn encoding(source: &Source, old_gids: &[usize], codes: &[usize]) -> Result<Opti
         return Ok(None);
     }
     let enc = source.font.encoding().ok_or(Error)?;
-    let mut by_gid: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+    let mut by_gid: FastHashMap<usize, Vec<u8>> = FastHashMap::default();
     for code in 0..=255 {
         if let Some(gid) = enc.map(code) {
             by_gid.entry(gid.to_u32() as usize).or_default().push(code);
@@ -595,20 +594,27 @@ pub(super) fn assemble<F: CffFlavor>(
         .subset_flags
         .contains(SubsetFlags::SUBSET_FLAGS_NO_HINTING);
     let old_gids = gid_list(plan);
-    let mut fd_map = BTreeMap::new();
     let old_fds = old_gids
         .iter()
         .map(|&g| source.fd(GlyphId::new(g as u32)))
         .collect::<Result<Vec<_>>>()?;
+    let mut retained_fds = IntSet::empty();
     for &fd in &old_fds {
-        fd_map.insert(fd, 0);
+        retained_fds.insert(u32::try_from(fd).map_err(|_| Error)?);
     }
-    for (new, (_, idx)) in fd_map.iter_mut().enumerate() {
-        *idx = new;
-    }
+    let mut fd_map = FastHashMap::with_capacity_and_hasher(
+        retained_fds.len() as usize,
+        foldhash::fast::FixedState::default(),
+    );
+    fd_map.extend(
+        retained_fds
+            .iter()
+            .enumerate()
+            .map(|(new, old)| (old as usize, new)),
+    );
     let fds: Vec<_> = old_fds.iter().map(|fd| fd_map[fd]).collect();
     let mut strings = Vec::new();
-    let mut sid_map = BTreeMap::new();
+    let mut sid_map = FastHashMap::default();
     let mut codes = vec![0];
     if !F::CFF2 {
         let cs = source.font.charset().ok_or(Error)?;
@@ -629,9 +635,16 @@ pub(super) fn assemble<F: CffFlavor>(
     } else {
         map_sids(&source.top, &mut sid_map, &mut strings, source)?
     };
-    let font_dicts = fd_map
-        .keys()
-        .map(|&fd| map_sids(&source.fds[fd].entries, &mut sid_map, &mut strings, source))
+    let font_dicts = retained_fds
+        .iter()
+        .map(|fd| {
+            map_sids(
+                &source.fds[fd as usize].entries,
+                &mut sid_map,
+                &mut strings,
+                source,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     let name_index = encoding::IndexLayout::new(&source.names, false)?;
     let string_index = encoding::IndexLayout::new(&strings, false)?;
@@ -653,7 +666,8 @@ pub(super) fn assemble<F: CffFlavor>(
     };
     let mut privates = Vec::new();
     let mut private_sizes = Vec::new();
-    for &fd in fd_map.keys() {
+    for fd in retained_fds.iter() {
+        let fd = fd as usize;
         let entries: Vec<_> = source.fds[fd]
             .private
             .iter()
@@ -715,7 +729,7 @@ pub(super) fn assemble<F: CffFlavor>(
             .ok_or(Error)?;
         let fdarray_pos = pos;
         let mut fdarray = Vec::new();
-        for ((_, &new), entries) in fd_map.iter().zip(&font_dicts) {
+        for (new, entries) in font_dicts.iter().enumerate() {
             fdarray.push(rewrite(
                 entries,
                 &[(

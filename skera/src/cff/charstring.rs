@@ -10,8 +10,9 @@ use super::{
     source::{Cff1, CffFlavor, CharStringSource},
     Error, Result,
 };
-use crate::FastHashMap;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::{FastHashMap, FastHashSet};
+use read_fonts::collections::IntSet;
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::ops::Range;
 
@@ -128,7 +129,7 @@ struct RecordedProgram<'s> {
     id: usize,
     data: &'s [u8],
     edits: BTreeMap<usize, Edit>,
-    masks: BTreeMap<usize, usize>,
+    masks: FastHashMap<usize, usize>,
 }
 impl PartialEq for RecordedProgram<'_> {
     fn eq(&self, other: &Self) -> bool {
@@ -150,7 +151,7 @@ impl<'s> CharStringActions<'s> for Recorder<'s> {
             id,
             data,
             edits: BTreeMap::new(),
-            masks: BTreeMap::new(),
+            masks: FastHashMap::default(),
         });
     }
     fn call(
@@ -284,11 +285,17 @@ impl<'s> Recorder<'s> {
             edits.insert(start, edit);
         }
     }
-    fn only_hints(&self, key: Program, visiting: &mut BTreeSet<Program>) -> bool {
-        if !visiting.insert(key) {
+    fn only_hints(&self, key: Program, visiting: &mut IntSet<u32>) -> bool {
+        let Some(p) = self.programs.get(&key) else {
+            return false;
+        };
+        let Ok(id) = u32::try_from(p.id) else {
+            return false;
+        };
+        if !visiting.insert(id) {
             return false;
         }
-        let result = self.programs.get(&key).is_some_and(|p| {
+        let result = (|| {
             let mut pos = 0;
             for (&start, edit) in &p.edits {
                 if start < pos
@@ -300,18 +307,17 @@ impl<'s> Recorder<'s> {
                 pos = edit.end;
             }
             p.data[pos..].iter().all(|&b| b == 11)
-        });
-        visiting.remove(&key);
+        })();
+        visiting.remove(id);
         result
     }
     pub fn remove_hint_calls(&mut self) {
-        let dead: BTreeSet<_> = self
+        let mut visiting = IntSet::empty();
+        let dead: FastHashSet<_> = self
             .programs
             .keys()
             .copied()
-            .filter(|&p| {
-                !matches!(p, Program::Glyph(_)) && self.only_hints(p, &mut BTreeSet::new())
-            })
+            .filter(|&p| !matches!(p, Program::Glyph(_)) && self.only_hints(p, &mut visiting))
             .collect();
         for p in self.programs.values_mut() {
             for edit in p.edits.values_mut() {
