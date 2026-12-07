@@ -433,7 +433,7 @@ count_ops_of_class_pairs! {
 mod test {
     use super::*;
     use font_test_data::bebuffer::BeBuffer;
-    use read_fonts::FontData;
+    use read_fonts::{FontData, MinByteRange};
 
     #[test]
     fn test_count_gdef_ops() {
@@ -455,5 +455,36 @@ mod test {
         assert!(within_budget(50));
         // but 300 reads are not within 64 times 832 bytes
         assert!(!within_budget(300));
+    }
+
+    #[test]
+    fn test_count_ops_of_truncated_table() {
+        // The `count` offsets of a rule set lead to one rule with 100 backtrack classes,
+        // which declares `lookup_count` lookup records.
+        let within_budget = |count: u16, lookup_count: u16| {
+            let data = BeBuffer::new()
+                .push(count)
+                .extend(std::iter::repeat_n(2 + 2 * count, usize::from(count)))
+                .push(100u16)
+                .extend(std::iter::repeat_n(1u16, 100))
+                .extend([1u16, 0, lookup_count]);
+            let rule_set = ChainedClassSequenceRuleSet::read(FontData::new(&data)).unwrap();
+            let rule = rule_set.chained_class_seq_rules().get(0).unwrap();
+            assert_eq!(rule.backtrack_sequence().len(), 100);
+            assert_eq!(rule.min_table_bytes().is_empty(), lookup_count != 0);
+            rule_set.count_ops(
+                &mut OpsBudget::new(rule_set.offset_data()).walk(),
+                &IntSet::all(),
+            )
+        };
+
+        // 50 reads of the 208 byte rule are within 64 times the 310 bytes of the table
+        assert!(within_budget(50, 0));
+        // but 300 reads are not within 64 times 810 bytes
+        assert!(!within_budget(300, 0));
+        // A rule with more lookup records than there is data for is as much to read,
+        assert!(!within_budget(300, u16::MAX));
+        // and counts as no more than the whole table, however much it declares.
+        assert!(within_budget(50, u16::MAX));
     }
 }

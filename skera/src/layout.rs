@@ -59,11 +59,12 @@ use read_fonts::limits::{
 /// Offsets may share or overlap their targets, so what a table reaches is not
 /// bounded by its size. A target counts once for every offset that leads to
 /// it, as it does when HarfBuzz sanitizes a layout table, and every walk may
-/// read as much as HarfBuzz's sanitizer may read of the whole table. The
-/// walks read no more of the table than the sanitizer does, so they run out
-/// of budget only on a table that HarfBuzz rejects as well.
+/// read as much as HarfBuzz's sanitizer may read of the whole table. For
+/// well-formed tables, the walks read no more than the sanitizer does, so they
+/// run out of budget only on tables that HarfBuzz rejects as well.
 /// ref: <https://github.com/harfbuzz/harfbuzz/blob/75d8ac5d2313842550174eaab0cbaf653c8f2f77/src/hb-sanitize.hh#L110>
 pub(crate) struct OpsBudget {
+    table_len: usize,
     max_ops: usize,
     exceeded: bool,
 }
@@ -73,6 +74,7 @@ impl OpsBudget {
     /// whole table.
     pub(crate) fn new(table_data: FontData) -> Self {
         Self {
+            table_len: table_data.len(),
             max_ops: max_ops(table_data.len()),
             exceeded: false,
         }
@@ -81,6 +83,7 @@ impl OpsBudget {
     /// Starts a walk, which may read up to the whole budget.
     pub(crate) fn walk(&mut self) -> OpsWalk<'_> {
         OpsWalk {
+            table_len: self.table_len,
             ops_left: self.max_ops,
             subtables_left: MAX_LOOKUP_SUBTABLES - 1,
             ran_out: false,
@@ -100,6 +103,7 @@ impl OpsBudget {
 
 /// What one walk may still read of its [`OpsBudget`].
 pub(crate) struct OpsWalk<'a> {
+    table_len: usize,
     ops_left: usize,
     subtables_left: usize,
     ran_out: bool,
@@ -112,6 +116,7 @@ impl OpsWalk<'static> {
     /// [`OpsBudget`], and makes the table fail to subset by itself.
     pub(crate) fn new(table_data: FontData) -> Self {
         Self {
+            table_len: table_data.len(),
             ops_left: max_ops(table_data.len()),
             subtables_left: MAX_LOOKUP_SUBTABLES - 1,
             ran_out: false,
@@ -124,6 +129,7 @@ impl OpsWalk<'static> {
 impl Default for OpsWalk<'_> {
     fn default() -> Self {
         Self {
+            table_len: usize::MAX,
             ops_left: usize::MAX,
             subtables_left: usize::MAX,
             ran_out: false,
@@ -141,8 +147,13 @@ impl OpsWalk<'_> {
     }
 
     /// Counts a table that is about to be read; false once the budget is spent.
+    ///
+    /// A table whose declared length runs past the data has empty
+    /// `min_table_bytes()`, but the arrays of it that do fit are still read.
+    /// It counts as its declared length, up to the length of the whole table
+    /// that the budget is for, which is the most that can be read of it.
     pub(crate) fn visit<'a>(&mut self, table: &impl MinByteRange<'a>) -> bool {
-        self.charge(table.min_table_bytes().len())
+        self.charge(table.min_byte_range().len().min(self.table_len))
     }
 
     /// Records that the walk ran out of a budget it doesn't hold itself, such
