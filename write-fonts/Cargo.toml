@@ -33,6 +33,7 @@ serde = { version = "1.0", features = ["derive"], optional = true }
 indexmap = { version = "2.0", optional = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 diff = "0.1.12"
 nu-ansi-term = "0.50.1"
 font-test-data = { workspace = true }
@@ -43,3 +44,7 @@ rand = { version = "0.10.1", features = ["thread_rng"] }
 
 pretty_assertions.workspace = true
 env_logger.workspace = true
+
+[[bench]]
+name = "graph_pack"
+harness = false
