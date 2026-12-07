@@ -99,8 +99,9 @@ impl LayoutClosure for Gsub<'_> {
         &self,
         duplicate_feature_index_map: &FastHashMap<u16, u16>,
         layout_scripts: &IntSet<Tag>,
+        budget: &mut OpsBudget,
     ) -> (FastHashMap<u16, IntSet<u16>>, IntSet<u16>) {
-        let mut c = PruneLangSysContext::new(duplicate_feature_index_map);
+        let mut c = PruneLangSysContext::new(duplicate_feature_index_map, budget);
         let Ok(script_list) = self.script_list() else {
             return (c.script_langsys_map(), c.feature_indices());
         };
@@ -150,12 +151,15 @@ impl LayoutClosure for Gsub<'_> {
 
         let mut budget = OpsBudget::new(self.offset_data());
         let feature_indices = self.prune_features(&lookup_indices, feature_indices, &mut budget);
-        budget.record(Gsub::TAG, plan);
         let duplicate_feature_index_map =
             self.find_duplicate_features(&lookup_indices, feature_indices);
 
-        let (script_langsys_map, feature_indices) =
-            self.prune_langsys(&duplicate_feature_index_map, &plan.layout_scripts);
+        let (script_langsys_map, feature_indices) = self.prune_langsys(
+            &duplicate_feature_index_map,
+            &plan.layout_scripts,
+            &mut budget,
+        );
+        budget.record(Gsub::TAG, plan);
 
         plan.gsub_lookups = remap_indices(lookup_indices);
         (plan.gsub_features, plan.gsub_features_w_duplicates) =
@@ -675,5 +679,70 @@ mod test {
         // the subtable limit, 128 of 128 are not
         assert!(subsets(127, 2300));
         assert!(!subsets(128, 2300));
+    }
+
+    // Any number of script records can lead to one Script, and any number of its records
+    // to one LangSys. Pruning the language systems reads each of them for every record, so
+    // like HarfBuzz's sanitizer it reads at most 64 times the table's size.
+    #[test]
+    fn test_gsub_langsys_over_ops_budget_fails_to_subset() {
+        // `scripts` script records share one Script, whose 100 LangSys records all lead
+        // to its default LangSys.
+        let subset = |scripts: u16| {
+            let feature_list = 624 + 6 * scripts;
+            let mut buf = BeBuffer::new()
+                .extend([1u16, 0, 10, feature_list, feature_list + 14])
+                .push(scripts);
+            for _ in 0..scripts {
+                buf = buf.push(Tag::new(b"latn")).push(2 + 6 * scripts);
+            }
+            buf = buf.extend([604u16, 100]);
+            for _ in 0..100 {
+                buf = buf.push(Tag::new(b"ENG ")).push(604u16);
+            }
+            let buf = buf
+                .extend([0u16, 0xFFFF, 1, 0])
+                .push(1u16)
+                .push(Tag::new(b"liga"))
+                .extend([8u16, 0, 1, 0])
+                .extend([1u16, 4])
+                .extend([1u16, 0, 1, 8])
+                .extend([1u16, 6, 1])
+                .extend([1u16, 1, 1]);
+
+            let mut builder = FontBuilder::new();
+            builder.add_raw(Gsub::TAG, buf.to_vec());
+            let data = builder.build();
+            let font = FontRef::new(&data).unwrap();
+            let mut plan = Plan {
+                layout_scripts: IntSet::all(),
+                layout_features: IntSet::all(),
+                glyphset_gsub: IntSet::from([GlyphId::new(1)]),
+                ..Default::default()
+            };
+            font.gsub()
+                .unwrap()
+                .closure_glyphs_lookups_features(&mut plan);
+            (
+                plan.layout_ops_exceeded.contains(Gsub::TAG),
+                plan.gsub_script_langsys.is_empty(),
+                subset_font(&font, &plan),
+            )
+        };
+
+        // 30 reads of the 604 byte Script and its 101 LangSys of 8 bytes are within 64
+        // times 842 bytes, and no LangSys is kept that equals the default
+        let (ops_exceeded, langsys_pruned, output) = subset(30);
+        assert!(!ops_exceeded);
+        assert!(langsys_pruned);
+        assert!(output.is_ok());
+
+        // but 60 reads are not within 64 times 1022 bytes
+        let (ops_exceeded, _, output) = subset(60);
+        assert!(ops_exceeded);
+        assert!(matches!(
+            output,
+            Err(SubsetError::SubsetTableError(tag)) if tag == Gsub::TAG
+        ));
     }
 }

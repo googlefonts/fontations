@@ -1120,6 +1120,8 @@ pub(crate) fn find_duplicate_features(
 pub(crate) struct PruneLangSysContext<'a> {
     script_count: u16,
     langsys_feature_count: u32,
+    // counts each Script and LangSys for every record that leads to it
+    ops: OpsWalk<'a>,
     // IN: retained feature indices map:
     // duplicate features will be mapped to the same value
     feature_index_map: &'a FastHashMap<u16, u16>,
@@ -1130,25 +1132,31 @@ pub(crate) struct PruneLangSysContext<'a> {
 }
 
 impl<'a> PruneLangSysContext<'a> {
-    pub(crate) fn new(feature_index_map: &'a FastHashMap<u16, u16>) -> Self {
+    pub(crate) fn new(
+        feature_index_map: &'a FastHashMap<u16, u16>,
+        budget: &'a mut OpsBudget,
+    ) -> Self {
         Self {
             script_count: 0,
             langsys_feature_count: 0,
+            ops: budget.walk(),
             feature_index_map,
             feature_indices: IntSet::empty(),
             script_langsys_map: FastHashMap::default(),
         }
     }
 
-    fn visit_script(&mut self) -> bool {
-        let ret = self.script_count < MAX_SCRIPTS;
+    fn visit_script(&mut self, script: &Script) -> bool {
+        if self.script_count >= MAX_SCRIPTS {
+            return false;
+        }
         self.script_count += 1;
-        ret
+        self.ops.visit(script)
     }
 
-    fn visit_langsys(&mut self, feature_count: u16) -> bool {
-        self.langsys_feature_count += u32::from(feature_count);
-        self.langsys_feature_count < MAX_LANGSYS_FEATURE_COUNT
+    fn visit_langsys(&mut self, langsys: &LangSys) -> bool {
+        self.langsys_feature_count += u32::from(langsys.feature_index_count());
+        self.langsys_feature_count < MAX_LANGSYS_FEATURE_COUNT && self.ops.visit(langsys)
     }
 
     fn collect_langsys_features(&mut self, langsys: &LangSys) {
@@ -1171,21 +1179,21 @@ impl<'a> PruneLangSysContext<'a> {
             }));
     }
 
-    fn check_equal(&self, la: &LangSys, lb: &LangSys) -> bool {
-        if la.required_feature_index() != lb.required_feature_index() {
-            return false;
-        }
-
-        let iter_a = la
+    /// The retained features of `langsys`, each as the feature it is a duplicate of.
+    fn retained_features<'b>(&'b self, langsys: &'b LangSys) -> impl Iterator<Item = u16> + 'b {
+        langsys
             .feature_indices()
             .iter()
-            .filter_map(|i| self.feature_index_map.get(&i.get()));
-        let iter_b = lb
-            .feature_indices()
-            .iter()
-            .filter_map(|i| self.feature_index_map.get(&i.get()));
+            .filter_map(|i| self.feature_index_map.get(&i.get()).copied())
+    }
 
-        iter_a.eq(iter_b)
+    /// Whether `langsys` is redundant with the `default` LangSys of its script, whose
+    /// [`retained_features`](Self::retained_features) are `default_features`.
+    fn check_equal(&self, langsys: &LangSys, default: &LangSys, default_features: &[u16]) -> bool {
+        langsys.required_feature_index() == default.required_feature_index()
+            && self
+                .retained_features(langsys)
+                .eq(default_features.iter().copied())
     }
 
     fn add_script_langsys(&mut self, script_index: u16, langsys_index: u16) {
@@ -1197,45 +1205,54 @@ impl<'a> PruneLangSysContext<'a> {
     }
 
     pub(crate) fn prune_script_langsys(&mut self, script_index: u16, script: &Script) {
-        if script.lang_sys_count() == 0 && script.default_lang_sys_offset().is_null() {
+        let lang_sys_records = script.lang_sys_records();
+        if lang_sys_records.is_empty() && script.default_lang_sys_offset().is_null() {
             return;
         }
 
-        if !self.visit_script() {
+        if !self.visit_script(script) {
             return;
         }
 
         if let Some(Ok(default_langsys)) = script.default_lang_sys() {
-            if self.visit_langsys(default_langsys.feature_index_count()) {
-                self.collect_langsys_features(&default_langsys);
+            // Over the limits, the LangSys records below would not be visited either.
+            if !self.visit_langsys(&default_langsys) {
+                return;
             }
+            self.collect_langsys_features(&default_langsys);
+            if lang_sys_records.is_empty() {
+                return;
+            }
+            // Read the default once, not again for each LangSys it is compared with: a
+            // comparison then reads no more than the other LangSys, which is counted.
+            let default_features: Vec<_> = self.retained_features(&default_langsys).collect();
 
-            for (i, langsys_rec) in script.lang_sys_records().iter().enumerate() {
+            for (i, langsys_rec) in lang_sys_records.iter().enumerate() {
                 if langsys_rec.lang_sys_offset().is_null() {
                     continue;
                 }
                 let Ok(l) = langsys_rec.lang_sys(script.offset_data()) else {
                     return;
                 };
-                if !self.visit_langsys(l.feature_index_count()) {
+                if !self.visit_langsys(&l) {
                     return;
                 }
 
-                if self.check_equal(&l, &default_langsys) {
+                if self.check_equal(&l, &default_langsys, &default_features) {
                     continue;
                 }
                 self.collect_langsys_features(&l);
                 self.add_script_langsys(script_index, i as u16);
             }
         } else {
-            for (i, langsys_rec) in script.lang_sys_records().iter().enumerate() {
+            for (i, langsys_rec) in lang_sys_records.iter().enumerate() {
                 if langsys_rec.lang_sys_offset().is_null() {
                     continue;
                 }
                 let Ok(l) = langsys_rec.lang_sys(script.offset_data()) else {
                     return;
                 };
-                if !self.visit_langsys(l.feature_index_count()) {
+                if !self.visit_langsys(&l) {
                     return;
                 }
                 self.collect_langsys_features(&l);
@@ -3290,5 +3307,56 @@ mod test {
             Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)
         );
         assert!(s.in_error());
+    }
+
+    #[test]
+    fn prune_langsys_compares_retained_features_with_default() {
+        // Features 0 and 1 are retained, 2 is a duplicate of 1, and 5 is not retained.
+        let feature_index_map: FastHashMap<u16, u16> =
+            [(0, 0), (1, 1), (2, 1)].into_iter().collect();
+        // The required feature and the feature indices of the default LangSys of a
+        // Script, and of the LangSys of each of its records.
+        let default: (u16, &[u16]) = (0xFFFF, &[5, 0, 5, 1]);
+        let langsys: [(u16, &[u16]); 7] = [
+            // the retained features of the default, and the same through a duplicate
+            (0xFFFF, &[0, 1]),
+            (0xFFFF, &[0, 5, 2]),
+            // another order, fewer, more, none, and another required feature
+            (0xFFFF, &[1, 0]),
+            (0xFFFF, &[0]),
+            (0xFFFF, &[0, 1, 0]),
+            (0xFFFF, &[]),
+            (0, &[0, 1]),
+        ];
+
+        // The default LangSys follows the LangSys records, and the others follow it.
+        let count = langsys.len() as u16;
+        let mut offset = 4 + 6 * count;
+        let mut buf = BeBuffer::new()
+            .push(1u16)
+            .push(Tag::new(b"latn"))
+            .extend([8u16, offset, count]);
+        offset += 6 + 2 * default.1.len() as u16;
+        for (_, features) in &langsys {
+            buf = buf.push(Tag::new(b"ENG ")).push(offset);
+            offset += 6 + 2 * features.len() as u16;
+        }
+        for (required_feature, features) in std::iter::once(&default).chain(&langsys) {
+            buf = buf
+                .extend([0, *required_feature, features.len() as u16])
+                .extend(features.iter().copied());
+        }
+        let bytes = buf.to_vec();
+        let script_list = ScriptList::read(FontData::new(&bytes)).unwrap();
+
+        let mut budget = OpsBudget::new(script_list.offset_data());
+        let mut c = PruneLangSysContext::new(&feature_index_map, &mut budget);
+        let (script_langsys_map, features) = c.prune_langsys(&script_list, &IntSet::all());
+        // Only the LangSys that differ from the default are kept, and only the retained
+        // features of the default and of those.
+        assert_eq!(script_langsys_map.len(), 1);
+        assert!(script_langsys_map[&0].iter().eq(2..count));
+        assert!(features.iter().eq(0..2));
+        assert!(!budget.exceeded);
     }
 }
