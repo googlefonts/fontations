@@ -1693,12 +1693,15 @@ impl SubsetTable<'_> for FeatureParams<'_> {
         s: &mut Serializer,
         _args: (),
     ) -> Result<(), SerializeErrorFlags> {
-        let ret = match self {
-            FeatureParams::StylisticSet(table) => s.embed_bytes(table.min_table_bytes()),
-            FeatureParams::Size(table) => s.embed_bytes(table.min_table_bytes()),
-            FeatureParams::CharacterVariant(table) => s.embed_bytes(table.min_table_bytes()),
+        let bytes = match self {
+            FeatureParams::StylisticSet(table) => table.min_table_bytes(),
+            FeatureParams::Size(table) => table.min_table_bytes(),
+            FeatureParams::CharacterVariant(table) => table.min_table_bytes(),
         };
-        ret.map(|_| ())
+        // FeatureParams are not counted along with the offsets that lead to them, so
+        // any number of offsets can share one that is many times their size.
+        s.check_ops(bytes.len())?;
+        s.embed_bytes(bytes).map(|_| ())
     }
 }
 
@@ -2085,7 +2088,10 @@ mod test {
     use super::*;
     use font_test_data::bebuffer::BeBuffer;
     use read_fonts::{
-        tables::gpos::{PairPos, PositionSubtables},
+        tables::{
+            gpos::{PairPos, PositionSubtables},
+            layout::{SizeParams, StylisticSetParams},
+        },
         types::GlyphId,
         FontRef, TableProvider,
     };
@@ -3235,6 +3241,52 @@ mod test {
         assert!(!s.in_error());
         assert_eq!(
             sp1.subset(&plan, &mut s, (&state, &dummy_font)),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)
+        );
+        assert!(s.in_error());
+    }
+
+    #[test]
+    fn feature_params_subset_charges_serializer_ops_budget() {
+        // FeatureParams::subset charges the copied table's byte length against
+        // Serializer::check_ops so shared FeatureParams cannot multiply copies
+        // without bound.
+        let cv_bytes = BeBuffer::new()
+            .extend([0u16, 0, 0, 0, 0, 0, 100u16])
+            .extend(std::iter::repeat_n(0u8, 300))
+            .to_vec();
+        let cv = FeatureParams::CharacterVariant(
+            CharacterVariantParams::read(FontData::new(&cv_bytes)).unwrap(),
+        );
+        assert_eq!(cv_bytes.len(), 314);
+
+        let plan = Plan::default();
+        let mut s = Serializer::new(1024).unwrap();
+        s.start_serialize().unwrap();
+        // Leave 500 ops: one 314-byte copy fits, a second copy exceeds budget.
+        s.check_ops((1 << 28) - 500).unwrap();
+        assert!(cv.subset(&plan, &mut s, ()).is_ok());
+        assert!(!s.in_error());
+        assert_eq!(
+            cv.subset(&plan, &mut s, ()),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)
+        );
+        assert!(s.in_error());
+
+        // StylisticSet (4 bytes) and Size (10 bytes) params are also charged.
+        let ss_bytes = [0u8; 4];
+        let ss = FeatureParams::StylisticSet(
+            StylisticSetParams::read(FontData::new(&ss_bytes)).unwrap(),
+        );
+        let size_bytes = [0u8; 10];
+        let size = FeatureParams::Size(SizeParams::read(FontData::new(&size_bytes)).unwrap());
+
+        let mut s = Serializer::new(1024).unwrap();
+        s.start_serialize().unwrap();
+        s.check_ops((1 << 28) - 12).unwrap();
+        assert!(size.subset(&plan, &mut s, ()).is_ok());
+        assert_eq!(
+            ss.subset(&plan, &mut s, ()),
             Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)
         );
         assert!(s.in_error());
