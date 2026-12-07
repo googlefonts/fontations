@@ -38,6 +38,7 @@ fn input() -> Vec<u8> {
 
 pub(super) fn plan(mapped: [u32; 3]) -> Plan {
     let mut plan = Plan {
+        font_num_glyphs: 0x1000000,
         glyph_map_gsub: vec![crate::INVALID_GID; 0x1000000],
         ..Default::default()
     };

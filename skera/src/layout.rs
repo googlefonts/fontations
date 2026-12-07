@@ -529,11 +529,13 @@ impl<'a> SubsetTable<'a> for CoverageFormat2<'a> {
         s: &mut Serializer,
         _args: Self::ArgsForSubset,
     ) -> Result<Self::Output, SerializeErrorFlags> {
-        let population = self.population();
+        // Ranges that overlap hold more glyphs than the font has. HarfBuzz takes
+        // no more than that many, so neither walk below may cost more than that.
+        let population = self.population().min(plan.font_num_glyphs);
         // The glyphs are walked once for every offset that leads to this table,
         // and a range of them takes a few bytes.
         // ref: <https://github.com/harfbuzz/harfbuzz/blob/136b04439/src/OT/Layout/Common/Coverage.hh#L208-L210>
-        s.check_ops(population.min(plan.font_num_glyphs))?;
+        s.check_ops(population)?;
         let range_count = self.range_count();
         if range_count as usize > plan.font_num_glyphs {
             return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
@@ -564,7 +566,11 @@ impl<'a> SubsetTable<'a> for CoverageFormat2<'a> {
             } else {
                 let mut retained = Vec::new();
                 let mut last = 0u32;
+                let mut glyphs_left = population;
                 for r in self.range_records() {
+                    if glyphs_left == 0 {
+                        break;
+                    }
                     // Break out of loop for overlapping/reversed/broken tables.
                     let start = r.start_glyph_id().to_u32();
                     let end = r.end_glyph_id().to_u32();
@@ -572,10 +578,12 @@ impl<'a> SubsetTable<'a> for CoverageFormat2<'a> {
                         break;
                     }
                     last = end + 1;
-                    retained
-                        .extend(r.iter().filter_map(|g| {
-                            map_gsub_glyph(&plan.glyph_map_gsub, GlyphId::from(g))
-                        }));
+                    let count = r.population().min(glyphs_left);
+                    glyphs_left -= count;
+                    retained.extend(
+                        (start..start + count as u32)
+                            .filter_map(|g| map_gsub_glyph(&plan.glyph_map_gsub, GlyphId::new(g))),
+                    );
                 }
                 retained
             };
@@ -3369,5 +3377,40 @@ mod test {
         assert!(script_langsys_map[&0].iter().eq(2..count));
         assert!(features.iter().eq(0..2));
         assert!(!budget.exceeded);
+    }
+
+    #[test]
+    fn test_subset_coverage_overlapping_ranges() {
+        // The first range covers all the 10 glyphs of the font, and those are all
+        // that is charged to the budget. The ranges after it must not be walked
+        // as well, nor make the table look large enough to search it for every
+        // glyph instead: a search for glyph 9 in [0, 9], [0, 8], [0, 8] fails.
+        let inputs = [
+            BeBuffer::new().extend([2u16, 2, 0, 9, 0, 0, 9, 10]),
+            BeBuffer::new().extend([2u16, 3, 0, 9, 0, 0, 8, 10, 0, 8, 19]),
+            BeBuffer::new()
+                .push(4u16)
+                .extend([2, 0, 9, 0, 0, 9, 10].map(Uint24::new)),
+            BeBuffer::new()
+                .push(4u16)
+                .extend([3, 0, 9, 0, 0, 8, 10, 0, 8, 19].map(Uint24::new)),
+        ];
+        let mut plan = Plan {
+            font_num_glyphs: 10,
+            ..Default::default()
+        };
+        plan.glyphset_gsub.extend((0..10).map(GlyphId::new));
+        plan.glyph_map_gsub = (0..10).map(GlyphId::new).collect();
+        for data in &inputs {
+            let coverage = CoverageTable::read(FontData::new(data)).unwrap();
+            assert!(coverage.population() > plan.font_num_glyphs);
+            let mut s = Serializer::new(1024).unwrap();
+            s.start_serialize().unwrap();
+            coverage.subset(&plan, &mut s, ()).unwrap();
+            s.end_serialize();
+            let subset_bytes = s.copy_bytes();
+            let subset = CoverageTable::read(FontData::new(&subset_bytes)).unwrap();
+            assert!(subset.iter().eq((0..10).map(GlyphId::new)));
+        }
     }
 }

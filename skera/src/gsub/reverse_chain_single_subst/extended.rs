@@ -101,6 +101,7 @@ mod tests {
 
     fn plan(mapped: [u32; 4]) -> Plan {
         let mut plan = Plan {
+            font_num_glyphs: 70003,
             glyph_map_gsub: vec![crate::INVALID_GID; 70003],
             ..Default::default()
         };

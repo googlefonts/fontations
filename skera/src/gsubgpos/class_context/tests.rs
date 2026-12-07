@@ -73,6 +73,7 @@ fn class_context(chain: bool, primary_class: u32, records: &[(u16, u16)]) -> Vec
 
 fn plan(mapped: [u32; 4]) -> Plan {
     let mut plan = Plan {
+        font_num_glyphs: 0x1000000,
         glyph_map_gsub: vec![crate::INVALID_GID; 0x1000000],
         ..Default::default()
     };
@@ -265,6 +266,7 @@ fn class_context_subset_keeps_full_width_rule_set_counts() {
         .push(7u16)
         .to_vec();
     let mut plan = Plan {
+        font_num_glyphs: 131073,
         glyph_map_gsub: vec![crate::INVALID_GID; 131073],
         ..Default::default()
     };
