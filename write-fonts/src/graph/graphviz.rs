@@ -1,6 +1,6 @@
 //! Support for generating graphviz files from our object graph
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use super::{Graph, ObjectId, OffsetLen};
 
@@ -16,7 +16,7 @@ impl<'a> GraphVizGraph<'a> {
 
         // if we are pruning it means that we remove all nodes in spaces
         // that do not include overflows.
-        let nodes: BTreeSet<_> = if !prune_non_overflows {
+        let mut nodes: Vec<ObjectId> = if !prune_non_overflows {
             graph.objects.keys().copied().collect()
         } else {
             let overflows = graph.find_overflows();
@@ -30,20 +30,24 @@ impl<'a> GraphVizGraph<'a> {
                 .filter_map(|(id, node)| overflow_spaces.contains(&node.space).then_some(*id))
                 .collect()
         };
+        nodes.sort_unstable();
 
-        for (parent_id, table) in &graph.objects {
-            if !nodes.contains(parent_id) {
-                continue;
-            }
-            let parent = &graph.nodes[parent_id];
+        let node_set: Option<HashSet<ObjectId>> =
+            prune_non_overflows.then(|| nodes.iter().copied().collect());
+
+        for &parent_id in &nodes {
+            let table = &graph.objects[&parent_id];
+            let parent = &graph.nodes[&parent_id];
             for link in &table.offsets {
-                if !nodes.contains(&link.object) {
-                    continue;
+                if let Some(ref set) = node_set {
+                    if !set.contains(&link.object) {
+                        continue;
+                    }
                 }
                 let child = &graph.nodes[&link.object];
                 let len = child.position - parent.position;
                 edges.push(GraphVizEdge {
-                    source: *parent_id,
+                    source: parent_id,
                     target: link.object,
                     len,
                     type_: link.len,
@@ -54,7 +58,7 @@ impl<'a> GraphVizGraph<'a> {
         GraphVizGraph {
             graph,
             edges,
-            nodes: nodes.into_iter().collect(),
+            nodes,
         }
     }
 

@@ -10,8 +10,10 @@ use crate::{
     write::TableData,
 };
 
-use std::collections::HashMap;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+
+type FastHashMap<K, V> = HashMap<K, V, foldhash::fast::FixedState>;
+type FastHashSet<K> = HashSet<K, foldhash::fast::FixedState>;
 
 #[cfg(feature = "dot2")]
 mod graphviz;
@@ -44,9 +46,9 @@ impl Space {
 //NOTE: we don't derive Debug because it's way too verbose to be useful
 pub struct Graph {
     /// the actual data for each table
-    objects: BTreeMap<ObjectId, TableData>,
+    objects: FastHashMap<ObjectId, TableData>,
     /// graph-specific state used for sorting
-    nodes: BTreeMap<ObjectId, Node>,
+    nodes: FastHashMap<ObjectId, Node>,
     order: Vec<ObjectId>,
     root: ObjectId,
     parents_invalid: bool,
@@ -156,16 +158,20 @@ impl Node {
 
 impl Graph {
     pub(crate) fn from_obj_store(store: ObjectStore, root: ObjectId) -> Self {
-        let objects = store.objects.into_iter().map(|(k, v)| (v, k)).collect();
+        let mut objects =
+            FastHashMap::with_capacity_and_hasher(store.objects.len(), Default::default());
+        objects.extend(store.objects.into_iter().map(|(k, v)| (v, k)));
         Self::from_objects(objects, root)
     }
 
-    fn from_objects(objects: BTreeMap<ObjectId, TableData>, root: ObjectId) -> Self {
-        let nodes = objects
-            .iter()
-            //TODO: ensure table sizes elsewhere?
-            .map(|(key, obj)| (*key, Node::new(obj.bytes.len().try_into().unwrap())))
-            .collect();
+    fn from_objects(objects: FastHashMap<ObjectId, TableData>, root: ObjectId) -> Self {
+        let mut nodes = FastHashMap::with_capacity_and_hasher(objects.len(), Default::default());
+        nodes.extend(
+            objects
+                .iter()
+                //TODO: ensure table sizes elsewhere?
+                .map(|(key, obj)| (*key, Node::new(obj.bytes.len().try_into().unwrap()))),
+        );
         Graph {
             objects,
             nodes,
@@ -344,6 +350,7 @@ impl Graph {
                 }
             }
         }
+        result.sort_unstable_by_key(|o| (o.parent, o.child, o.distance, o.offset_type as u8));
         result
     }
 
@@ -397,6 +404,13 @@ impl Graph {
                     .push((*id, link.len));
             }
         }
+        // Keep parent lists in ascending ObjectId order (matching BTreeMap
+        // iteration over objects) so downstream traversals are deterministic.
+        for node in self.nodes.values_mut() {
+            if node.parents.len() > 1 {
+                node.parents.sort_by_key(|(id, _)| *id);
+            }
+        }
         self.parents_invalid = false;
     }
 
@@ -405,16 +419,8 @@ impl Graph {
         self.find_subgraph_hb(self.root, &mut visited);
         if visited.len() != self.nodes.len() {
             log::info!("removing {} orphan nodes", self.nodes.len() - visited.len());
-            for id in self
-                .nodes
-                .keys()
-                .copied()
-                .collect::<HashSet<_>>()
-                .difference(&visited)
-            {
-                self.nodes.remove(id);
-                self.objects.remove(id);
-            }
+            self.nodes.retain(|id, _| visited.contains(id));
+            self.objects.retain(|id, _| visited.contains(id));
         }
     }
 
@@ -563,13 +569,13 @@ impl Graph {
     /// [assign_spaces]: https://github.com/harfbuzz/harfbuzz/blob/main/src/graph/graph.hh#L624
     fn assign_spaces_hb(&mut self) -> bool {
         self.update_parents();
-        let (visited, mut roots) = self.find_space_roots_hb();
+        let (visited, roots_order) = self.find_space_roots_hb();
 
-        if roots.is_empty() {
+        if roots_order.is_empty() {
             return false;
         }
 
-        log::trace!("found {} space roots to isolate", roots.len());
+        log::trace!("found {} space roots to isolate", roots_order.len());
 
         // we want to *invert* the visited set, but we don't have a fancy hb_set_t
         let mut visited = self
@@ -581,10 +587,15 @@ impl Graph {
             .copied()
             .collect::<HashSet<_>>();
 
-        let mut connected_roots = BTreeSet::new(); // we can reuse this
-        while let Some(next) = roots.iter().copied().next() {
+        let mut roots: FastHashSet<ObjectId> = roots_order.iter().copied().collect();
+        let mut connected_roots = Vec::new(); // we can reuse this
+        for next in roots_order {
+            if !roots.contains(&next) {
+                continue;
+            }
             connected_roots.clear();
             self.find_connected_nodes_hb(next, &mut roots, &mut visited, &mut connected_roots);
+            connected_roots.sort_unstable();
             self.isolate_subgraph_hb(&mut connected_roots);
 
             self.distance_invalid = true;
@@ -600,9 +611,9 @@ impl Graph {
     /// Ported from the [find_space_roots] method in HarfBuzz.
     ///
     /// [find_space_roots]: https://github.com/harfbuzz/harfbuzz/blob/main/src/graph/graph.hh#L508
-    fn find_space_roots_hb(&self) -> (HashSet<ObjectId>, BTreeSet<ObjectId>) {
+    fn find_space_roots_hb(&self) -> (HashSet<ObjectId>, Vec<ObjectId>) {
         let mut visited = HashSet::new();
-        let mut roots = BTreeSet::new();
+        let mut roots = Vec::new();
 
         let mut queue = VecDeque::from([self.root]);
 
@@ -620,7 +631,7 @@ impl Graph {
                 let nested = link.len == OffsetLen::Offset24
                     || self.objects[&link.object].type_ == TableType::Named("LookupList2");
                 if link.len == OffsetLen::Offset32 && !nested {
-                    roots.insert(link.object);
+                    roots.push(link.object);
                     self.find_subgraph_hb(link.object, &mut visited);
                 } else if nested {
                     let mut pending = VecDeque::from([link.object]);
@@ -637,10 +648,10 @@ impl Graph {
                             ) {
                             self.find_32bit_roots_hb(root)
                         } else {
-                            BTreeSet::new()
+                            Vec::new()
                         };
                         if nested.is_empty() {
-                            roots.insert(root);
+                            roots.push(root);
                             self.find_subgraph_hb(root, &mut visited);
                         } else {
                             // A wide-list extension lookup adds another wide
@@ -654,13 +665,15 @@ impl Graph {
                 }
             }
         }
+        roots.sort_unstable();
+        roots.dedup();
         (visited, roots)
     }
 
     /// Find topmost 32-bit roots within a wide-offset subgraph.
-    fn find_32bit_roots_hb(&self, start: ObjectId) -> BTreeSet<ObjectId> {
+    fn find_32bit_roots_hb(&self, start: ObjectId) -> Vec<ObjectId> {
         let mut visited = HashSet::new();
-        let mut roots = BTreeSet::new();
+        let mut roots = Vec::new();
         let mut queue = VecDeque::from([start]);
         while let Some(id) = queue.pop_front() {
             if !visited.insert(id) {
@@ -668,7 +681,7 @@ impl Graph {
             }
             for link in &self.objects[&id].offsets {
                 if link.len == OffsetLen::Offset32 {
-                    roots.insert(link.object);
+                    roots.push(link.object);
                     visited.insert(link.object);
                 } else {
                     queue.push_back(link.object);
@@ -677,6 +690,8 @@ impl Graph {
         }
         // BFS also prevents traversing a node queued through a narrow link
         // when another link at the same level makes it a wide-offset root.
+        roots.sort_unstable();
+        roots.dedup();
         roots
     }
 
@@ -689,8 +704,8 @@ impl Graph {
         }
     }
 
-    fn find_subgraph_map_hb(&self, idx: ObjectId, graph: &mut BTreeMap<ObjectId, usize>) {
-        use std::collections::btree_map::Entry;
+    fn find_subgraph_map_hb(&self, idx: ObjectId, graph: &mut FastHashMap<ObjectId, usize>) {
+        use std::collections::hash_map::Entry;
         for link in &self.objects[&idx].offsets {
             match graph.entry(link.object) {
                 // To avoid double counting, we only recurse if we are seeing
@@ -710,15 +725,15 @@ impl Graph {
     fn find_connected_nodes_hb(
         &self,
         id: ObjectId,
-        targets: &mut BTreeSet<ObjectId>,
+        targets: &mut FastHashSet<ObjectId>,
         visited: &mut HashSet<ObjectId>,
-        connected: &mut BTreeSet<ObjectId>,
+        connected: &mut Vec<ObjectId>,
     ) {
         if !visited.insert(id) {
             return;
         }
         if targets.remove(&id) {
-            connected.insert(id);
+            connected.push(id);
         }
         // recurse to all children and parents
         for (obj, _) in &self.nodes.get(&id).unwrap().parents {
@@ -737,11 +752,11 @@ impl Graph {
     /// Based on the [isolate_subgraph] method in HarfBuzz.
     ///
     /// [isolate_subgraph]: https://github.com/harfbuzz/harfbuzz/blob/main/src/graph/graph.hh#L508
-    fn isolate_subgraph_hb(&mut self, roots: &mut BTreeSet<ObjectId>) -> bool {
+    fn isolate_subgraph_hb(&mut self, roots: &mut [ObjectId]) -> bool {
         self.update_parents();
 
         // map of object id -> number of incoming edges
-        let mut subgraph = BTreeMap::new();
+        let mut subgraph = FastHashMap::default();
         // the parents of the roots that link to them via long offsets; if a
         // root gets duplicated, these links must be moved to the duplicate
         let mut wide_parents = HashSet::new();
@@ -763,22 +778,29 @@ impl Graph {
             self.find_subgraph_map_hb(*root, &mut subgraph);
         }
 
+        // Sort subgraph entries by ObjectId so duplication assigns new IDs deterministically.
+        let mut subgraph: Vec<(ObjectId, usize)> = subgraph.into_iter().collect();
+        subgraph.sort_unstable_by_key(|(id, _)| *id);
+
         let next_space = self.next_space();
         log::debug!("moved {} roots to {next_space:?}", roots.len(),);
         self.num_roots_per_space.insert(next_space, roots.len());
         let mut id_map = HashMap::new();
-        for (id, incoming_edges_in_subgraph) in &subgraph {
+        for &(id, incoming_edges_in_subgraph) in &subgraph {
             // there are edges to this object from outside the subgraph; dupe it.
-            if *incoming_edges_in_subgraph < self.nodes[id].parents.len() {
-                self.duplicate_subgraph(*id, &mut id_map, next_space);
+            if incoming_edges_in_subgraph < self.nodes[&id].parents.len() {
+                self.duplicate_subgraph(id, &mut id_map, next_space);
             }
         }
 
         // now remap any links in the subgraph from nodes that were not
         // themselves duplicated (since they were not reachable from outside)
-        for id in subgraph.keys().filter(|k| !id_map.contains_key(k)) {
-            self.nodes.get_mut(id).unwrap().space = next_space;
-            let obj = self.objects.get_mut(id).unwrap();
+        for &(id, _) in &subgraph {
+            if id_map.contains_key(&id) {
+                continue;
+            }
+            self.nodes.get_mut(&id).unwrap().space = next_space;
+            let obj = self.objects.get_mut(&id).unwrap();
             for link in &mut obj.offsets {
                 if let Some(new_id) = id_map.get(&link.object) {
                     link.object = *new_id;
@@ -805,10 +827,10 @@ impl Graph {
             }
         }
 
-        // if any roots changed, we also rename them in the input set:
-        for (old, new) in id_map {
-            if roots.remove(&old) {
-                roots.insert(new);
+        // if any roots changed, we also rename them in the input slice:
+        for root in roots.iter_mut() {
+            if let Some(&new) = id_map.get(root) {
+                *root = new;
             }
         }
 
@@ -824,7 +846,7 @@ impl Graph {
     ///
     /// [_try_isolating_subgraphs]: https://github.com/harfbuzz/harfbuzz/blob/main/src/hb-repacker.hh#L182
     fn try_isolating_subgraphs(&mut self, overflows: &[Overflow]) -> bool {
-        let mut to_isolate = BTreeMap::new();
+        let mut to_isolate: FastHashMap<Space, Vec<ObjectId>> = FastHashMap::default();
         for overflow in overflows {
             let parent_space = self.nodes[&overflow.parent].space;
             // we only isolate subgraphs in wide-space
@@ -836,17 +858,19 @@ impl Graph {
             assert_eq!(parent_space, self.nodes[&overflow.child].space);
             let root = self.find_root_of_space(overflow.parent);
             assert_eq!(self.nodes[&root].space, parent_space);
-            to_isolate
-                .entry(parent_space)
-                .or_insert_with(BTreeSet::new)
-                .insert(root);
+            to_isolate.entry(parent_space).or_default().push(root);
         }
 
         if to_isolate.is_empty() {
             return false;
         }
 
+        let mut to_isolate: Vec<(Space, Vec<ObjectId>)> = to_isolate.into_iter().collect();
+        to_isolate.sort_unstable_by_key(|(space, _)| *space);
+
         for (space, mut roots) in to_isolate {
+            roots.sort_unstable();
+            roots.dedup();
             let n_total_roots = self.num_roots_per_space[&space];
             debug_assert!(n_total_roots >= 2, "checked in the loop above");
             let max_to_move = n_total_roots / 2;
@@ -855,9 +879,7 @@ impl Graph {
                 max_to_move.min(roots.len()),
                 roots.len()
             );
-            while roots.len() > max_to_move {
-                roots.pop_last();
-            }
+            roots.truncate(max_to_move);
             self.isolate_subgraph_hb(&mut roots);
             *self.num_roots_per_space.get_mut(&space).unwrap() -= roots.len();
         }
@@ -949,11 +971,12 @@ impl Graph {
 
     // get the list of tables that can be promoted, as well as the id of their parent table
     fn get_promotable_subtables(&self) -> Option<(Vec<ObjectId>, ObjectId)> {
-        let can_promote = self
+        let mut can_promote = self
             .objects
             .iter()
             .filter_map(|(id, obj)| (obj.type_.is_promotable()).then_some(*id))
             .collect::<Vec<_>>();
+        can_promote.sort_unstable();
 
         if can_promote.is_empty() {
             return None;
@@ -1078,11 +1101,12 @@ impl Graph {
     ///
     /// [presplit]: https://github.com/harfbuzz/harfbuzz/blob/5d543d64222c6ce45332d0c188790f90691ef112/src/hb-repacker.hh#LL72C22-L72C22
     fn try_splitting_subtables(&mut self) {
-        let splittable = self
+        let mut splittable = self
             .objects
             .iter()
             .filter_map(|(id, obj)| obj.type_.is_splittable().then_some(*id))
             .collect::<Vec<_>>();
+        splittable.sort_unstable();
         for lookup in &splittable {
             self.split_subtables_if_needed(*lookup);
         }
@@ -1296,14 +1320,12 @@ mod tests {
         }
 
         fn build(&self) -> Graph {
-            let mut objects = self
-                .objects
-                .iter()
-                .map(|(id, size)| {
-                    let table = TableData::make_mock(*size);
-                    (*id, table)
-                })
-                .collect::<BTreeMap<_, _>>();
+            let mut objects =
+                FastHashMap::with_capacity_and_hasher(self.objects.len(), Default::default());
+            objects.extend(self.objects.iter().map(|(id, size)| {
+                let table = TableData::make_mock(*size);
+                (*id, table)
+            }));
 
             for link in &self.links {
                 objects

@@ -17,13 +17,14 @@ all-features = true
 
 [features]
 default = ["tables"]
-tables = ["dep:indexmap", "dep:kurbo"]
+tables = ["dep:foldhash", "dep:indexmap", "dep:kurbo"]
 read = []
 dot2 = ["dep:dot2"]
 serde = ["dep:serde", "font-types/serde", "read-fonts/serde"]
 ift = ["read-fonts/ift"]
 
 [dependencies]
+foldhash = { workspace = true, optional = true }
 font-types = { workspace = true }
 read-fonts = { workspace = true, default-features = true }
 log = "0.4"
