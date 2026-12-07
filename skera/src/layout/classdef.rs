@@ -41,10 +41,20 @@ impl<'a> SubsetTable<'a> for ClassDef<'a> {
         // range of glyphs takes a few bytes.
         // ref: <https://github.com/harfbuzz/harfbuzz/blob/136b04439/src/hb-ot-layout-common.hh#L1880-L1884>
         let glyph_set_cost = glyph_set.len().saturating_mul(self.cost().into());
+        // A walk over the ranges keeps a pair at every step, and ranges that
+        // overlap can have many more steps than there are glyphs. The ranges are
+        // therefore only walked when they hold no more glyphs than the font has;
+        // otherwise the retained glyphs are looked up, which keeps one pair for each.
+        let by_glyph = population as u64 > glyph_set_cost || population > plan.font_num_glyphs;
         if matches!(self, Self::Format2(_) | Self::Format4(_)) {
-            s.check_ops((population as u64).min(glyph_set_cost) as usize)?;
+            let walk_cost = if by_glyph {
+                glyph_set_cost
+            } else {
+                population as u64
+            };
+            s.check_ops(usize::try_from(walk_cost).unwrap_or(usize::MAX))?;
         }
-        if population as u64 > glyph_set_cost {
+        if by_glyph {
             for gid in glyph_set.iter() {
                 retain(gid, self.get(gid));
             }
@@ -302,6 +312,7 @@ mod tests {
             .unwrap_or(0);
         let mut plan = Plan {
             glyph_map_gsub: vec![INVALID_GID; len],
+            font_num_glyphs: len,
             ..Default::default()
         };
         for &(old, new) in glyphs {
@@ -525,6 +536,39 @@ mod tests {
     }
 
     #[test]
+    fn classdef_subsetting_keeps_one_pair_per_glyph_when_ranges_exceed_the_font() {
+        // Both ranges hold every glyph, so walking them takes no more steps than
+        // looking up the glyphs does, but meets each glyph twice.
+        let narrow = BeBuffer::new()
+            .push(2u16)
+            .push(2u16)
+            .extend([0u16, 3, 1, 0, 3, 2])
+            .to_vec();
+        let wide = BeBuffer::new()
+            .push(4u16)
+            .push(Uint24::new(2))
+            .extend([0, 3].map(GlyphId24::new))
+            .push(1u16)
+            .extend([0, 3].map(GlyphId24::new))
+            .push(2u16)
+            .to_vec();
+        let plan = plan(&(0..4).map(|gid| (gid, gid)).collect::<Vec<_>>());
+        for input in [narrow, wide] {
+            let table = ClassDef::read(FontData::new(&input)).unwrap();
+            assert_eq!(table.population(), 8);
+            let (bytes, class_map) = subset(&input, &plan, &args()).unwrap();
+            let class_map = class_map.unwrap();
+            // class 0 and the one class a lookup finds
+            assert_eq!(class_map.len(), 2);
+            let subsetted = ClassDef::read(FontData::new(&bytes)).unwrap();
+            assert_eq!(subsetted.population(), 4);
+            for gid in (0..4).map(GlyphId::new) {
+                assert_eq!(subsetted.get(gid), class_map[&table.get(gid)]);
+            }
+        }
+    }
+
+    #[test]
     fn classdef_rejects_overflow_and_truncated_arrays() {
         for pairs in [[(0x1000000, 1)], [(1, 0x1000000)]] {
             assert_eq!(
@@ -573,6 +617,7 @@ mod tests {
 
         // Small filter, large glyph_set (65535 glyphs): walks filter.
         let mut large_plan = Plan {
+            font_num_glyphs: 65535,
             glyph_map_gsub: (0..=65534u32).map(GlyphId::new).collect(),
             ..Default::default()
         };
