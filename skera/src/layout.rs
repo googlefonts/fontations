@@ -59,11 +59,12 @@ use read_fonts::limits::{
 /// Offsets may share or overlap their targets, so what a table reaches is not
 /// bounded by its size. A target counts once for every offset that leads to
 /// it, as it does when HarfBuzz sanitizes a layout table, and every walk may
-/// read as much as HarfBuzz's sanitizer may read of the whole table. The
-/// walks read no more of the table than the sanitizer does, so they run out
-/// of budget only on a table that HarfBuzz rejects as well.
+/// read as much as HarfBuzz's sanitizer may read of the whole table. For
+/// well-formed tables, the walks read no more than the sanitizer does, so they
+/// run out of budget only on tables that HarfBuzz rejects as well.
 /// ref: <https://github.com/harfbuzz/harfbuzz/blob/75d8ac5d2313842550174eaab0cbaf653c8f2f77/src/hb-sanitize.hh#L110>
 pub(crate) struct OpsBudget {
+    table_len: usize,
     max_ops: usize,
     exceeded: bool,
 }
@@ -73,6 +74,7 @@ impl OpsBudget {
     /// whole table.
     pub(crate) fn new(table_data: FontData) -> Self {
         Self {
+            table_len: table_data.len(),
             max_ops: max_ops(table_data.len()),
             exceeded: false,
         }
@@ -81,6 +83,7 @@ impl OpsBudget {
     /// Starts a walk, which may read up to the whole budget.
     pub(crate) fn walk(&mut self) -> OpsWalk<'_> {
         OpsWalk {
+            table_len: self.table_len,
             ops_left: self.max_ops,
             subtables_left: MAX_LOOKUP_SUBTABLES - 1,
             ran_out: false,
@@ -100,6 +103,7 @@ impl OpsBudget {
 
 /// What one walk may still read of its [`OpsBudget`].
 pub(crate) struct OpsWalk<'a> {
+    table_len: usize,
     ops_left: usize,
     subtables_left: usize,
     ran_out: bool,
@@ -112,6 +116,7 @@ impl OpsWalk<'static> {
     /// [`OpsBudget`], and makes the table fail to subset by itself.
     pub(crate) fn new(table_data: FontData) -> Self {
         Self {
+            table_len: table_data.len(),
             ops_left: max_ops(table_data.len()),
             subtables_left: MAX_LOOKUP_SUBTABLES - 1,
             ran_out: false,
@@ -124,6 +129,7 @@ impl OpsWalk<'static> {
 impl Default for OpsWalk<'_> {
     fn default() -> Self {
         Self {
+            table_len: usize::MAX,
             ops_left: usize::MAX,
             subtables_left: usize::MAX,
             ran_out: false,
@@ -141,8 +147,13 @@ impl OpsWalk<'_> {
     }
 
     /// Counts a table that is about to be read; false once the budget is spent.
+    ///
+    /// A table whose declared length runs past the data has empty
+    /// `min_table_bytes()`, but the arrays of it that do fit are still read.
+    /// It counts as its declared length, up to the length of the whole table
+    /// that the budget is for, which is the most that can be read of it.
     pub(crate) fn visit<'a>(&mut self, table: &impl MinByteRange<'a>) -> bool {
-        self.charge(table.min_table_bytes().len())
+        self.charge(table.min_byte_range().len().min(self.table_len))
     }
 
     /// Records that the walk ran out of a budget it doesn't hold itself, such
@@ -518,11 +529,13 @@ impl<'a> SubsetTable<'a> for CoverageFormat2<'a> {
         s: &mut Serializer,
         _args: Self::ArgsForSubset,
     ) -> Result<Self::Output, SerializeErrorFlags> {
-        let population = self.population();
+        // Ranges that overlap hold more glyphs than the font has. HarfBuzz takes
+        // no more than that many, so neither walk below may cost more than that.
+        let population = self.population().min(plan.font_num_glyphs);
         // The glyphs are walked once for every offset that leads to this table,
         // and a range of them takes a few bytes.
         // ref: <https://github.com/harfbuzz/harfbuzz/blob/136b04439/src/OT/Layout/Common/Coverage.hh#L208-L210>
-        s.check_ops(population.min(plan.font_num_glyphs))?;
+        s.check_ops(population)?;
         let range_count = self.range_count();
         if range_count as usize > plan.font_num_glyphs {
             return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
@@ -553,7 +566,11 @@ impl<'a> SubsetTable<'a> for CoverageFormat2<'a> {
             } else {
                 let mut retained = Vec::new();
                 let mut last = 0u32;
+                let mut glyphs_left = population;
                 for r in self.range_records() {
+                    if glyphs_left == 0 {
+                        break;
+                    }
                     // Break out of loop for overlapping/reversed/broken tables.
                     let start = r.start_glyph_id().to_u32();
                     let end = r.end_glyph_id().to_u32();
@@ -561,10 +578,12 @@ impl<'a> SubsetTable<'a> for CoverageFormat2<'a> {
                         break;
                     }
                     last = end + 1;
-                    retained
-                        .extend(r.iter().filter_map(|g| {
-                            map_gsub_glyph(&plan.glyph_map_gsub, GlyphId::from(g))
-                        }));
+                    let count = r.population().min(glyphs_left);
+                    glyphs_left -= count;
+                    retained.extend(
+                        (start..start + count as u32)
+                            .filter_map(|g| map_gsub_glyph(&plan.glyph_map_gsub, GlyphId::new(g))),
+                    );
                 }
                 retained
             };
@@ -1120,6 +1139,8 @@ pub(crate) fn find_duplicate_features(
 pub(crate) struct PruneLangSysContext<'a> {
     script_count: u16,
     langsys_feature_count: u32,
+    // counts each Script and LangSys for every record that leads to it
+    ops: OpsWalk<'a>,
     // IN: retained feature indices map:
     // duplicate features will be mapped to the same value
     feature_index_map: &'a FastHashMap<u16, u16>,
@@ -1130,25 +1151,31 @@ pub(crate) struct PruneLangSysContext<'a> {
 }
 
 impl<'a> PruneLangSysContext<'a> {
-    pub(crate) fn new(feature_index_map: &'a FastHashMap<u16, u16>) -> Self {
+    pub(crate) fn new(
+        feature_index_map: &'a FastHashMap<u16, u16>,
+        budget: &'a mut OpsBudget,
+    ) -> Self {
         Self {
             script_count: 0,
             langsys_feature_count: 0,
+            ops: budget.walk(),
             feature_index_map,
             feature_indices: IntSet::empty(),
             script_langsys_map: FastHashMap::default(),
         }
     }
 
-    fn visit_script(&mut self) -> bool {
-        let ret = self.script_count < MAX_SCRIPTS;
+    fn visit_script(&mut self, script: &Script) -> bool {
+        if self.script_count >= MAX_SCRIPTS {
+            return false;
+        }
         self.script_count += 1;
-        ret
+        self.ops.visit(script)
     }
 
-    fn visit_langsys(&mut self, feature_count: u16) -> bool {
-        self.langsys_feature_count += u32::from(feature_count);
-        self.langsys_feature_count < MAX_LANGSYS_FEATURE_COUNT
+    fn visit_langsys(&mut self, langsys: &LangSys) -> bool {
+        self.langsys_feature_count += u32::from(langsys.feature_index_count());
+        self.langsys_feature_count < MAX_LANGSYS_FEATURE_COUNT && self.ops.visit(langsys)
     }
 
     fn collect_langsys_features(&mut self, langsys: &LangSys) {
@@ -1171,21 +1198,21 @@ impl<'a> PruneLangSysContext<'a> {
             }));
     }
 
-    fn check_equal(&self, la: &LangSys, lb: &LangSys) -> bool {
-        if la.required_feature_index() != lb.required_feature_index() {
-            return false;
-        }
-
-        let iter_a = la
+    /// The retained features of `langsys`, each as the feature it is a duplicate of.
+    fn retained_features<'b>(&'b self, langsys: &'b LangSys) -> impl Iterator<Item = u16> + 'b {
+        langsys
             .feature_indices()
             .iter()
-            .filter_map(|i| self.feature_index_map.get(&i.get()));
-        let iter_b = lb
-            .feature_indices()
-            .iter()
-            .filter_map(|i| self.feature_index_map.get(&i.get()));
+            .filter_map(|i| self.feature_index_map.get(&i.get()).copied())
+    }
 
-        iter_a.eq(iter_b)
+    /// Whether `langsys` is redundant with the `default` LangSys of its script, whose
+    /// [`retained_features`](Self::retained_features) are `default_features`.
+    fn check_equal(&self, langsys: &LangSys, default: &LangSys, default_features: &[u16]) -> bool {
+        langsys.required_feature_index() == default.required_feature_index()
+            && self
+                .retained_features(langsys)
+                .eq(default_features.iter().copied())
     }
 
     fn add_script_langsys(&mut self, script_index: u16, langsys_index: u16) {
@@ -1197,45 +1224,54 @@ impl<'a> PruneLangSysContext<'a> {
     }
 
     pub(crate) fn prune_script_langsys(&mut self, script_index: u16, script: &Script) {
-        if script.lang_sys_count() == 0 && script.default_lang_sys_offset().is_null() {
+        let lang_sys_records = script.lang_sys_records();
+        if lang_sys_records.is_empty() && script.default_lang_sys_offset().is_null() {
             return;
         }
 
-        if !self.visit_script() {
+        if !self.visit_script(script) {
             return;
         }
 
         if let Some(Ok(default_langsys)) = script.default_lang_sys() {
-            if self.visit_langsys(default_langsys.feature_index_count()) {
-                self.collect_langsys_features(&default_langsys);
+            // Over the limits, the LangSys records below would not be visited either.
+            if !self.visit_langsys(&default_langsys) {
+                return;
             }
+            self.collect_langsys_features(&default_langsys);
+            if lang_sys_records.is_empty() {
+                return;
+            }
+            // Read the default once, not again for each LangSys it is compared with: a
+            // comparison then reads no more than the other LangSys, which is counted.
+            let default_features: Vec<_> = self.retained_features(&default_langsys).collect();
 
-            for (i, langsys_rec) in script.lang_sys_records().iter().enumerate() {
+            for (i, langsys_rec) in lang_sys_records.iter().enumerate() {
                 if langsys_rec.lang_sys_offset().is_null() {
                     continue;
                 }
                 let Ok(l) = langsys_rec.lang_sys(script.offset_data()) else {
                     return;
                 };
-                if !self.visit_langsys(l.feature_index_count()) {
+                if !self.visit_langsys(&l) {
                     return;
                 }
 
-                if self.check_equal(&l, &default_langsys) {
+                if self.check_equal(&l, &default_langsys, &default_features) {
                     continue;
                 }
                 self.collect_langsys_features(&l);
                 self.add_script_langsys(script_index, i as u16);
             }
         } else {
-            for (i, langsys_rec) in script.lang_sys_records().iter().enumerate() {
+            for (i, langsys_rec) in lang_sys_records.iter().enumerate() {
                 if langsys_rec.lang_sys_offset().is_null() {
                     continue;
                 }
                 let Ok(l) = langsys_rec.lang_sys(script.offset_data()) else {
                     return;
                 };
-                if !self.visit_langsys(l.feature_index_count()) {
+                if !self.visit_langsys(&l) {
                     return;
                 }
                 self.collect_langsys_features(&l);
@@ -1693,12 +1729,15 @@ impl SubsetTable<'_> for FeatureParams<'_> {
         s: &mut Serializer,
         _args: (),
     ) -> Result<(), SerializeErrorFlags> {
-        let ret = match self {
-            FeatureParams::StylisticSet(table) => s.embed_bytes(table.min_table_bytes()),
-            FeatureParams::Size(table) => s.embed_bytes(table.min_table_bytes()),
-            FeatureParams::CharacterVariant(table) => s.embed_bytes(table.min_table_bytes()),
+        let bytes = match self {
+            FeatureParams::StylisticSet(table) => table.min_table_bytes(),
+            FeatureParams::Size(table) => table.min_table_bytes(),
+            FeatureParams::CharacterVariant(table) => table.min_table_bytes(),
         };
-        ret.map(|_| ())
+        // FeatureParams are not counted along with the offsets that lead to them, so
+        // any number of offsets can share one that is many times their size.
+        s.check_ops(bytes.len())?;
+        s.embed_bytes(bytes).map(|_| ())
     }
 }
 
@@ -2085,7 +2124,10 @@ mod test {
     use super::*;
     use font_test_data::bebuffer::BeBuffer;
     use read_fonts::{
-        tables::gpos::{PairPos, PositionSubtables},
+        tables::{
+            gpos::{PairPos, PositionSubtables},
+            layout::{SizeParams, StylisticSetParams},
+        },
         types::GlyphId,
         FontRef, TableProvider,
     };
@@ -3238,5 +3280,137 @@ mod test {
             Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)
         );
         assert!(s.in_error());
+    }
+
+    #[test]
+    fn feature_params_subset_charges_serializer_ops_budget() {
+        // FeatureParams::subset charges the copied table's byte length against
+        // Serializer::check_ops so shared FeatureParams cannot multiply copies
+        // without bound.
+        let cv_bytes = BeBuffer::new()
+            .extend([0u16, 0, 0, 0, 0, 0, 100u16])
+            .extend(std::iter::repeat_n(0u8, 300))
+            .to_vec();
+        let cv = FeatureParams::CharacterVariant(
+            CharacterVariantParams::read(FontData::new(&cv_bytes)).unwrap(),
+        );
+        assert_eq!(cv_bytes.len(), 314);
+
+        let plan = Plan::default();
+        let mut s = Serializer::new(1024).unwrap();
+        s.start_serialize().unwrap();
+        // Leave 500 ops: one 314-byte copy fits, a second copy exceeds budget.
+        s.check_ops((1 << 28) - 500).unwrap();
+        assert!(cv.subset(&plan, &mut s, ()).is_ok());
+        assert!(!s.in_error());
+        assert_eq!(
+            cv.subset(&plan, &mut s, ()),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)
+        );
+        assert!(s.in_error());
+
+        // StylisticSet (4 bytes) and Size (10 bytes) params are also charged.
+        let ss_bytes = [0u8; 4];
+        let ss = FeatureParams::StylisticSet(
+            StylisticSetParams::read(FontData::new(&ss_bytes)).unwrap(),
+        );
+        let size_bytes = [0u8; 10];
+        let size = FeatureParams::Size(SizeParams::read(FontData::new(&size_bytes)).unwrap());
+
+        let mut s = Serializer::new(1024).unwrap();
+        s.start_serialize().unwrap();
+        s.check_ops((1 << 28) - 12).unwrap();
+        assert!(size.subset(&plan, &mut s, ()).is_ok());
+        assert_eq!(
+            ss.subset(&plan, &mut s, ()),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)
+        );
+        assert!(s.in_error());
+    }
+
+    #[test]
+    fn prune_langsys_compares_retained_features_with_default() {
+        // Features 0 and 1 are retained, 2 is a duplicate of 1, and 5 is not retained.
+        let feature_index_map: FastHashMap<u16, u16> =
+            [(0, 0), (1, 1), (2, 1)].into_iter().collect();
+        // The required feature and the feature indices of the default LangSys of a
+        // Script, and of the LangSys of each of its records.
+        let default: (u16, &[u16]) = (0xFFFF, &[5, 0, 5, 1]);
+        let langsys: [(u16, &[u16]); 7] = [
+            // the retained features of the default, and the same through a duplicate
+            (0xFFFF, &[0, 1]),
+            (0xFFFF, &[0, 5, 2]),
+            // another order, fewer, more, none, and another required feature
+            (0xFFFF, &[1, 0]),
+            (0xFFFF, &[0]),
+            (0xFFFF, &[0, 1, 0]),
+            (0xFFFF, &[]),
+            (0, &[0, 1]),
+        ];
+
+        // The default LangSys follows the LangSys records, and the others follow it.
+        let count = langsys.len() as u16;
+        let mut offset = 4 + 6 * count;
+        let mut buf = BeBuffer::new()
+            .push(1u16)
+            .push(Tag::new(b"latn"))
+            .extend([8u16, offset, count]);
+        offset += 6 + 2 * default.1.len() as u16;
+        for (_, features) in &langsys {
+            buf = buf.push(Tag::new(b"ENG ")).push(offset);
+            offset += 6 + 2 * features.len() as u16;
+        }
+        for (required_feature, features) in std::iter::once(&default).chain(&langsys) {
+            buf = buf
+                .extend([0, *required_feature, features.len() as u16])
+                .extend(features.iter().copied());
+        }
+        let bytes = buf.to_vec();
+        let script_list = ScriptList::read(FontData::new(&bytes)).unwrap();
+
+        let mut budget = OpsBudget::new(script_list.offset_data());
+        let mut c = PruneLangSysContext::new(&feature_index_map, &mut budget);
+        let (script_langsys_map, features) = c.prune_langsys(&script_list, &IntSet::all());
+        // Only the LangSys that differ from the default are kept, and only the retained
+        // features of the default and of those.
+        assert_eq!(script_langsys_map.len(), 1);
+        assert!(script_langsys_map[&0].iter().eq(2..count));
+        assert!(features.iter().eq(0..2));
+        assert!(!budget.exceeded);
+    }
+
+    #[test]
+    fn test_subset_coverage_overlapping_ranges() {
+        // The first range covers all the 10 glyphs of the font, and those are all
+        // that is charged to the budget. The ranges after it must not be walked
+        // as well, nor make the table look large enough to search it for every
+        // glyph instead: a search for glyph 9 in [0, 9], [0, 8], [0, 8] fails.
+        let inputs = [
+            BeBuffer::new().extend([2u16, 2, 0, 9, 0, 0, 9, 10]),
+            BeBuffer::new().extend([2u16, 3, 0, 9, 0, 0, 8, 10, 0, 8, 19]),
+            BeBuffer::new()
+                .push(4u16)
+                .extend([2, 0, 9, 0, 0, 9, 10].map(Uint24::new)),
+            BeBuffer::new()
+                .push(4u16)
+                .extend([3, 0, 9, 0, 0, 8, 10, 0, 8, 19].map(Uint24::new)),
+        ];
+        let mut plan = Plan {
+            font_num_glyphs: 10,
+            ..Default::default()
+        };
+        plan.glyphset_gsub.extend((0..10).map(GlyphId::new));
+        plan.glyph_map_gsub = (0..10).map(GlyphId::new).collect();
+        for data in &inputs {
+            let coverage = CoverageTable::read(FontData::new(data)).unwrap();
+            assert!(coverage.population() > plan.font_num_glyphs);
+            let mut s = Serializer::new(1024).unwrap();
+            s.start_serialize().unwrap();
+            coverage.subset(&plan, &mut s, ()).unwrap();
+            s.end_serialize();
+            let subset_bytes = s.copy_bytes();
+            let subset = CoverageTable::read(FontData::new(&subset_bytes)).unwrap();
+            assert!(subset.iter().eq((0..10).map(GlyphId::new)));
+        }
     }
 }

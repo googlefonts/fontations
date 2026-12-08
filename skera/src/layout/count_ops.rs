@@ -5,7 +5,8 @@ use read_fonts::{
     collections::IntSet,
     tables::{
         gdef::{
-            AttachList, AttachPoint, Gdef, LigCaretList, LigCaretList2, LigGlyph, MarkGlyphSets,
+            AttachList, AttachPoint, CaretValue, CaretValueFormat1, CaretValueFormat2,
+            CaretValueFormat3, Gdef, LigCaretList, LigCaretList2, LigGlyph, MarkGlyphSets,
             SelectedLigCaretList,
         },
         gpos::{
@@ -30,10 +31,11 @@ use read_fonts::{
             ChainedSequenceContextFormat3, ChainedSequenceContextFormat4,
             ChainedSequenceContextFormat5, ChainedSequenceRule, ChainedSequenceRule2,
             ChainedSequenceRuleSet, ChainedSequenceRuleSet2, ClassDef, ClassSequenceRule,
-            ClassSequenceRuleSet, ClassSequenceRuleSet2, CoverageTable, SequenceContext,
-            SequenceContextFormat1, SequenceContextFormat2, SequenceContextFormat3,
-            SequenceContextFormat4, SequenceContextFormat5, SequenceContextFormat6, SequenceRule,
-            SequenceRule2, SequenceRuleSet, SequenceRuleSet2,
+            ClassSequenceRuleSet, ClassSequenceRuleSet2, CoverageTable, Device,
+            DeviceOrVariationIndex, SequenceContext, SequenceContextFormat1,
+            SequenceContextFormat2, SequenceContextFormat3, SequenceContextFormat4,
+            SequenceContextFormat5, SequenceContextFormat6, SequenceRule, SequenceRule2,
+            SequenceRuleSet, SequenceRuleSet2, VariationIndex,
         },
     },
     types::{GlyphId, Scalar},
@@ -68,11 +70,15 @@ pub(crate) fn count_gdef_ops(gdef: &Gdef, budget: &mut OpsBudget) -> bool {
 /// HarfBuzz's sanitizer counts the same for every subtable of a table before
 /// it subsets any of them.
 ///
-/// Unlike the sanitizer, this doesn't follow the offsets to anchors, caret
-/// values and device tables, which is most of the offsets of a GPOS table.
-/// The first two are a few bytes each, so the offset that leads to one is
-/// count enough, and device tables are counted when they are copied, by
+/// Unlike the sanitizer, this doesn't follow the offsets to GPOS anchors and
+/// device tables, which is most of the offsets of a GPOS table; device tables
+/// are counted when they are copied, by
 /// [`Serializer::check_ops`](crate::serialize::Serializer::check_ops).
+///
+/// The caret values of GDEF are followed, along with their Device or
+/// VariationIndex tables: any number of LigGlyph offsets can share a LigGlyph,
+/// so an offset of two bytes is no count of the two tables that are serialized
+/// for it.
 pub(crate) trait CountOps {
     /// Counts what a walk reads of this table for a subset of `glyphs`. False
     /// once the walk is out of budget.
@@ -190,6 +196,8 @@ count_ops_of_format! {
     MarkLigPos: Format1, Format2;
     MarkMarkPos: Format1, Format2;
     SelectedLigCaretList: Original, Extended;
+    CaretValue: Format1, Format2, Format3;
+    DeviceOrVariationIndex: Device, VariationIndex;
 }
 
 count_ops! {
@@ -259,7 +267,12 @@ count_ops! {
     AttachPoint;
     LigCaretList -> coverage, lig_glyphs;
     LigCaretList2 -> coverage, lig_glyphs;
-    LigGlyph;
+    LigGlyph -> caret_values;
+    CaretValueFormat1;
+    CaretValueFormat2;
+    CaretValueFormat3 -> device;
+    Device;
+    VariationIndex;
     MarkGlyphSets -> coverages;
 }
 
@@ -433,27 +446,63 @@ count_ops_of_class_pairs! {
 mod test {
     use super::*;
     use font_test_data::bebuffer::BeBuffer;
-    use read_fonts::FontData;
+    use read_fonts::{FontData, MinByteRange};
 
     #[test]
     fn test_count_gdef_ops() {
-        // The `count` LigGlyph offsets of a LigCaretList lead to one LigGlyph of 100 carets.
+        // The `count` LigGlyph offsets of a LigCaretList lead to one LigGlyph, and its
+        // 100 caret offsets to one CaretValue with a VariationIndex table.
         let within_budget = |count: u16| {
             let data = BeBuffer::new()
                 .extend([1u16, 0, 0, 0, 12, 0])
-                .extend([210 + 2 * count, count])
+                .extend([218 + 2 * count, count])
                 .extend(std::iter::repeat_n(4 + 2 * count, usize::from(count)))
                 .push(100u16)
                 .extend(std::iter::repeat_n(202u16, 100))
-                .extend([1u16, 100])
+                .extend([3u16, 100, 6])
+                .extend([0u16, 0, 0x8000])
                 .extend([2u16, 1, 1, count, 0]);
             let gdef = Gdef::read(FontData::new(&data)).unwrap();
             count_gdef_ops(&gdef, &mut OpsBudget::new(gdef.offset_data()))
         };
 
-        // 50 reads of the 202 byte LigGlyph are within 64 times the 332 bytes of the table
-        assert!(within_budget(50));
-        // but 300 reads are not within 64 times 832 bytes
-        assert!(!within_budget(300));
+        // 10 reads of the 202 byte LigGlyph, and of the 6 byte CaretValue and the 6 byte
+        // VariationIndex behind each of its 100 offsets, are within 64 times the 260 bytes
+        // of the table
+        assert!(within_budget(10));
+        // but 20 reads are not within 64 times 280 bytes, though they would be without
+        // either the CaretValues or the VariationIndex tables
+        assert!(!within_budget(20));
+    }
+
+    #[test]
+    fn test_count_ops_of_truncated_table() {
+        // The `count` offsets of a rule set lead to one rule with 100 backtrack classes,
+        // which declares `lookup_count` lookup records.
+        let within_budget = |count: u16, lookup_count: u16| {
+            let data = BeBuffer::new()
+                .push(count)
+                .extend(std::iter::repeat_n(2 + 2 * count, usize::from(count)))
+                .push(100u16)
+                .extend(std::iter::repeat_n(1u16, 100))
+                .extend([1u16, 0, lookup_count]);
+            let rule_set = ChainedClassSequenceRuleSet::read(FontData::new(&data)).unwrap();
+            let rule = rule_set.chained_class_seq_rules().get(0).unwrap();
+            assert_eq!(rule.backtrack_sequence().len(), 100);
+            assert_eq!(rule.min_table_bytes().is_empty(), lookup_count != 0);
+            rule_set.count_ops(
+                &mut OpsBudget::new(rule_set.offset_data()).walk(),
+                &IntSet::all(),
+            )
+        };
+
+        // 50 reads of the 208 byte rule are within 64 times the 310 bytes of the table
+        assert!(within_budget(50, 0));
+        // but 300 reads are not within 64 times 810 bytes
+        assert!(!within_budget(300, 0));
+        // A rule with more lookup records than there is data for is as much to read,
+        assert!(!within_budget(300, u16::MAX));
+        // and counts as no more than the whole table, however much it declares.
+        assert!(within_budget(50, u16::MAX));
     }
 }

@@ -181,6 +181,7 @@ fn extended_class_pairs_keep_16bit_class_counts_and_large_offsets() {
         .push(Uint24::new(1))
         .to_vec();
     let mut plan = Plan {
+        font_num_glyphs: 131073,
         glyph_map_gsub: vec![crate::INVALID_GID; 131073],
         ..Default::default()
     };

@@ -104,8 +104,9 @@ impl LayoutClosure for Gpos<'_> {
         &self,
         duplicate_feature_index_map: &FastHashMap<u16, u16>,
         layout_scripts: &IntSet<Tag>,
+        budget: &mut OpsBudget,
     ) -> (FastHashMap<u16, IntSet<u16>>, IntSet<u16>) {
-        let mut c = PruneLangSysContext::new(duplicate_feature_index_map);
+        let mut c = PruneLangSysContext::new(duplicate_feature_index_map, budget);
         let Ok(script_list) = self.script_list() else {
             return (c.script_langsys_map(), c.feature_indices());
         };
@@ -137,12 +138,15 @@ impl LayoutClosure for Gpos<'_> {
 
         let mut budget = OpsBudget::new(self.offset_data());
         let feature_indices = self.prune_features(&lookup_indices, feature_indices, &mut budget);
-        budget.record(Gpos::TAG, plan);
         let duplicate_feature_index_map =
             self.find_duplicate_features(&lookup_indices, feature_indices);
 
-        let (script_langsys_map, feature_indices) =
-            self.prune_langsys(&duplicate_feature_index_map, &plan.layout_scripts);
+        let (script_langsys_map, feature_indices) = self.prune_langsys(
+            &duplicate_feature_index_map,
+            &plan.layout_scripts,
+            &mut budget,
+        );
+        budget.record(Gpos::TAG, plan);
 
         plan.gpos_lookups = remap_indices(lookup_indices);
 
@@ -442,8 +446,9 @@ mod test {
         duplicate_feature_index_map.insert(2, 2);
         duplicate_feature_index_map.insert(4, 2);
 
+        let mut budget = OpsBudget::new(gpos.offset_data());
         let (script_langsys_map, features) =
-            gpos.prune_langsys(&duplicate_feature_index_map, &layout_scripts);
+            gpos.prune_langsys(&duplicate_feature_index_map, &layout_scripts, &mut budget);
         // script langsys map is empty cause all langsys duplicate with default langsys
         assert!(script_langsys_map.is_empty());
         assert_eq!(features.len(), 3);
@@ -455,7 +460,7 @@ mod test {
         layout_scripts.clear();
         layout_scripts.insert(Tag::new(b"arab"));
         let (script_langsys_map, features) =
-            gpos.prune_langsys(&duplicate_feature_index_map, &layout_scripts);
+            gpos.prune_langsys(&duplicate_feature_index_map, &layout_scripts, &mut budget);
         // script langsys map is still empty cause all langsys duplicate with default langsys
         assert!(script_langsys_map.is_empty());
         assert_eq!(features.len(), 1);

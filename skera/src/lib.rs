@@ -1570,6 +1570,7 @@ pub(crate) trait LayoutClosure {
         &self,
         duplicate_feature_index_map: &FastHashMap<u16, u16>,
         layout_scripts: &IntSet<Tag>,
+        budget: &mut layout::OpsBudget,
     ) -> (FastHashMap<u16, IntSet<u16>>, IntSet<u16>);
 
     fn closure_glyphs_lookups_features(&self, plan: &mut Plan);

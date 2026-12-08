@@ -8,46 +8,55 @@ pub(super) fn subset_coverage(
     plan: &Plan,
     s: &mut Serializer,
 ) -> Result<(), SerializeErrorFlags> {
-    let population = coverage.population();
+    // Ranges that overlap hold more glyphs than the font has. HarfBuzz takes
+    // no more than that many, so neither walk below may cost more than that.
+    let population = coverage.population().min(plan.font_num_glyphs);
     // The glyphs are walked once for every offset that leads to this table,
     // and a range of them takes a few bytes.
-    s.check_ops(population.min(plan.font_num_glyphs))?;
+    s.check_ops(population)?;
     let glyph_set = &plan.glyphset_gsub;
-    let retained_glyphs: Vec<_> = if population as u64 > glyph_set.len() * coverage.cost() as u64 {
-        glyph_set
-            .iter()
-            .filter(|&gid| coverage.get(gid).is_some())
-            .filter_map(|gid| map_gsub_glyph(&plan.glyph_map_gsub, gid))
-            .collect()
-    } else {
-        let mut retained = Vec::new();
-        match coverage {
-            CoverageTable::Format4(sub) => {
-                let mut last = 0u32;
-                for r in sub.range_records() {
-                    // Break out of loop for overlapping/reversed/broken tables.
-                    let start = r.start_glyph_id().to_u32();
-                    let end = r.end_glyph_id().to_u32();
-                    if start < last || end < start {
-                        break;
+    let retained_glyphs: Vec<_> =
+        if population as u64 > glyph_set.len() * coverage.cost() as u64 {
+            glyph_set
+                .iter()
+                .filter(|&gid| coverage.get(gid).is_some())
+                .filter_map(|gid| map_gsub_glyph(&plan.glyph_map_gsub, gid))
+                .collect()
+        } else {
+            let mut retained = Vec::new();
+            match coverage {
+                CoverageTable::Format4(sub) => {
+                    let mut last = 0u32;
+                    let mut glyphs_left = population;
+                    for r in sub.range_records() {
+                        if glyphs_left == 0 {
+                            break;
+                        }
+                        // Break out of loop for overlapping/reversed/broken tables.
+                        let start = r.start_glyph_id().to_u32();
+                        let end = r.end_glyph_id().to_u32();
+                        if start < last || end < start {
+                            break;
+                        }
+                        last = end + 1;
+                        let count = r.population().min(glyphs_left);
+                        glyphs_left -= count;
+                        retained.extend((start..start + count as u32).filter_map(|gid| {
+                            map_gsub_glyph(&plan.glyph_map_gsub, GlyphId::new(gid))
+                        }));
                     }
-                    last = end + 1;
+                }
+                _ => {
                     retained.extend(
-                        r.iter()
+                        coverage
+                            .iter()
+                            .take(population)
                             .filter_map(|gid| map_gsub_glyph(&plan.glyph_map_gsub, gid)),
                     );
                 }
             }
-            _ => {
-                retained.extend(
-                    coverage
-                        .iter()
-                        .filter_map(|gid| map_gsub_glyph(&plan.glyph_map_gsub, gid)),
-                );
-            }
-        }
-        retained
-    };
+            retained
+        };
     if retained_glyphs.is_empty() {
         return Err(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY);
     }
