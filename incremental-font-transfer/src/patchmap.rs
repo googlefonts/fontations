@@ -56,26 +56,6 @@ struct IftTable {
     entries: Vec<Entry>,
 }
 
-/// Fast union helper avoiding O(N * pages) scans when merging small inclusive sets.
-fn fast_union_intset(dst: &mut IntSet<u32>, src: &IntSet<u32>) {
-    if src.is_empty() {
-        return;
-    }
-    if dst.is_empty() {
-        *dst = src.clone();
-        return;
-    }
-    if !dst.is_inverted() {
-        if let Some(it) = src.inclusive_iter() {
-            if src.len() <= 32 {
-                dst.extend_unsorted(it);
-                return;
-            }
-        }
-    }
-    dst.union(src);
-}
-
 /// Compact representation of a union of non-empty `FeatureSet`s used as an OR-term.
 /// `Empty` means no feature predicate is present (returns `false`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -217,6 +197,156 @@ impl ResidualEntries {
     }
 }
 
+/// Direct-indexed BMP page table (pages 0..128 covering U+0000..=U+FFFF) with an all-zero
+/// sentinel page at `pages[0]` for branchless O(1) per-page lookup and 64-byte-packed pages.
+#[derive(Clone, Debug)]
+struct BmpPageLut {
+    bmp_lut: [u8; 128],
+    pages: Vec<[u64; 8]>,
+    non_bmp: IntSet<u32>,
+    is_empty: bool,
+    has_non_bmp: bool,
+    fallback_all_in_intset: bool,
+}
+
+impl Default for BmpPageLut {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BmpPageLut {
+    fn new() -> Self {
+        Self {
+            bmp_lut: [0u8; 128],
+            pages: vec![[0u64; 8]],
+            non_bmp: IntSet::empty(),
+            is_empty: true,
+            has_non_bmp: false,
+            fallback_all_in_intset: false,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.is_empty
+    }
+
+    fn union_intset(&mut self, src: &IntSet<u32>) {
+        if src.is_empty() {
+            return;
+        }
+        if self.fallback_all_in_intset {
+            self.non_bmp.union(src);
+            self.is_empty = self.non_bmp.is_empty();
+            return;
+        }
+        let Some(src_pages) = src.inclusive_pages() else {
+            // Rare inverted source set: materialize existing BMP bits into `non_bmp`.
+            for major in 0u32..128 {
+                let idx = self.bmp_lut[major as usize];
+                if idx != 0 {
+                    for (w, &word) in self.pages[idx as usize].iter().enumerate() {
+                        let mut bits = word;
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros();
+                            self.non_bmp.insert((major << 9) | ((w as u32) << 6) | tz);
+                            bits &= bits - 1;
+                        }
+                    }
+                }
+            }
+            self.non_bmp.union(src);
+            self.fallback_all_in_intset = true;
+            self.is_empty = self.non_bmp.is_empty();
+            return;
+        };
+
+        for (major, words) in src_pages {
+            let mut non_zero = 0;
+            for &w in words {
+                non_zero |= w;
+            }
+            if non_zero == 0 {
+                continue;
+            }
+            self.is_empty = false;
+            if major < 128 {
+                let idx = self.bmp_lut[major as usize];
+                if idx == 0 {
+                    let new_idx = self.pages.len() as u8;
+                    self.bmp_lut[major as usize] = new_idx;
+                    self.pages.push(*words);
+                } else {
+                    for (dst, &src) in self.pages[idx as usize].iter_mut().zip(words.iter()) {
+                        *dst |= src;
+                    }
+                }
+            } else {
+                self.has_non_bmp = true;
+                for (w, &word) in words.iter().enumerate() {
+                    let mut bits = word;
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros();
+                        self.non_bmp.insert((major << 9) | ((w as u32) << 6) | tz);
+                        bits &= bits - 1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn intersects_set(&self, query: &IntSet<u32>) -> bool {
+        if self.is_empty {
+            return false;
+        }
+        if self.fallback_all_in_intset {
+            return self.non_bmp.intersects_set(query);
+        }
+        if let Some(q_pages) = query.inclusive_pages() {
+            for (major, b) in q_pages {
+                if major < 128 {
+                    let a = &self.pages[self.bmp_lut[major as usize] as usize];
+                    let mut acc = 0;
+                    for (&aw, &bw) in a.iter().zip(b.iter()) {
+                        acc |= aw & bw;
+                    }
+                    if acc != 0 {
+                        return true;
+                    }
+                } else if self.has_non_bmp {
+                    return self.non_bmp.intersects_set(query);
+                } else {
+                    return false;
+                }
+            }
+            return false;
+        }
+        self.intersects_inverted(query)
+    }
+
+    #[cold]
+    fn intersects_inverted(&self, query: &IntSet<u32>) -> bool {
+        for major in 0u32..128 {
+            let idx = self.bmp_lut[major as usize];
+            if idx != 0 {
+                for (w, &word) in self.pages[idx as usize].iter().enumerate() {
+                    let mut bits = word;
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros();
+                        if query.contains((major << 9) | ((w as u32) << 6) | tz) {
+                            return true;
+                        }
+                        bits &= bits - 1;
+                    }
+                }
+            }
+        }
+        self.has_non_bmp && self.non_bmp.intersects_set(query)
+    }
+}
+
 /// Cross-table exact monotone boolean index for `PatchMap::has_intersecting_patches`.
 ///
 /// Reduces the monotone DAG of active entries across IFT and IFTX via:
@@ -230,17 +360,20 @@ enum FastIntersectionIndex {
     #[default]
     Empty,
     AlwaysTrue,
-    Exact {
-        codepoints: IntSet<u32>,
-        features: CompactFeatureSet,
-        design_space: CompactDesignSpace,
-        residual: Option<Box<ResidualEntries>>,
-    },
+    Exact(Box<ExactIndex>),
+}
+
+#[derive(Clone, Debug)]
+struct ExactIndex {
+    codepoints: BmpPageLut,
+    features: CompactFeatureSet,
+    design_space: CompactDesignSpace,
+    residual: Option<Box<ResidualEntries>>,
 }
 
 impl FastIntersectionIndex {
     fn build(tables: &[Option<IftTable>; 2]) -> Self {
-        let mut exact_codepoints = IntSet::<u32>::empty();
+        let mut exact_codepoints = BmpPageLut::new();
         let mut exact_features = CompactFeatureSet::Empty;
         let mut exact_design_space = CompactDesignSpace::Empty;
         let mut raw_residuals: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
@@ -265,7 +398,7 @@ impl FastIntersectionIndex {
                     match (has_cp, has_ft, has_ds) {
                         (false, false, false) => return Self::AlwaysTrue,
                         (true, false, false) => {
-                            fast_union_intset(&mut exact_codepoints, &e.subset_definition.codepoints)
+                            exact_codepoints.union_intset(&e.subset_definition.codepoints)
                         }
                         (false, true, false) => {
                             exact_features.union(&e.subset_definition.feature_tags)
@@ -330,7 +463,7 @@ impl FastIntersectionIndex {
                     match (has_cp, has_ft, has_ds) {
                         (false, false, false) => return Self::AlwaysTrue,
                         (true, false, false) => {
-                            fast_union_intset(&mut exact_codepoints, &e.subset_definition.codepoints)
+                            exact_codepoints.union_intset(&e.subset_definition.codepoints)
                         }
                         (false, true, false) => {
                             exact_features.union(&e.subset_definition.feature_tags)
@@ -359,12 +492,12 @@ impl FastIntersectionIndex {
         {
             Self::Empty
         } else {
-            Self::Exact {
+            Self::Exact(Box::new(ExactIndex {
                 codepoints: exact_codepoints,
                 features: exact_features,
                 design_space: exact_design_space,
                 residual,
-            }
+            }))
         }
     }
 
@@ -373,22 +506,17 @@ impl FastIntersectionIndex {
         match self {
             Self::Empty => false,
             Self::AlwaysTrue => true,
-            Self::Exact {
-                codepoints,
-                features,
-                design_space,
-                residual,
-            } => {
-                if !codepoints.is_empty() && codepoints.intersects_set(&subset.codepoints) {
+            Self::Exact(exact) => {
+                if exact.codepoints.intersects_set(&subset.codepoints) {
                     return true;
                 }
-                if features.intersects(&subset.feature_tags) {
+                if exact.features.intersects(&subset.feature_tags) {
                     return true;
                 }
-                if design_space.intersects(&subset.design_space) {
+                if exact.design_space.intersects(&subset.design_space) {
                     return true;
                 }
-                if let Some(residual) = residual {
+                if let Some(residual) = &exact.residual {
                     return residual.has_intersecting(tables, subset);
                 }
                 false
@@ -3055,6 +3183,7 @@ mod tests {
         inverted_cp.remove(1);
         inverted_cp.remove(2);
         inverted_cp.remove(10);
+        inverted_cp.remove(0x1F600);
 
         let queries = vec![
             SubsetDefinition::default(),
@@ -3063,6 +3192,8 @@ mod tests {
             SubsetDefinition::codepoints([2].into_iter().collect()),
             SubsetDefinition::codepoints([10].into_iter().collect()),
             SubsetDefinition::codepoints([99].into_iter().collect()),
+            SubsetDefinition::codepoints([0x1F600].into_iter().collect()),
+            SubsetDefinition::codepoints([0x1F601].into_iter().collect()),
             SubsetDefinition::new(inverted_cp.clone(), FeatureSet::default(), DesignSpace::default()),
             SubsetDefinition::new(IntSet::from([1]), f_smcp.clone(), DesignSpace::default()),
             SubsetDefinition::new(IntSet::from([10]), f_smcp.clone(), DesignSpace::default()),
@@ -3088,7 +3219,7 @@ mod tests {
             ],
             vec![],
         );
-        // Case 3: Conjunctive with ignored children (non-absorbed!) + factored (cp&feat) + factored (cp&ds) + semantic absorption
+        // Case 3: Conjunctive with ignored children (non-absorbed!) + multi-dim leaves + non-BMP
         let pm_complex = build_pm(
             vec![
                 // 0: ignored cp {10}
@@ -3097,8 +3228,8 @@ mod tests {
                 make_entry(&[], f_smcp.clone(), DesignSpace::default(), &[], false, true),
                 // 2: active conjunctive [0, 1] => cp {10} AND feat {smcp}
                 make_entry(&[], FeatureSet::default(), DesignSpace::default(), &[0, 1], true, false),
-                // 3: active cp-only {1}
-                make_entry(&[1], FeatureSet::default(), DesignSpace::default(), &[], false, false),
+                // 3: active cp-only {1, 0x1F600}
+                make_entry(&[1, 0x1F600], FeatureSet::default(), DesignSpace::default(), &[], false, false),
                 // 4: active (cp {1} AND feat {liga}) -> semantically absorbed by 3!
                 make_entry(&[1], f_liga.clone(), DesignSpace::default(), &[], false, false),
                 // 5: active (cp {20} AND feat {liga}) -> factored cp_feat
@@ -3118,8 +3249,16 @@ mod tests {
                 make_entry(&[], FeatureSet::default(), DesignSpace::default(), &[0], false, false),
             ],
         );
+        // Case 4: BMP-only codepoints queried with inverted set excluding all of them
+        let pm_bmp_exact = build_pm(
+            vec![make_entry(&[1, 2], FeatureSet::default(), DesignSpace::default(), &[], false, false)],
+            vec![],
+        );
 
-        for (case_idx, pm) in [&pm_empty, &pm_always, &pm_complex].into_iter().enumerate() {
+        for (case_idx, pm) in [&pm_empty, &pm_always, &pm_complex, &pm_bmp_exact]
+            .into_iter()
+            .enumerate()
+        {
             for q in &queries {
                 assert_eq!(
                     pm.has_intersecting_patches(q),

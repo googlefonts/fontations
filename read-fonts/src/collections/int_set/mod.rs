@@ -128,6 +128,16 @@ impl<T: Domain> IntSet<T> {
         u32_iter.map(|v| T::from_u32(InDomain(v)))
     }
 
+    /// If this is an inclusive membership set then returns an iterator over `(major_value, page_words)`
+    /// pairs in ascending `major_value` order; otherwise returns `None`.
+    #[inline]
+    pub fn inclusive_pages(&self) -> Option<impl Iterator<Item = (u32, &[u64; 8])> + '_> {
+        match &self.0 {
+            Membership::Inclusive(s) => Some(s.iter_page_words()),
+            Membership::Exclusive(_) => None,
+        }
+    }
+
     /// If this is an inclusive membership set then returns an iterator over the members, otherwise returns `None`.
     pub fn inclusive_iter(&self) -> Option<impl DoubleEndedIterator<Item = T> + '_> {
         match &self.0 {

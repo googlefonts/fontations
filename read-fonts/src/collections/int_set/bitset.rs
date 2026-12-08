@@ -473,6 +473,16 @@ impl U32Set {
         self.process(|a, b| BitPage::subtract(b, a), other);
     }
 
+    /// Iterates over `(major_value, page_words)` pairs in ascending `major_value` order.
+    ///
+    /// Each `major_value` covers `[major_value * 512, major_value * 512 + 511]`.
+    #[inline]
+    pub fn iter_page_words(&self) -> impl Iterator<Item = (u32, &[u64; 8])> + '_ {
+        self.page_map
+            .iter()
+            .map(|info| (info.major_value, self.pages[info.index as usize].storage()))
+    }
+
     /// Iterator over the members of this set. In sorted order (ascending).
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = u32> + '_ {
         self.iter_non_empty_pages().flat_map(|(major, page)| {
