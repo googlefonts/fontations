@@ -145,8 +145,8 @@ fi
 echo
 
 cd "$manifest_dir"
-# fontconfig uses this custom cfg for optional WOFF2 support. Its manifest
-# denies warnings, so register the name with rustc's cfg checker while leaving
-# the condition disabled for this compatibility check.
-RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--check-cfg=cfg(have_woff2)" \
+# fontconfig uses these custom cfgs for optional WOFF and WOFF2 support. Its
+# manifest denies warnings, so register the names with rustc's cfg checker
+# while leaving the conditions disabled for this compatibility check.
+RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--check-cfg=cfg(have_woff) --check-cfg=cfg(have_woff2)" \
     cargo check --manifest-path "$harness/Cargo.toml"
