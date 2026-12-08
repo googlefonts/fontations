@@ -51,11 +51,20 @@ impl BitPage {
     }
 
     /// Returns true if this page has any members in common with `other`.
+    #[inline]
     pub(crate) fn intersects_set(&self, other: &BitPage) -> bool {
-        self.storage
-            .iter()
-            .zip(other.storage.iter())
-            .any(|(a, b)| (*a & *b) != 0)
+        // Accumulate across the whole 64-byte page without early exit so LLVM
+        // can unroll and auto-vectorize this into branchless SIMD (unlike
+        // `.any()`, which lowers to a 7-branch scalar chain).
+        //
+        // Verified to lower to `<8 x i64>` vector ops with no branches on
+        // x86-64 (SSE2, SSE4.2, AVX2, AVX-512) and ARM (AArch64/ARMv7 NEON,
+        // and fully unrolled scalar on thumbv7em).
+        let mut acc = 0;
+        for (a, b) in self.storage.iter().zip(other.storage.iter()) {
+            acc |= *a & *b;
+        }
+        acc != 0
     }
 
     /// Returns true if this page is a subset of `other`.
