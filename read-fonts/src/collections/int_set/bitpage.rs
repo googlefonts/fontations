@@ -50,6 +50,12 @@ impl BitPage {
         self.len() == 0
     }
 
+    /// Returns the raw 512-bit storage words of this page.
+    #[inline]
+    pub(crate) fn storage(&self) -> &[u64; 8] {
+        &self.storage
+    }
+
     /// Returns true if this page has any members in common with `other`.
     #[inline]
     pub(crate) fn intersects_set(&self, other: &BitPage) -> bool {
