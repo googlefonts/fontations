@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use std::collections::hash_map;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
+use crate::FastHashMap as HashMap;
 use std::io::Cursor;
 use std::io::Read;
 
@@ -470,7 +470,7 @@ impl<'a, 'b> EntryDecoder<'a, 'b> {
 
         // Design space
         if let Some(design_space_segments) = entry_data.design_space_segments() {
-            let mut ranges = HashMap::<Tag, RangeSet<Fixed>>::new();
+            let mut ranges = HashMap::<Tag, RangeSet<Fixed>>::default();
 
             for dss in design_space_segments {
                 if dss.start() > dss.end() {

@@ -28,6 +28,7 @@ font-types = { workspace = true }
 skrifa = { workspace = true }
 skera = { workspace = true }
 shared-brotli-patch-decoder = { workspace = true, default-features = false }
+foldhash = { workspace = true }
 woff2-patched = { version = "0.4.0", optional = true }
 clap = { version = "4.5.4", features = ["derive"], optional = true }
 regex = { version = "1.11.1", optional = true }

@@ -10,7 +10,7 @@
 //!    glyph id + table. The patch inserts these blobs into the table at the location for
 //!    the corresponding glyph id.
 
-use std::collections::HashMap;
+use crate::FastHashMap as HashMap;
 
 use crate::patch_group::PatchInfo;
 
@@ -222,7 +222,7 @@ impl IncrementalFontPatchBase for &[u8] {
 #[cfg(test)]
 mod tests {
 
-    use std::collections::HashMap;
+    use crate::FastHashMap as HashMap;
 
     use font_test_data::ift::{
         codepoints_only, glyf_u16_glyph_patches, glyph_keyed_patch_header, table_keyed_patch,
@@ -260,7 +260,7 @@ mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([
+            HashMap::from_iter([
                 (IFT_TAG, ift_table.as_slice()),
                 (IFTX_TAG, iftx_table.as_slice()),
             ]),
@@ -291,7 +291,7 @@ mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([(IFT_TAG, ift_table.as_slice())]),
+            HashMap::from_iter([(IFT_TAG, ift_table.as_slice())]),
         );
 
         let patch = table_keyed_patch();
@@ -318,7 +318,7 @@ mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([(IFT_TAG, ift_table.as_slice())]),
+            HashMap::from_iter([(IFT_TAG, ift_table.as_slice())]),
         );
 
         let patch =
@@ -353,7 +353,7 @@ mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([(IFT_TAG, ift_table.as_slice())]),
+            HashMap::from_iter([(IFT_TAG, ift_table.as_slice())]),
         );
 
         let patch =

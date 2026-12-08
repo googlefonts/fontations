@@ -8,7 +8,7 @@ use incremental_font_transfer::patchmap::{
 };
 use read_fonts::collections::{IntSet, RangeSet};
 use read_fonts::FontRef;
-use std::collections::HashMap;
+use incremental_font_transfer::FastHashMap as HashMap;
 use std::path::{Path, PathBuf};
 
 type PatchData = HashMap<PatchUrl, UrlStatus>;
@@ -121,7 +121,7 @@ fn default_feature_set() -> FeatureSet {
 
 fn default_design_space() -> DesignSpace {
     let wght = Fixed::from_i32(400);
-    DesignSpace::Ranges(HashMap::from([(
+    DesignSpace::Ranges(HashMap::from_iter([(
         Tag::new(b"wght"),
         RangeSet::from_iter([wght..=wght]),
     )]))
@@ -260,7 +260,7 @@ fn bench_has_intersecting_patches_false(c: &mut Criterion) {
         let initial_subset = entry.initial_subset();
         let (_, satisfied_bytes, _) = entry.prepare_expansion_request(
             entry.font_bytes(),
-            PatchData::new(),
+            PatchData::default(),
             initial_subset.clone(),
         );
         let satisfied_map = PatchMap::new(&FontRef::new(&satisfied_bytes).unwrap()).unwrap();
@@ -284,7 +284,7 @@ fn bench_has_intersecting_patches_true(c: &mut Criterion) {
     for entry in FONTS {
         let (_, satisfied_bytes, _) = entry.prepare_expansion_request(
             entry.font_bytes(),
-            PatchData::new(),
+            PatchData::default(),
             entry.initial_subset(),
         );
         let satisfied_map = PatchMap::new(&FontRef::new(&satisfied_bytes).unwrap()).unwrap();
@@ -307,7 +307,7 @@ fn bench_intersecting_patches_new_subset(c: &mut Criterion) {
     for entry in FONTS {
         let (_, satisfied_bytes, _) = entry.prepare_expansion_request(
             entry.font_bytes(),
-            PatchData::new(),
+            PatchData::default(),
             entry.initial_subset(),
         );
         let satisfied_map = PatchMap::new(&FontRef::new(&satisfied_bytes).unwrap()).unwrap();
@@ -352,7 +352,7 @@ fn bench_apply_patches_incremental(c: &mut Criterion) {
     for entry in FONTS {
         let (_, satisfied_bytes, applied_statuses) = entry.prepare_expansion_request(
             entry.font_bytes(),
-            PatchData::new(),
+            PatchData::default(),
             entry.initial_subset(),
         );
         let (expansion, _, _) = entry.prepare_expansion_request(
@@ -394,7 +394,7 @@ fn bench_apply_patches_all(c: &mut Criterion) {
     for entry in FONTS {
         let (expansion, _, _) = entry.prepare_expansion_request(
             entry.font_bytes(),
-            PatchData::new(),
+            PatchData::default(),
             SubsetDefinition::all(),
         );
 

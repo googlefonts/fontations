@@ -11,6 +11,8 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 
+pub type FastHashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::FixedState>;
+
 pub mod font_patch;
 pub mod glyph_keyed;
 pub mod patch_group;
@@ -21,7 +23,8 @@ pub mod url_templates;
 
 #[cfg(test)]
 mod testdata {
-    use std::{collections::HashMap, iter};
+    use crate::FastHashMap as HashMap;
+    use std::iter;
 
     use font_test_data::bebuffer::BeBuffer;
     use skrifa::Tag;
@@ -113,7 +116,7 @@ mod testdata {
         test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([(Tag::new(b"IFT "), vec![0, 0, 0, 0].as_slice())]),
+            HashMap::from_iter([(Tag::new(b"IFT "), vec![0, 0, 0, 0].as_slice())]),
         )
     }
 }

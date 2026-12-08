@@ -30,7 +30,8 @@ use read_fonts::{
 use shared_brotli_patch_decoder::SharedBrotliDecoder;
 use skera::serialize::{OffsetWhence, SerializeErrorFlags, Serializer};
 use skrifa::GlyphId;
-use std::collections::{BTreeSet, HashMap};
+use crate::FastHashMap as HashMap;
+use std::collections::BTreeSet;
 use std::ops::{Range, RangeInclusive};
 
 use write_fonts::FontBuilder;
@@ -1092,11 +1093,8 @@ impl GlyphDataOffsetArray for CFFAndCharStrings<'_> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::{
-        collections::{BTreeSet, HashMap},
-        io::Write,
-        iter,
-    };
+    use crate::FastHashMap as HashMap;
+    use std::{collections::BTreeSet, io::Write, iter};
 
     use brotlic::CompressorWriter;
     use read_fonts::{
@@ -1209,7 +1207,7 @@ pub(crate) mod tests {
         let expected_font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([(IFT_TAG, vec![0b0001_0000, 0, 0, 0].as_slice())]),
+            HashMap::from_iter([(IFT_TAG, vec![0b0001_0000, 0, 0, 0].as_slice())]),
         );
         let expected_font = FontRef::new(&expected_font).unwrap();
         check_tables_equal(&expected_font, &patched, BTreeSet::default());
@@ -1285,7 +1283,7 @@ pub(crate) mod tests {
         let font = test_font_for_patching_with_loca_mod(
             false, // force long loca
             |_| {},
-            HashMap::from([(IFT_TAG, vec![0, 0, 0, 0].as_slice())]),
+            HashMap::from_iter([(IFT_TAG, vec![0, 0, 0, 0].as_slice())]),
         );
         let font = FontRef::new(&font).unwrap();
 
@@ -1356,7 +1354,7 @@ pub(crate) mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([(IFTX_TAG, vec![0, 0, 0, 0].as_slice())]),
+            HashMap::from_iter([(IFTX_TAG, vec![0, 0, 0, 0].as_slice())]),
         );
         let font = FontRef::new(&font).unwrap();
 
@@ -1429,7 +1427,7 @@ pub(crate) mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([
+            HashMap::from_iter([
                 (Gvar::TAG, gvar.as_slice()),
                 (Tag::new(b"IFT "), vec![0, 0, 0, 0].as_slice()),
             ]),
@@ -1491,7 +1489,7 @@ pub(crate) mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([
+            HashMap::from_iter([
                 (Gvar::TAG, gvar.as_slice()),
                 (Tag::new(b"IFT "), vec![0, 0, 0, 0].as_slice()),
             ]),
@@ -1553,7 +1551,7 @@ pub(crate) mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([
+            HashMap::from_iter([
                 (Gvar::TAG, gvar.as_slice()),
                 (Tag::new(b"IFT "), vec![0, 0, 0, 0].as_slice()),
             ]),
@@ -1614,7 +1612,7 @@ pub(crate) mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([
+            HashMap::from_iter([
                 (Gvar::TAG, gvar.as_slice()),
                 (Tag::new(b"IFT "), vec![0, 0, 0, 0].as_slice()),
             ]),
@@ -1680,7 +1678,7 @@ pub(crate) mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([
+            HashMap::from_iter([
                 (Gvar::TAG, gvar.as_slice()),
                 (Tag::new(b"IFT "), vec![0, 0, 0, 0].as_slice()),
             ]),
@@ -1745,7 +1743,7 @@ pub(crate) mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([
+            HashMap::from_iter([
                 (Gvar::TAG, gvar.as_slice()),
                 (Tag::new(b"IFT "), vec![0, 0, 0, 0].as_slice()),
             ]),
@@ -1825,7 +1823,7 @@ pub(crate) mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([
+            HashMap::from_iter([
                 (Gvar::TAG, gvar.as_slice()),
                 (Tag::new(b"IFT "), vec![0, 0, 0, 0].as_slice()),
             ]),

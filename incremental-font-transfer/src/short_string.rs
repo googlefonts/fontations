@@ -263,7 +263,7 @@ impl ShortStorage {
 mod tests {
     use super::*;
     use std::collections::hash_map::DefaultHasher;
-    use std::collections::HashMap;
+    use crate::FastHashMap as HashMap;
     use std::hash::{Hash, Hasher};
 
     #[test]

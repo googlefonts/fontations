@@ -2,11 +2,8 @@
 //!
 //! This command line tool executes the IFT extension algorithm (<https://w3c.github.io/IFT/Overview.html#extend-font-subset>) on an IFT font.
 
-use std::{
-    collections::{BTreeSet, HashMap},
-    io::Cursor,
-    str::FromStr,
-};
+use incremental_font_transfer::FastHashMap as HashMap;
+use std::{collections::BTreeSet, io::Cursor, str::FromStr};
 
 use clap::Parser;
 use font_types::{Fixed, Tag};

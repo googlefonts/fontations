@@ -5,9 +5,10 @@
 
 use read_fonts::{tables::ift::CompatibilityId, FontRef, ReadError, TableProvider};
 use shared_brotli_patch_decoder::{BuiltInBrotliDecoder, SharedBrotliDecoder};
+use crate::FastHashMap as HashMap;
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
 };
 
 use crate::{
@@ -680,7 +681,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use crate::FastHashMap as HashMap;
 
     use super::*;
     use crate::{
@@ -1077,7 +1078,7 @@ mod tests {
                 partial(2, cid_1(), 24),
             ],
             // Entry 3 is marked as already loaded which gives it priority
-            &HashMap::from([(PatchUrl::new("//foo.bar/0C"), UrlStatus::Pending(vec![]))]),
+            &HashMap::from_iter([(PatchUrl::new("//foo.bar/0C"), UrlStatus::Pending(vec![]))]),
             Some(cid_1()),
             Some(cid_2()),
         )
@@ -1102,7 +1103,7 @@ mod tests {
                 partial(2, cid_1(), 24),
             ],
             // Entry 1 and 3 are marked as already loaded which gives it priority
-            &HashMap::from([
+            &HashMap::from_iter([
                 (PatchUrl::new("//foo.bar/04"), UrlStatus::Pending(vec![])),
                 (PatchUrl::new("//foo.bar/0C"), UrlStatus::Pending(vec![])),
             ]),
@@ -1855,7 +1856,7 @@ mod tests {
         let g = PatchGroup::select_next_patches(font, &Default::default(), &s).unwrap();
 
         assert!(g.has_urls());
-        let mut patch_data = HashMap::from([
+        let mut patch_data = HashMap::from_iter([
             (
                 PatchUrl::new("foo/04"),
                 UrlStatus::Pending(table_keyed_patch().as_slice().to_vec()),
@@ -1880,7 +1881,7 @@ mod tests {
 
         assert_eq!(
             patch_data,
-            HashMap::from([
+            HashMap::from_iter([
                 (PatchUrl::new("foo/04"), UrlStatus::Applied,),
                 (
                     PatchUrl::new("foo/bar"),
@@ -1912,7 +1913,7 @@ mod tests {
         let g = PatchGroup::select_next_patches(font, &Default::default(), &s).unwrap();
 
         assert!(g.has_urls());
-        let mut patch_data = HashMap::from([
+        let mut patch_data = HashMap::from_iter([
             (
                 PatchUrl::new("foo/04"),
                 UrlStatus::Pending(table_keyed_patch().as_slice().to_vec()),
@@ -1939,7 +1940,7 @@ mod tests {
 
         assert_eq!(
             patch_data,
-            HashMap::from([
+            HashMap::from_iter([
                 (PatchUrl::new("foo/04"), UrlStatus::Applied,),
                 (
                     PatchUrl::new("foo/bar"),
@@ -1961,7 +1962,7 @@ mod tests {
         let s = SubsetDefinition::codepoints([5].into_iter().collect());
         let g = PatchGroup::select_next_patches(font, &Default::default(), &s).unwrap();
 
-        let mut patch_data = HashMap::from([(
+        let mut patch_data = HashMap::from_iter([(
             PatchUrl::new("foo/04"),
             UrlStatus::Pending(table_keyed_patch().as_slice().to_vec()),
         )]);
@@ -1980,7 +1981,7 @@ mod tests {
 
         assert_eq!(
             patch_data,
-            HashMap::from([(PatchUrl::new("foo/04"), UrlStatus::Applied,),])
+            HashMap::from_iter([(PatchUrl::new("foo/04"), UrlStatus::Applied,),])
         );
 
         // IFTX
@@ -1990,7 +1991,7 @@ mod tests {
         let s = SubsetDefinition::codepoints([5].into_iter().collect());
         let g = PatchGroup::select_next_patches(font, &Default::default(), &s).unwrap();
 
-        let mut patch_data = HashMap::from([(
+        let mut patch_data = HashMap::from_iter([(
             PatchUrl::new("foo/04"),
             UrlStatus::Pending(table_keyed_patch().as_slice().to_vec()),
         )]);
@@ -2009,7 +2010,7 @@ mod tests {
 
         assert_eq!(
             patch_data,
-            HashMap::from([(PatchUrl::new("foo/04"), UrlStatus::Applied,),])
+            HashMap::from_iter([(PatchUrl::new("foo/04"), UrlStatus::Applied,),])
         );
     }
 
@@ -2034,7 +2035,7 @@ mod tests {
         patch_2.write_at("patch[0]", Tag::new(b"tab4"));
         patch_2.write_at("patch[1]", Tag::new(b"tab5"));
 
-        let mut patch_data = HashMap::from([
+        let mut patch_data = HashMap::from_iter([
             (
                 PatchUrl::new("foo/04"),
                 UrlStatus::Pending(table_keyed_patch().as_slice().to_vec()),
@@ -2084,7 +2085,7 @@ mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([
+            HashMap::from_iter([
                 (IFT_TAG, ift_builder.as_slice()),
                 (IFTX_TAG, iftx_builder.as_slice()),
                 (Tag::new(b"tab1"), "abcdef\n".as_bytes()),
@@ -2099,7 +2100,7 @@ mod tests {
         let patch_iftx =
             assemble_glyph_keyed_patch(glyph_keyed_patch_header(), glyf_u16_glyph_patches());
 
-        let mut patch_data = HashMap::from([
+        let mut patch_data = HashMap::from_iter([
             (
                 PatchUrl::new("foo/04"),
                 UrlStatus::Pending(patch_ift.as_slice().to_vec()),
@@ -2145,7 +2146,7 @@ mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([
+            HashMap::from_iter([
                 (IFT_TAG, ift_builder.as_slice()),
                 (IFTX_TAG, iftx_builder.as_slice()),
             ]),
@@ -2165,7 +2166,7 @@ mod tests {
         header.write_at("compatibility_id", 7u32);
         let patch2 = assemble_glyph_keyed_patch(header, patch2);
 
-        let mut patch_data = HashMap::from([
+        let mut patch_data = HashMap::from_iter([
             (
                 PatchUrl::new("foo/04"),
                 UrlStatus::Pending(patch1.as_slice().to_vec()),
@@ -2195,7 +2196,7 @@ mod tests {
 
         assert_eq!(
             patch_data,
-            HashMap::from([
+            HashMap::from_iter([
                 (PatchUrl::new("foo/04"), UrlStatus::Applied,),
                 (PatchUrl::new("foo/08"), UrlStatus::Applied,),
             ])
@@ -2244,7 +2245,7 @@ mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([
+            HashMap::from_iter([
                 (IFT_TAG, ift_builder.as_slice()),
                 (IFTX_TAG, iftx_builder.as_slice()),
             ]),
@@ -2258,7 +2259,7 @@ mod tests {
         let patch =
             assemble_glyph_keyed_patch(glyph_keyed_patch_header(), glyf_u16_glyph_patches());
 
-        let mut patch_data = HashMap::from([(
+        let mut patch_data = HashMap::from_iter([(
             PatchUrl::new("foo/04"),
             UrlStatus::Pending(patch.as_slice().to_vec()),
         )]);
@@ -2281,7 +2282,7 @@ mod tests {
 
         assert_eq!(
             patch_data,
-            HashMap::from([(PatchUrl::new("foo/04"), UrlStatus::Applied,),])
+            HashMap::from_iter([(PatchUrl::new("foo/04"), UrlStatus::Applied,),])
         );
 
         // there should be one IFTX patch for foo/04 left now.
@@ -2352,7 +2353,7 @@ mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([
+            HashMap::from_iter([
                 (IFT_TAG, ift_builder.as_slice()),
                 (IFTX_TAG, iftx_builder.as_slice()),
             ]),
@@ -2399,7 +2400,7 @@ mod tests {
         let font = test_font_for_patching_with_loca_mod(
             true,
             |_| {},
-            HashMap::from([
+            HashMap::from_iter([
                 (IFT_TAG, ift_builder.as_slice()),
                 (IFTX_TAG, iftx_builder.as_slice()),
             ]),
