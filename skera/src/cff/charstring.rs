@@ -338,15 +338,17 @@ impl<'s> Recorder<'s> {
         let result = self.programs.get(&key).is_some_and(|p| {
             let mut pos = 0;
             for (&start, edit) in &p.edits {
-                if start < pos
-                    || p.data[pos..start].iter().any(|&b| b != 11)
-                    || edit.call.is_some_and(|t| !self.only_hints(t, known))
-                {
+                if start != pos || edit.call.is_some_and(|t| !self.only_hints(t, known)) {
                     return false;
                 }
                 pos = edit.end;
             }
-            p.data[pos..].iter().all(|&b| b == 11)
+            // No executed byte before an edit can be `return` (11), and a valid
+            // hint-only subroutine ends with at most one `return` byte (`[]` in
+            // CFF2, `[11]` in CFF1). Keep subroutines with extra trailing bytes
+            // conservatively so `only_hints` stays O(|edits|) without scanning
+            // unbounded `p.data` slices.
+            matches!(p.data.get(pos..), Some([] | [11]))
         });
         known.insert(key, result);
         result
@@ -998,6 +1000,71 @@ mod tests {
             .edits
             .values()
             .all(|e| e.call.is_none()));
+    }
+    #[test]
+    fn only_hints_keeps_trailing_bytes_without_scanning_data() {
+        // CFF2 empty (`[]`) and single-return (`[11]`) hint-only subroutines
+        // have their calls removed, while subroutines with unedited bytes
+        // before an edit or extra trailing bytes past `return` (including
+        // repeated `11` bytes) are kept conservatively without scanning `p.data`.
+        let empty = [];
+        let single_return = [11u8];
+        let trailing_returns = vec![11u8; 65_536];
+        let hint_with_trailing = [139u8, 149, 1, 11, 11];
+        let gap_before_edit = [139u8, 139, 21, 139, 149, 1, 11];
+        let caller = [32u8, 29, 11];
+
+        let mut rec = Recorder::default();
+        rec.program(Program::Global(0, 0), &empty);
+        rec.program(Program::Global(0, 1), &single_return);
+        rec.program(Program::Global(0, 2), &hint_with_trailing);
+        rec.edit(Program::Global(0, 2), 0, Edit { end: 3, call: None });
+        rec.program(Program::Global(0, 3), &gap_before_edit);
+        rec.edit(Program::Global(0, 3), 3, Edit { end: 6, call: None });
+        // Alias the large `[11; 65_536]` slice across many Font DICTs and
+        // subroutine indices: scanning `p.data` per key would read ~655 MB.
+        for fd in 0..100 {
+            for idx in 10..110 {
+                rec.program(Program::Global(fd, idx), &trailing_returns);
+            }
+        }
+        for (i, target) in [
+            Program::Global(0, 0),
+            Program::Global(0, 1),
+            Program::Global(0, 2),
+            Program::Global(0, 3),
+            Program::Global(0, 10),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let glyph = Program::Glyph(i as u32);
+            rec.program(glyph, &caller);
+            rec.edit(
+                glyph,
+                0,
+                Edit {
+                    end: 2,
+                    call: Some(target),
+                },
+            );
+        }
+
+        rec.remove_hint_calls();
+        assert!(rec.programs[&Program::Glyph(0)].edits[&0].call.is_none());
+        assert!(rec.programs[&Program::Glyph(1)].edits[&0].call.is_none());
+        assert_eq!(
+            rec.programs[&Program::Glyph(2)].edits[&0].call,
+            Some(Program::Global(0, 2))
+        );
+        assert_eq!(
+            rec.programs[&Program::Glyph(3)].edits[&0].call,
+            Some(Program::Global(0, 3))
+        );
+        assert_eq!(
+            rec.programs[&Program::Glyph(4)].edits[&0].call,
+            Some(Program::Global(0, 10))
+        );
     }
     #[test]
     fn flattener_bounds_materialized_values() {
