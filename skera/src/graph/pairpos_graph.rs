@@ -274,15 +274,27 @@ fn split_format2(graph: &mut Graph, table_idx: ObjIdx) -> Result<Vec<ObjIdx>, Re
         return Ok(Vec::new());
     }
 
-    let mut new_table_indices = Vec::new();
-    for i in 0..split_points.len() {
+    // Group the glyphs by the new subtable their class moves to in a single pass, rather than
+    // filtering the whole list once per split point. Each group keeps the Coverage order.
+    let mut split_glyph_classes = vec![Vec::new(); split_points.len()];
+    for &(g, class) in &table_info.glyph_classes {
+        // Classes before the first split point stay in the original subtable.
+        if class < split_points[0] || class >= table_info.class1_count {
+            continue;
+        }
+        let i = split_points.partition_point(|&p| p <= class) - 1;
+        split_glyph_classes[i].push((g, class));
+    }
+
+    let mut new_table_indices = Vec::with_capacity(split_points.len());
+    for (i, glyph_classes) in split_glyph_classes.iter().enumerate() {
         let start = split_points[i];
         let end = if i + 1 < split_points.len() {
             split_points[i + 1]
         } else {
             table_info.class1_count
         };
-        let new_idx = clone_range_format2(graph, start, end, &table_info)?;
+        let new_idx = clone_range_format2(graph, start, end, glyph_classes, &table_info)?;
         new_table_indices.push(new_idx);
     }
 
@@ -412,10 +424,12 @@ fn compute_format2_split_points(
     Ok(split_points)
 }
 
+// glyph_classes holds the glyphs of classes [start, end) with their classes, in Coverage order.
 fn clone_range_format2(
     graph: &mut Graph,
     start: u16,
     end: u16,
+    glyph_classes: &[(GlyphId, u16)],
     table_info: &Format2TableInfo,
 ) -> Result<ObjIdx, RepackError> {
     let num_new_class1 = end - start;
@@ -432,15 +446,11 @@ fn clone_range_format2(
 
     clone_class_records(graph, start, end, table_info, new_table_idx)?;
     // new coverage glyphs and classes
-    let cap = table_info.glyph_classes.len();
+    let cap = glyph_classes.len();
     let mut new_cov_glyphs = Vec::with_capacity(cap);
     let mut gid_and_new_classes = Vec::with_capacity(cap);
 
-    for &(g, class) in table_info
-        .glyph_classes
-        .iter()
-        .filter(|(_, c)| *c >= start && *c < end)
-    {
+    for &(g, class) in glyph_classes {
         new_cov_glyphs.push(g);
         gid_and_new_classes.push((g.to_u32(), u32::from(class - start)));
     }
@@ -1430,6 +1440,85 @@ pub(crate) mod test {
         for new_idx in new_tables {
             let new_table = ClassPairPos::from_graph(&mut graph, new_idx, layout).unwrap();
             assert_eq!(new_table.class1_count(), 1);
+        }
+    }
+
+    #[test]
+    fn test_split_format2_glyph_classes() {
+        // glyph 4 has class 0 and glyph 9 has a class that's out of range.
+        let glyph_classes = [
+            (1, 2),
+            (2, 4),
+            (3, 3),
+            (5, 5),
+            (6, 1),
+            (7, 2),
+            (8, 4),
+            (9, 7),
+            (10, 3),
+        ];
+        let class1_count = 6_u16;
+
+        let mut s = Serializer::new(1024 * 1024).unwrap();
+        s.start_serialize().unwrap();
+        s.push().unwrap();
+        let glyphs: Vec<_> = (1..=10_u16).map(GlyphId::from).collect();
+        CoverageTable::serialize(&mut s, &glyphs).unwrap();
+        let coverage = s.pop_pack(false).unwrap();
+        s.push().unwrap();
+        ClassDef::serialize(&mut s, &glyph_classes).unwrap();
+        let class_def1 = s.pop_pack(false).unwrap();
+        s.push().unwrap();
+        ClassDef::serialize(&mut s, &[(20, 1)]).unwrap();
+        let class_def2 = s.pop_pack(false).unwrap();
+        // Each class1 record has its own Device table: two fit in one subtable, three don't.
+        let devices: Vec<_> = (0..class1_count)
+            .map(|i| {
+                let mut bytes = vec![0; 30000];
+                bytes[..2].copy_from_slice(&i.to_be_bytes());
+                add_object(&mut s, &bytes, bytes.len(), false)
+            })
+            .collect();
+        s.push().unwrap();
+        s.embed(2_u16).unwrap();
+        add_offset(&mut s, coverage);
+        s.embed(0x10_u16).unwrap(); // XPlaDevice
+        s.embed(0_u16).unwrap();
+        add_offset(&mut s, class_def1);
+        add_offset(&mut s, class_def2);
+        s.embed(class1_count).unwrap();
+        s.embed(1_u16).unwrap();
+        for &device in &devices {
+            add_offset(&mut s, device);
+        }
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        let table_idx = graph.root_idx();
+        let new_tables = split_pairpos(&mut graph, table_idx).unwrap();
+        assert_eq!(new_tables.len(), 2);
+
+        // Each subtable covers the glyphs of its classes, in glyph order.
+        let expected: [&[(u16, u16)]; 3] = [
+            &[(4, 0), (6, 1)],
+            &[(1, 0), (3, 1), (7, 0), (10, 1)],
+            &[(2, 0), (5, 1), (8, 0)],
+        ];
+        let layout = ClassPairLayout::for_format(2).unwrap();
+        for (idx, expected) in std::iter::once(table_idx).chain(new_tables).zip(expected) {
+            let table = ClassPairPos::from_graph(&mut graph, idx, layout).unwrap();
+            assert_eq!(table.class1_count(), 2);
+            let coverage_idx = graph.index_for_position(idx, 2).unwrap();
+            let class_def1_idx = graph
+                .index_for_position(idx, layout.class_def1_pos)
+                .unwrap();
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|&(g, class)| (GlyphId::from(g), class))
+                .collect();
+            let actual = get_glyph_classes(&graph, coverage_idx, class_def1_idx).unwrap();
+            assert_eq!(actual, expected);
         }
     }
 }

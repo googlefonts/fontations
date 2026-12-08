@@ -43,8 +43,23 @@ pub(crate) fn split_markbase_pos(
 
     let mark_cov_glyphs = coverage_glyphs(graph, table_info.mark_coverage_idx)?;
     let num_split_points = split_points.len();
+    // Group marks by the new subtable their class moves to in a single pass.
+    let mut split_marks = vec![Vec::new(); num_split_points];
+    for ((i, &g), &class) in mark_cov_glyphs
+        .iter()
+        .enumerate()
+        .zip(table_info.mark_classes.iter())
+    {
+        let class_usize = class as usize;
+        if class_usize < split_points[0] || class_usize >= table_info.mark_class_count {
+            continue;
+        }
+        let split_idx = split_points.partition_point(|&p| p <= class_usize) - 1;
+        split_marks[split_idx].push((i, g, class));
+    }
+
     let mut out: Vec<ObjIdx> = Vec::with_capacity(num_split_points);
-    for i in 0..split_points.len() {
+    for (i, marks) in split_marks.iter().enumerate() {
         // [start,end) range
         let start = split_points[i];
         let end = if i < num_split_points - 1 {
@@ -53,13 +68,7 @@ pub(crate) fn split_markbase_pos(
             table_info.mark_class_count
         };
 
-        let new_idx = clone_range(
-            graph,
-            &table_info,
-            start as u16,
-            end as u16,
-            &mark_cov_glyphs,
-        )?;
+        let new_idx = clone_range(graph, &table_info, start as u16, end as u16, marks)?;
         out.push(new_idx);
     }
 
@@ -250,13 +259,14 @@ fn size_of_class_anchors(
 }
 
 // Create a new MarkBasePos that has all of the data for classes from [start, end).
+// `marks` holds `(mark_index, glyph, class)` entries for classes in [start, end) in Coverage order.
 // ref:<https://github.com/harfbuzz/harfbuzz/blob/aba63bb5f8cb6cfc77ee8cfc2700b3ed9c0838ef/src/graph/markbasepos-graph.hh#L412>
 fn clone_range(
     graph: &mut Graph,
     table_info: &TableInfo,
     start: u16,
     end: u16,
-    org_mark_cov_glyphs: &[GlyphId],
+    marks: &[(usize, GlyphId, u16)],
 ) -> Result<ObjIdx, RepackError> {
     let new_markbase_pos_idx = graph.new_vertex(MarkBasePosFormat1::MIN_SIZE)?;
     let new_mark_class_count = end - start;
@@ -275,16 +285,10 @@ fn clone_range(
     )?;
 
     // add new mark coverage
-    let cap = org_mark_cov_glyphs.len();
+    let cap = marks.len();
     let mut new_mark_glyphs = Vec::with_capacity(cap);
     let mut mark_classes = Vec::with_capacity(cap);
-    let org_mark_classes = &table_info.mark_classes;
-    for ((i, &g), &class) in org_mark_cov_glyphs
-        .iter()
-        .enumerate()
-        .zip(org_mark_classes.iter())
-        .filter(|(_, class)| (start..end).contains(class))
-    {
+    for &(i, g, class) in marks {
         new_mark_glyphs.push(g);
         mark_classes.push((i, class));
     }
@@ -703,5 +707,100 @@ mod test {
         assert_eq!(new_tables.len(), 1);
         let new_table = MarkBasePosFormat1::from_graph(&mut graph, new_tables[0]).unwrap();
         assert_eq!(new_table.mark_class_count(), mark_class_count - 1);
+    }
+
+    #[test]
+    fn test_split_mark_classes() {
+        let mark_glyph_classes: [(u16, u16); 9] = [
+            (1, 2),
+            (2, 4),
+            (3, 3),
+            (4, 0),
+            (5, 5),
+            (6, 1),
+            (7, 2),
+            (8, 4),
+            (9, 3),
+        ];
+        let mark_class_count = 6_u16;
+        let mut s = Serializer::new(1024 * 1024).unwrap();
+        s.start_serialize().unwrap();
+
+        // Each class has its own base anchor: two fit in one subtable, three don't.
+        let base_anchors: Vec<_> = (0..mark_class_count)
+            .map(|i| {
+                let mut bytes = vec![0; 30000];
+                bytes[..2].copy_from_slice(&i.to_be_bytes());
+                add_object(&mut s, &bytes, bytes.len(), false)
+            })
+            .collect();
+        let mark_anchor = add_object(&mut s, &[0, 1, 0, 0, 0, 0], 6, false);
+
+        s.push().unwrap();
+        s.embed(1_u16).unwrap();
+        for &anchor in &base_anchors {
+            add_offset(&mut s, anchor);
+        }
+        let base_array = s.pop_pack(false).unwrap();
+
+        s.push().unwrap();
+        s.embed(mark_glyph_classes.len() as u16).unwrap();
+        for &(_, class) in &mark_glyph_classes {
+            s.embed(class).unwrap();
+            add_offset(&mut s, mark_anchor);
+        }
+        let mark_array = s.pop_pack(false).unwrap();
+
+        s.push().unwrap();
+        s.embed(1_u16).unwrap();
+        s.embed(mark_glyph_classes.len() as u16).unwrap();
+        for &(glyph, _) in &mark_glyph_classes {
+            s.embed(glyph).unwrap();
+        }
+        let mark_coverage = s.pop_pack(false).unwrap();
+        let base_coverage = add_object(&mut s, &[0, 1, 0, 1, 0, 100], 6, false);
+
+        s.push().unwrap();
+        s.embed(1_u16).unwrap();
+        add_offset(&mut s, mark_coverage);
+        add_offset(&mut s, base_coverage);
+        s.embed(mark_class_count).unwrap();
+        add_offset(&mut s, mark_array);
+        add_offset(&mut s, base_array);
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        let table_idx = graph.root_idx();
+        let new_tables = split_markbase_pos(&mut graph, table_idx).unwrap();
+        assert_eq!(new_tables.len(), 2);
+
+        // Each subtable covers the marks of its classes, in Coverage order with remapped classes.
+        let expected: [&[(u16, u16)]; 3] = [
+            &[(4, 0), (6, 1)],
+            &[(1, 0), (3, 1), (7, 0), (9, 1)],
+            &[(2, 0), (5, 1), (8, 0)],
+        ];
+        for (idx, expected) in std::iter::once(table_idx).chain(new_tables).zip(expected) {
+            let table = MarkBasePosFormat1::from_graph(&mut graph, idx).unwrap();
+            assert_eq!(table.mark_class_count(), 2);
+            let mark_cov_idx = graph
+                .index_for_position(idx, MarkBasePosFormat1::MARK_COVERAGE_OFFSET_POS)
+                .unwrap();
+            let mark_array_idx = graph
+                .index_for_position(idx, MarkBasePosFormat1::MARK_ARRAY_OFFSET_POS)
+                .unwrap();
+            let glyphs = coverage_glyphs(&graph, mark_cov_idx).unwrap();
+            let mark_array = MarkArray::from_graph(&mut graph, mark_array_idx).unwrap();
+            let actual: Vec<_> = glyphs
+                .into_iter()
+                .zip(mark_array.iter_mark_index_and_class().map(|(_, c)| c))
+                .collect();
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|&(g, class)| (GlyphId::from(g), class))
+                .collect();
+            assert_eq!(actual, expected);
+        }
     }
 }
