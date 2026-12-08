@@ -217,11 +217,14 @@ impl ResidualEntries {
     }
 }
 
-/// Cross-table exact index for `PatchMap::has_intersecting_patches`.
+/// Cross-table exact monotone boolean index for `PatchMap::has_intersecting_patches`.
 ///
-/// Merges single-dimension active leaf entries across IFT and IFTX into exact union predicates
-/// (codepoints, features, design space), falling back to `EntryIntersectionCache` for
-/// multi-dimensional leaves and entries with child indices.
+/// Reduces the monotone DAG of active entries across IFT and IFTX via:
+/// 1. Reverse-order flattening of unconstrained disjunctive entries.
+/// 2. Forward-order exact graph absorption (dropping conjunctive entries with any implied child
+///    and disjunctive entries whose children are all implied).
+/// 3. Merging single-dimension leaves across both tables into exact union predicates, falling
+///    back to `EntryIntersectionCache` for any remaining complex entries.
 #[derive(Clone, Debug, Default)]
 enum FastIntersectionIndex {
     #[default]
@@ -244,29 +247,101 @@ impl FastIntersectionIndex {
 
         for (ti, table_opt) in tables.iter().enumerate() {
             let Some(table) = table_opt else { continue };
-            for (i, e) in table.entries.iter().enumerate() {
-                if e.ignored {
+            let entries = &table.entries;
+            let n = entries.len();
+            if n == 0 {
+                continue;
+            }
+
+            // Fast path when no entry has children: skip graph passes entirely.
+            if entries.iter().all(|e| e.child_indices.is_empty()) {
+                for (i, e) in entries.iter().enumerate() {
+                    if e.ignored {
+                        continue;
+                    }
+                    let has_cp = !e.subset_definition.codepoints.is_empty();
+                    let has_ft = !e.subset_definition.feature_tags.is_empty();
+                    let has_ds = !e.subset_definition.design_space.is_empty();
+                    match (has_cp, has_ft, has_ds) {
+                        (false, false, false) => return Self::AlwaysTrue,
+                        (true, false, false) => {
+                            fast_union_intset(&mut exact_codepoints, &e.subset_definition.codepoints)
+                        }
+                        (false, true, false) => {
+                            exact_features.union(&e.subset_definition.feature_tags)
+                        }
+                        (false, false, true) => {
+                            exact_design_space.union(&e.subset_definition.design_space)
+                        }
+                        _ => raw_residuals[ti].push(i),
+                    }
+                }
+                continue;
+            }
+
+            // Step 1: Reverse pass — flatten unconstrained disjunctive roots.
+            let mut in_top_or: Vec<bool> = entries.iter().map(|e| !e.ignored).collect();
+            for i in (0..n).rev() {
+                if !in_top_or[i] {
                     continue;
                 }
-                if !e.child_indices.is_empty() {
+                let e = &entries[i];
+                if !e.child_indices.is_empty()
+                    && !e.conjunctive_child_match
+                    && e.subset_definition.codepoints.is_empty()
+                    && e.subset_definition.feature_tags.is_empty()
+                    && e.subset_definition.design_space.is_empty()
+                {
+                    for &c in &e.child_indices {
+                        in_top_or[c] = true;
+                    }
+                    in_top_or[i] = false;
+                }
+            }
+
+            // Step 2: Forward pass — exact graph absorption (subsumption) elimination.
+            let mut implied = vec![false; n];
+            for i in 0..n {
+                let e = &entries[i];
+                let already_implied = if e.child_indices.is_empty() {
+                    false
+                } else if e.conjunctive_child_match {
+                    e.child_indices.iter().any(|&c| implied[c])
+                } else {
+                    e.child_indices.iter().all(|&c| implied[c])
+                };
+                if already_implied {
+                    in_top_or[i] = false;
+                    implied[i] = true;
+                } else if in_top_or[i] {
+                    implied[i] = true;
+                }
+            }
+
+            // Step 3: Partition surviving top-level OR terms into exact single-dim unions vs residual.
+            for (i, e) in entries.iter().enumerate() {
+                if !in_top_or[i] {
+                    continue;
+                }
+                if e.child_indices.is_empty() {
+                    let has_cp = !e.subset_definition.codepoints.is_empty();
+                    let has_ft = !e.subset_definition.feature_tags.is_empty();
+                    let has_ds = !e.subset_definition.design_space.is_empty();
+                    match (has_cp, has_ft, has_ds) {
+                        (false, false, false) => return Self::AlwaysTrue,
+                        (true, false, false) => {
+                            fast_union_intset(&mut exact_codepoints, &e.subset_definition.codepoints)
+                        }
+                        (false, true, false) => {
+                            exact_features.union(&e.subset_definition.feature_tags)
+                        }
+                        (false, false, true) => {
+                            exact_design_space.union(&e.subset_definition.design_space)
+                        }
+                        _ => raw_residuals[ti].push(i),
+                    }
+                } else {
                     raw_residuals[ti].push(i);
-                    continue;
-                }
-                let has_cp = !e.subset_definition.codepoints.is_empty();
-                let has_ft = !e.subset_definition.feature_tags.is_empty();
-                let has_ds = !e.subset_definition.design_space.is_empty();
-                match (has_cp, has_ft, has_ds) {
-                    (false, false, false) => return Self::AlwaysTrue,
-                    (true, false, false) => {
-                        fast_union_intset(&mut exact_codepoints, &e.subset_definition.codepoints)
-                    }
-                    (false, true, false) => {
-                        exact_features.union(&e.subset_definition.feature_tags)
-                    }
-                    (false, false, true) => {
-                        exact_design_space.union(&e.subset_definition.design_space)
-                    }
-                    _ => raw_residuals[ti].push(i),
                 }
             }
         }
