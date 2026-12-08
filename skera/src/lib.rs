@@ -43,9 +43,9 @@ use crate::repack::resolve_overflows;
 use gdef::CollectUsedMarkSets;
 use inc_bimap::IncBiMap;
 use layout::{
-    collect_feature_variations_name_ids, collect_features_with_retained_subs,
-    collect_variable_feature_indices, find_duplicate_features, prune_features,
-    remap_feature_indices, OpsWalk, PruneLangSysContext, SubsetLayoutContext,
+    collect_features_with_retained_subs, collect_layout_name_ids, collect_variable_feature_indices,
+    find_duplicate_features, prune_features, remap_feature_indices, OpsWalk, PruneLangSysContext,
+    SubsetLayoutContext,
 };
 pub use parsing_util::{
     parse_glyph_map, parse_name_ids, parse_name_languages, parse_tag_list, parse_unicodes,
@@ -380,8 +380,9 @@ pub struct Plan {
     /// The tables with a walk that ran out of its [`layout::OpsBudget`], which
     /// fail to subset: layout tables, COLR, and cmap and DMAP for their UVS
     /// tables. Also GDEF, COLR and BASE when their variation store has a
-    /// subtable that can't be read, and glyf when the retained glyphs exceed
-    /// [`MAX_GLYF_BYTES_FACTOR`].
+    /// subtable that can't be read, glyf when the retained glyphs exceed
+    /// [`MAX_GLYF_BYTES_FACTOR`], and CFF when seac closure exceeds its byte
+    /// or charstring operation budget.
     layout_ops_exceeded: IntSet<Tag>,
 
     //active old->new feature index map after removing redundant langsys and prune_features
@@ -780,14 +781,22 @@ impl Plan {
         }
     }
 
-    /// Counts what the glyph closure and the subsetter read of the UVS tables of
-    /// `cmap`, the `table_tag` table, and records in the plan if that is more than
-    /// its budget allows: the table then fails to subset.
-    fn uvs_ops_within_budget(&mut self, cmap: &Cmap, table_tag: Tag) -> bool {
-        let mut budget = layout::OpsBudget::new(cmap.offset_data());
-        let within_budget = crate::cmap::count_uvs_ops(cmap, &self.unicodes, &mut budget.walk());
-        budget.record(table_tag, self);
-        within_budget
+    /// Checks that the UVS tables of `cmap`, the `table_tag` table, stay within
+    /// its ops budget and closes its UVS glyphs; records `table_tag` in
+    /// `layout_ops_exceeded` if either runs out of budget so the table fails
+    /// to subset.
+    fn closure_cmap_glyphs(&mut self, cmap: &Cmap, table_tag: Tag) {
+        let mut walk = OpsWalk::new(cmap.offset_data());
+        if !crate::cmap::count_uvs_ops(cmap, &self.unicodes, &mut walk) {
+            self.layout_ops_exceeded.insert(table_tag);
+            return;
+        }
+        if cmap
+            .closure_glyphs(&self.unicodes, &mut self.glyphset_gsub)
+            .is_err()
+        {
+            self.layout_ops_exceeded.insert(table_tag);
+        }
     }
 
     fn populate_gids_to_retain(&mut self, font: &FontRef) {
@@ -796,16 +805,11 @@ impl Plan {
 
         //glyph closure for cmap
         if let Ok(cmap) = font.cmap() {
-            if self.uvs_ops_within_budget(&cmap, Cmap::TAG) {
-                cmap.closure_glyphs(&self.unicodes, &mut self.glyphset_gsub);
-            }
+            self.closure_cmap_glyphs(&cmap, Cmap::TAG);
         }
         if let Ok(dmap) = font.dmap() {
             // Keep cmap variants too: a zero DMAP variant falls back to cmap.
-            let dmap = dmap.as_cmap();
-            if self.uvs_ops_within_budget(&dmap, Dmap::TAG) {
-                dmap.closure_glyphs(&self.unicodes, &mut self.glyphset_gsub);
-            }
+            self.closure_cmap_glyphs(&dmap.as_cmap(), Dmap::TAG);
         }
 
         // Preserve MATH-to-GSUB dependencies before layout closure.
@@ -854,18 +858,21 @@ impl Plan {
             if bytes_budget < 0 {
                 self.layout_ops_exceeded.insert(Glyf::TAG);
             }
-            remove_invalid_gids(&mut self.glyphset, self.font_num_glyphs);
         } else {
             self.glyphset = self.glyphset_colred.clone();
-            // seac components cannot add anything when every valid glyph is
-            // already retained.
-            if !self.drop_tables.contains(Cff::TAG)
-                && self.glyphset.len() != self.font_num_glyphs as u64
-            {
-                cff::closure(font, &mut self.glyphset);
-                remove_invalid_gids(&mut self.glyphset, self.font_num_glyphs);
+        }
+        // seac components cannot add anything when every valid glyph is
+        // already retained.
+        if !self.drop_tables.contains(Cff::TAG)
+            && self.glyphset.len() != self.font_num_glyphs as u64
+        {
+            if let Some(data) = font.data_for_tag(Cff::TAG) {
+                if !cff::closure(data.as_bytes(), &mut self.glyphset) {
+                    self.layout_ops_exceeded.insert(Cff::TAG);
+                }
             }
         }
+        remove_invalid_gids(&mut self.glyphset, self.font_num_glyphs);
 
         self.nameid_closure(font);
         self.collect_layout_var_indices(font);

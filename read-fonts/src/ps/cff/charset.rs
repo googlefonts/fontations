@@ -103,8 +103,8 @@ impl<'a> Charset<'a> {
                 .map(|pos| GlyphId::new(pos as u32)),
             CharsetKind::Custom(custom) => match custom {
                 CustomCharset::Format0(fmt) => fmt.glyph_id(string_id, self.num_glyphs),
-                CustomCharset::Format1(fmt) => fmt.glyph_id(string_id),
-                CustomCharset::Format2(fmt) => fmt.glyph_id(string_id),
+                CustomCharset::Format1(fmt) => fmt.glyph_id(string_id, self.num_glyphs),
+                CustomCharset::Format2(fmt) => fmt.glyph_id(string_id, self.num_glyphs),
             },
         }
     }
@@ -167,8 +167,8 @@ impl Format1<'_> {
         string_id_from_ranges(self.ranges(), glyph_id)
     }
 
-    fn glyph_id(&self, string_id: Sid) -> Option<GlyphId> {
-        glyph_id_from_ranges(self.ranges(), string_id)
+    fn glyph_id(&self, string_id: Sid, num_glyphs: u32) -> Option<GlyphId> {
+        glyph_id_from_ranges(self.ranges(), string_id, num_glyphs)
     }
 }
 
@@ -177,8 +177,8 @@ impl Format2<'_> {
         string_id_from_ranges(self.ranges(), glyph_id)
     }
 
-    fn glyph_id(&self, string_id: Sid) -> Option<GlyphId> {
-        glyph_id_from_ranges(self.ranges(), string_id)
+    fn glyph_id(&self, string_id: Sid, num_glyphs: u32) -> Option<GlyphId> {
+        glyph_id_from_ranges(self.ranges(), string_id, num_glyphs)
     }
 }
 
@@ -211,20 +211,27 @@ fn string_id_from_ranges<T: CharsetRange>(ranges: &[T], glyph_id: GlyphId) -> Op
     None
 }
 
-fn glyph_id_from_ranges<T: CharsetRange>(ranges: &[T], string_id: Sid) -> Option<GlyphId> {
+fn glyph_id_from_ranges<T: CharsetRange>(
+    ranges: &[T],
+    string_id: Sid,
+    num_glyphs: u32,
+) -> Option<GlyphId> {
     let sid = string_id.to_u16() as u32;
     // notdef glyph is not explicitly mapped
     if sid == 0 {
-        return Some(GlyphId::NOTDEF);
+        return (num_glyphs > 0).then_some(GlyphId::NOTDEF);
     }
     let mut gid = 1u32;
     for range in ranges {
+        if gid >= num_glyphs {
+            break;
+        }
         let first = range.first();
         let n_left = range.n_left();
         let last = first.checked_add(n_left)?;
         if first <= sid && sid <= last {
             gid = gid.checked_add(sid - first)?;
-            return Some(GlyphId::new(gid));
+            return (gid < num_glyphs).then_some(GlyphId::new(gid));
         }
         gid = n_left
             .checked_add(1)
@@ -612,7 +619,33 @@ mod tests {
                 n_left: u32::MAX - 2,
             },
         ];
-        assert_eq!(glyph_id_from_ranges(&ranges, Sid::new(1)), None);
+        assert_eq!(glyph_id_from_ranges(&ranges, Sid::new(1), u32::MAX), None);
+    }
+
+    #[test]
+    fn glyph_id_from_ranges_stops_at_num_glyphs() {
+        // Missing SIDs must stop once gid reaches num_glyphs rather than
+        // scanning trailing ranges (rest of the CFF table).
+        let mut ranges = vec![
+            TestRange {
+                first: 10,
+                n_left: 2,
+            };
+            100_000
+        ];
+        ranges[99_999] = TestRange {
+            first: 500,
+            n_left: 0,
+        };
+        assert_eq!(
+            glyph_id_from_ranges(&ranges, Sid::new(12), 4),
+            Some(GlyphId::new(3))
+        );
+        for _ in 0..10_000 {
+            assert_eq!(glyph_id_from_ranges(&ranges, Sid::new(500), 4), None);
+            assert_eq!(glyph_id_from_ranges(&ranges, Sid::new(999), 4), None);
+        }
+        assert_eq!(glyph_id_from_ranges(&ranges, Sid::new(0), 0), None);
     }
 
     #[test]

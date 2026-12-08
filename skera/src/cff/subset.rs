@@ -2,7 +2,8 @@
 
 use super::{
     charstring::{
-        self, operand_stack, CharStringActions, Flattener, Interpreter, Program, Recorder, Value,
+        self, operand_stack, CharStringActions, Flattener, Interpreter, Program, Recorder, Sharing,
+        Value,
     },
     dict::{self, Entry},
     encoding,
@@ -12,6 +13,7 @@ use super::{
 use crate::{FastHashMap, Plan, SubsetFlags};
 use read_fonts::{
     collections::IntSet,
+    limits::{MAX_OPS_MAX, MAX_OPS_MIN},
     ps::{cff::index::Index, PredefinedEncoding},
     types::GlyphId,
 };
@@ -61,26 +63,52 @@ pub(super) fn closure(source: &Source, glyphs: &mut IntSet<GlyphId>) -> Result<(
         || source.fds.iter().any(|fd| index_contains(&fd.subrs, 14));
     let mut components = Vec::new();
     let mut stack = operand_stack::<Cff1>();
+    // Range-based charsets require a linear scan per random lookup. Decode the
+    // StandardEncoding SIDs (all <= 255) once on the first seac glyph so closure
+    // stays linear in the glyph count and ignores trailing range bytes.
+    // GID 0 (NOTDEF) marks an unresolved entry, matching HarfBuzz.
+    let mut sid_to_gid: Option<[GlyphId; 256]> = None;
+    let mut bytes_left = source.font.data().len();
+    let mut ops_left = charstring::max_ops(source.font.data().len());
     for gid in glyphs.iter() {
         let Ok(fd) = source.fd(gid) else { continue };
         let Some(data) = source.font.charstrings().get(gid.to_u32() as usize) else {
             continue;
         };
+        bytes_left = bytes_left.checked_sub(data.len()).ok_or(Error)?;
         if !super::charstring_may_end_in_seac(data, subrs_may_end_in_seac) {
             continue;
         }
         let mut rec = ();
-        let mut interp = Interpreter::<Cff1, _, _>::new(source, &mut rec, fd, false, &mut stack);
+        let mut interp =
+            Interpreter::<Cff1, _, _>::new(source, &mut rec, fd, false, &mut stack, &mut ops_left);
         if interp.run(Program::Glyph(gid.to_u32()), data).is_err() {
+            if ops_left == 0 {
+                return Err(Error);
+            }
             continue;
         }
         let Some((base, accent)) = interp.seac else {
             continue;
         };
+        let sid_to_gid = sid_to_gid.get_or_insert_with(|| {
+            let mut map = [GlyphId::NOTDEF; 256];
+            for (gid, sid) in charset.iter() {
+                let sid = usize::from(sid.to_u16());
+                if sid != 0 {
+                    if let Some(slot) = map.get_mut(sid) {
+                        if *slot == GlyphId::NOTDEF {
+                            *slot = gid;
+                        }
+                    }
+                }
+            }
+            map
+        });
         let resolved = [base, accent].map(|code| {
             PredefinedEncoding::Standard
                 .sid(code)
-                .and_then(|sid| charset.glyph_id(sid))
+                .and_then(|sid| sid_to_gid.get(usize::from(sid.to_u16())).copied())
                 // HarfBuzz uses GID 0 to mean an unresolved component.
                 .filter(|gid| gid.to_u32() != 0)
         });
@@ -93,15 +121,55 @@ pub(super) fn closure(source: &Source, glyphs: &mut IntSet<GlyphId>) -> Result<(
     Ok(())
 }
 
+/// Limits the bytes of the charstrings, subroutines, strings and Private DICTs
+/// that the subset of a CFF or CFF2 table may materialize.
+///
+/// INDEX offsets may share or overlap object bytes, and Font DICTs may share
+/// Private DICTs or subroutines, so the materialized subset is not bounded by
+/// the source table size. Matches HarfBuzz's `_hb_subset_table_try` output cap
+/// (`HB_SUBSET_MAX_TABLE_SIZE_FACTOR` / `HB_SUBSET_MAX_TABLE_SIZE_MIN`).
+pub(super) struct Budget(usize);
+
+const MAX_SUBSET_TABLE_SIZE_FACTOR: usize = 256;
+const MAX_SUBSET_TABLE_SIZE_MIN: usize = 1 << 20;
+
+impl Budget {
+    /// A budget for the subset of a CFF or CFF2 table, given the whole table.
+    pub fn new(table_data: &[u8]) -> Self {
+        Self(
+            table_data
+                .len()
+                .saturating_mul(MAX_SUBSET_TABLE_SIZE_FACTOR)
+                .clamp(MAX_SUBSET_TABLE_SIZE_MIN, i32::MAX as usize),
+        )
+    }
+
+    fn remaining(&self) -> usize {
+        self.0
+    }
+
+    /// Charges an object kept by the subset; returns an error once exhausted.
+    fn charge(&mut self, object: &[u8]) -> Result<()> {
+        // Charge at least one byte per object so empty objects in shared
+        // INDEXes cannot accumulate unbounded Vec allocations and offsets.
+        self.0 = self.0.checked_sub(object.len().max(1)).ok_or(Error)?;
+        Ok(())
+    }
+}
+
 pub(super) struct Programs {
     pub chars: Vec<Vec<u8>>,
     pub globals: Vec<Vec<u8>>,
     pub locals: Vec<Vec<Vec<u8>>>,
 }
 
-fn copy_index(index: &Index<'_>) -> Result<Vec<Vec<u8>>> {
+fn copy_index(index: &Index<'_>, budget: &mut Budget) -> Result<Vec<Vec<u8>>> {
     (0..index.count() as usize)
-        .map(|i| index.get(i).map(<[u8]>::to_vec).ok_or(Error))
+        .map(|i| {
+            let object = index.get(i).ok_or(Error)?;
+            budget.charge(object)?;
+            Ok(object.to_vec())
+        })
         .collect()
 }
 
@@ -114,14 +182,14 @@ fn can_copy_identity_programs(source: &Source, plan: &Plan) -> bool {
         && source.font.charstrings().count() as usize == plan.num_output_glyphs
 }
 
-fn copy_identity_programs(source: &Source) -> Result<Programs> {
+fn copy_identity_programs(source: &Source, budget: &mut Budget) -> Result<Programs> {
     Ok(Programs {
-        chars: copy_index(source.font.charstrings())?,
-        globals: copy_index(source.font.global_subrs())?,
+        chars: copy_index(source.font.charstrings(), budget)?,
+        globals: copy_index(source.font.global_subrs(), budget)?,
         locals: source
             .fds
             .iter()
-            .map(|fd| copy_index(&fd.subrs))
+            .map(|fd| copy_index(&fd.subrs, budget))
             .collect::<Result<_>>()?,
     })
 }
@@ -205,7 +273,11 @@ impl<'s> CharStringActions<'s> for IdentityProgramCollector<'_, 's> {
     }
 }
 
-fn all_source_programs_reachable<F: CffFlavor>(source: &Source, plan: &Plan) -> Result<bool> {
+fn all_source_programs_reachable<F: CffFlavor>(
+    source: &Source,
+    plan: &Plan,
+    ops_left: &mut usize,
+) -> Result<bool> {
     let mut collector = IdentityProgramCollector {
         source,
         globals: IntSet::empty(),
@@ -218,7 +290,7 @@ fn all_source_programs_reachable<F: CffFlavor>(source: &Source, plan: &Plan) -> 
         let data = source.font.charstrings().get(orig as usize).ok_or(Error)?;
         let fd = source.fd(old)?;
         let mut interpreter =
-            Interpreter::<F, _, _>::new(source, &mut collector, fd, false, &mut stack);
+            Interpreter::<F, _, _>::new(source, &mut collector, fd, false, &mut stack, ops_left);
         interpreter.run(Program::Glyph(orig), data)?;
     }
     Ok(collector.copyable
@@ -240,10 +312,16 @@ fn remap_order(program: Program) -> (u8, u32, u32) {
     }
 }
 
-pub(super) fn programs<F: CffFlavor>(source: &Source, plan: &Plan) -> Result<Programs> {
-    if can_copy_identity_programs(source, plan) && all_source_programs_reachable::<F>(source, plan)?
+pub(super) fn programs<F: CffFlavor>(
+    source: &Source,
+    plan: &Plan,
+    budget: &mut Budget,
+) -> Result<Programs> {
+    let mut ops_left = charstring::max_ops(source.font.data().len());
+    if can_copy_identity_programs(source, plan)
+        && all_source_programs_reachable::<F>(source, plan, &mut ops_left)?
     {
-        return copy_identity_programs(source);
+        return copy_identity_programs(source, budget);
     }
     let desub = plan
         .subset_flags
@@ -267,6 +345,12 @@ pub(super) fn programs<F: CffFlavor>(source: &Source, plan: &Plan) -> Result<Pro
     let mut roots = Vec::new();
     let mut chars = vec![F::empty_glyph(); plan.num_output_glyphs];
     let mut stack = operand_stack::<F>();
+    let max_retained = source
+        .font
+        .data()
+        .len()
+        .saturating_mul(16)
+        .clamp(MAX_OPS_MIN, MAX_OPS_MAX);
     for &(new, old) in &plan.new_to_old_gid_list {
         let gid = new.to_u32() as usize;
         let orig = old.to_u32();
@@ -279,8 +363,14 @@ pub(super) fn programs<F: CffFlavor>(source: &Source, plan: &Plan) -> Result<Pro
                 let fd = source.fd(old)?;
                 let data = source.font.charstrings().get(orig as usize).ok_or(Error)?;
                 let mut actions = ();
-                let mut interpreter =
-                    Interpreter::<F, _, _>::new(source, &mut actions, fd, nohint, &mut stack);
+                let mut interpreter = Interpreter::<F, _, _>::new(
+                    source,
+                    &mut actions,
+                    fd,
+                    nohint,
+                    &mut stack,
+                    &mut ops_left,
+                );
                 interpreter.run(Program::Glyph(orig), data)?;
                 if let Some(width) = interpreter.width {
                     let mut empty = Vec::new();
@@ -295,17 +385,44 @@ pub(super) fn programs<F: CffFlavor>(source: &Source, plan: &Plan) -> Result<Pro
         let data = source.font.charstrings().get(orig as usize).unwrap_or(&[]);
         let key = Program::Glyph(orig);
         if desub {
-            chars[gid] = flatten_glyph::<F>(source, key, fd, data, nohint, &mut stack)?;
+            chars[gid] = flatten_glyph::<F>(
+                source,
+                key,
+                fd,
+                data,
+                nohint,
+                &mut stack,
+                &mut ops_left,
+                budget,
+            )?;
         } else {
             let mut glyph = Recorder::with_capacity(16);
-            let mut interpreter =
-                Interpreter::<F, _, _>::new(source, &mut glyph, fd, nohint, &mut stack);
+            let mut interpreter = Interpreter::<F, _, _>::new(
+                source,
+                &mut glyph,
+                fd,
+                nohint,
+                &mut stack,
+                &mut ops_left,
+            );
             interpreter.run(key, data)?;
             let width = interpreter.width;
             let rec = rec.as_mut().ok_or(Error)?;
             if !rec.merge(glyph) {
-                chars[gid] = flatten_glyph::<F>(source, key, fd, data, nohint, &mut stack)?;
+                chars[gid] = flatten_glyph::<F>(
+                    source,
+                    key,
+                    fd,
+                    data,
+                    nohint,
+                    &mut stack,
+                    &mut ops_left,
+                    budget,
+                )?;
             } else {
+                if rec.retained > max_retained {
+                    return Err(Error);
+                }
                 roots.push(key);
                 widths.insert(orig, width);
             }
@@ -320,11 +437,13 @@ pub(super) fn programs<F: CffFlavor>(source: &Source, plan: &Plan) -> Result<Pro
         let mut used = rec.closure(&roots)?;
         used.sort_unstable_by_key(|program| remap_order(*program));
         let mut remap = FastHashMap::default();
+        let mut known = Sharing::default();
+        let single_fd = source.fds.len() == 1;
         let mut shared_globals: BTreeMap<u32, Vec<Program>> = BTreeMap::new();
         for key in &used {
             match *key {
                 Program::Global(_, index) => {
-                    if rec.fd_dependent(*key) {
+                    if single_fd || rec.fd_dependent(*key, &mut known) {
                         remap.insert(*key, globals.len());
                         globals.push(vec![]);
                         continue;
@@ -332,7 +451,7 @@ pub(super) fn programs<F: CffFlavor>(source: &Source, plan: &Plan) -> Result<Pro
                     let candidates = shared_globals.entry(index).or_default();
                     if let Some(shared) = candidates
                         .iter()
-                        .find(|&&other| rec.share_global(*key, other))
+                        .find(|&&other| rec.share_global(*key, other, &mut known))
                     {
                         remap.insert(*key, remap[shared]);
                     } else {
@@ -358,6 +477,7 @@ pub(super) fn programs<F: CffFlavor>(source: &Source, plan: &Plan) -> Result<Pro
                 written_globals[new] = true;
             }
             let bytes = rec.encode(key, &remap, globals.len(), &counts)?;
+            budget.charge(&bytes)?;
             match key {
                 Program::Global(_, _) => globals[new] = bytes,
                 Program::Local(fd, _) => locals[fd as usize][new] = bytes,
@@ -376,6 +496,7 @@ pub(super) fn programs<F: CffFlavor>(source: &Source, plan: &Plan) -> Result<Pro
                 }
             }
             out.extend(rec.encode(Program::Glyph(orig), &remap, globals.len(), &counts)?);
+            budget.charge(&out)?;
             chars[new.to_u32() as usize] = out;
         }
     }
@@ -386,6 +507,7 @@ pub(super) fn programs<F: CffFlavor>(source: &Source, plan: &Plan) -> Result<Pro
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flatten_glyph<F: CffFlavor>(
     source: &Source,
     key: Program,
@@ -393,13 +515,18 @@ fn flatten_glyph<F: CffFlavor>(
     data: &[u8],
     nohint: bool,
     stack: &mut Vec<Value>,
+    ops_left: &mut usize,
+    budget: &mut Budget,
 ) -> Result<Vec<u8>> {
-    let mut actions = Flattener::default();
-    let mut interpreter = Interpreter::<F, _, _>::new(source, &mut actions, fd, nohint, stack);
+    let mut actions = Flattener::with_limit(budget.remaining());
+    let mut interpreter =
+        Interpreter::<F, _, _>::new(source, &mut actions, fd, nohint, stack, ops_left);
     interpreter.run(key, data)?;
     let initial_ivs = interpreter.initial_variation_index();
     let width = interpreter.width;
-    charstring::flatten(&actions.commands, width, F::CFF2, initial_ivs)
+    let out = charstring::flatten(&actions.commands, width, F::CFF2, initial_ivs)?;
+    budget.charge(&out)?;
+    Ok(out)
 }
 
 fn sid_args(op: u16) -> usize {
@@ -416,6 +543,7 @@ fn map_sids<'a>(
     map: &mut BTreeMap<usize, usize>,
     strings: &mut Vec<Vec<u8>>,
     source: &Source,
+    budget: &mut Budget,
 ) -> Result<Vec<Entry<'a>>> {
     let mut out = entries.to_vec();
     for e in &mut out {
@@ -425,7 +553,7 @@ fn map_sids<'a>(
         }
         for i in 0..count {
             let sid = dict::uint(*e.args.get(i).ok_or(Error)?)?;
-            let new = remap_sid(sid, map, strings, source)?;
+            let new = remap_sid(sid, map, strings, source, budget)?;
             e.args[i] = new as f64;
         }
         let mut raw = Vec::new();
@@ -442,6 +570,7 @@ fn remap_sid(
     map: &mut BTreeMap<usize, usize>,
     strings: &mut Vec<Vec<u8>>,
     source: &Source,
+    budget: &mut Budget,
 ) -> Result<usize> {
     if sid < 391 {
         return Ok(sid);
@@ -454,7 +583,9 @@ fn remap_sid(
         .checked_add(391)
         .filter(|&i| i <= 65535)
         .ok_or(Error)?;
-    strings.push(source.strings.get(sid - 391).ok_or(Error)?.to_vec());
+    let string = source.strings.get(sid - 391).ok_or(Error)?;
+    budget.charge(string)?;
+    strings.push(string.to_vec());
     map.insert(sid, new);
     Ok(new)
 }
@@ -590,6 +721,7 @@ pub(super) fn assemble<F: CffFlavor>(
     source: &Source,
     plan: &Plan,
     programs: Programs,
+    budget: &mut Budget,
 ) -> Result<Vec<u8>> {
     let nohint = plan
         .subset_flags
@@ -620,18 +752,26 @@ pub(super) fn assemble<F: CffFlavor>(
             codes.push(if source.cid {
                 code
             } else {
-                remap_sid(code, &mut sid_map, &mut strings, source)?
+                remap_sid(code, &mut sid_map, &mut strings, source, budget)?
             });
         }
     }
     let top = if F::CFF2 {
         source.top.clone()
     } else {
-        map_sids(&source.top, &mut sid_map, &mut strings, source)?
+        map_sids(&source.top, &mut sid_map, &mut strings, source, budget)?
     };
     let font_dicts = fd_map
         .keys()
-        .map(|&fd| map_sids(&source.fds[fd].entries, &mut sid_map, &mut strings, source))
+        .map(|&fd| {
+            map_sids(
+                &source.fds[fd].entries,
+                &mut sid_map,
+                &mut strings,
+                source,
+                budget,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     let name_index = encoding::IndexLayout::new(&source.names, false)?;
     let string_index = encoding::IndexLayout::new(&strings, false)?;
@@ -654,11 +794,10 @@ pub(super) fn assemble<F: CffFlavor>(
     let mut privates = Vec::new();
     let mut private_sizes = Vec::new();
     for &fd in fd_map.keys() {
-        let entries: Vec<_> = source.fds[fd]
-            .private
-            .iter()
+        let entries: Vec<_> = source
+            .private(fd)?
+            .into_iter()
             .filter(|e| !nohint || !dict::is_hint(e.op))
-            .cloned()
             .collect();
         let has_subrs = !programs.locals[fd].is_empty();
         let base = rewrite(&entries, &[(19, None)]);
@@ -668,6 +807,7 @@ pub(super) fn assemble<F: CffFlavor>(
             bytes.extend(dict::replacement(19, &[size])?);
         }
         private_sizes.push(bytes.len());
+        budget.charge(&bytes)?;
         if has_subrs {
             encoding::IndexLayout::new(&programs.locals[fd], F::CFF2)?
                 .write(&mut bytes, &programs.locals[fd]);
@@ -799,16 +939,39 @@ pub(super) fn assemble<F: CffFlavor>(
 mod tests {
     use super::{
         all_source_programs_reachable, can_copy_identity_programs, copy_identity_programs,
-        index_contains, remap_order, Index, Program,
+        index_contains, remap_order, Budget, Index, Program, Result,
     };
     use crate::{
-        cff::source::{Cff1, Source},
+        cff::source::{Cff1, Cff2, CffFlavor, Source},
         Plan, SubsetFlags,
     };
     use read_fonts::{types::GlyphId, FontRef, TableProvider};
 
     // A minimal name-keyed CFF with custom charstrings and standard A..E SIDs.
     fn closure_font(chars: &[Vec<u8>]) -> Vec<u8> {
+        let mut charset = vec![0];
+        for sid in 34..34 + chars.len() as u16 - 1 {
+            charset.extend(sid.to_be_bytes());
+        }
+        closure_font_with_charset(chars, &charset)
+    }
+
+    fn closure_font_with_charset(chars: &[Vec<u8>], charset: &[u8]) -> Vec<u8> {
+        use crate::cff::encoding;
+        name_keyed_font(
+            &encoding::index(chars, false).unwrap(),
+            &[0, 0],
+            &[0, 0],
+            charset,
+        )
+    }
+
+    fn name_keyed_font(
+        charstrings: &[u8],
+        strings: &[u8],
+        globals: &[u8],
+        charset: &[u8],
+    ) -> Vec<u8> {
         use crate::cff::{dict, encoding};
         let names = encoding::index(&[b"Closure".to_vec()], false).unwrap();
         let make_top = |charset, charstrings| {
@@ -817,17 +980,14 @@ mod tests {
             encoding::index(&[top], false).unwrap()
         };
         let top_size = make_top(0, 0).len();
-        let charset_offset = 4 + names.len() + top_size + 4; // empty String and Global Subr INDEXes
-        let mut charset = vec![0];
-        for sid in 34..34 + chars.len() as u16 - 1 {
-            charset.extend(sid.to_be_bytes());
-        }
+        let charset_offset = 4 + names.len() + top_size + strings.len() + globals.len();
         let mut bytes = vec![1, 0, 4, 4];
         bytes.extend(names);
         bytes.extend(make_top(charset_offset, charset_offset + charset.len()));
-        bytes.extend([0, 0, 0, 0]);
+        bytes.extend(strings);
+        bytes.extend(globals);
         bytes.extend(charset);
-        bytes.extend(encoding::index(chars, false).unwrap());
+        bytes.extend(charstrings);
         bytes
     }
 
@@ -867,6 +1027,44 @@ mod tests {
         assert_eq!(
             glyphs.iter().map(GlyphId::to_u32).collect::<Vec<_>>(),
             [1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn closure_resolves_seac_components_in_one_charset_pass() {
+        const NUM_SEAC_GLYPHS: u32 = 20_000;
+        const NUM_RANGES: usize = 100_000;
+        // notdef, the seac glyphs, then A and B (plus a duplicate A that must
+        // not override the first A's GID, and a SID 0 glyph that must stay
+        // unresolved for unencoded seac codes).
+        let mut chars = vec![vec![14]];
+        for i in 0..NUM_SEAC_GLYPHS {
+            // Every fourth glyph asks for C (only past num_glyphs) or unencoded
+            // code 0 instead of B.
+            let accent = match i % 8 {
+                3 => 206, // C (SID 36)
+                7 => 139, // code 0 (SID 0)
+                _ => 205, // B (SID 35)
+            };
+            chars.push(vec![139, 139, 204, accent, 14]);
+        }
+        chars.extend([vec![14], vec![14], vec![14], vec![14]]);
+        let mut ranges = vec![[1, 0, 0]; NUM_RANGES];
+        ranges[NUM_SEAC_GLYPHS as usize] = [0, 34, 1];
+        ranges[NUM_SEAC_GLYPHS as usize + 1] = [0, 34, 0];
+        ranges[NUM_SEAC_GLYPHS as usize + 2] = [0, 0, 0];
+        // A trailing range at the end (past the glyph count) naming C must not
+        // resolve and must not be scanned on every lookup.
+        ranges[NUM_RANGES - 1] = [0, 36, 0];
+        let mut charset = vec![1];
+        charset.extend(ranges.concat());
+        let bytes = closure_font_with_charset(&chars, &charset);
+        let source = Source::new(&bytes).unwrap();
+        let mut glyphs = (1..=NUM_SEAC_GLYPHS).map(GlyphId::new).collect();
+        super::closure(&source, &mut glyphs).unwrap();
+        assert_eq!(
+            glyphs.iter().map(GlyphId::to_u32).collect::<Vec<_>>(),
+            (1..=NUM_SEAC_GLYPHS + 2).collect::<Vec<_>>()
         );
     }
 
@@ -955,7 +1153,8 @@ mod tests {
             let mut plan = identity_plan(source.font.num_glyphs());
 
             assert!(can_copy_identity_programs(&source, &plan));
-            let copied = copy_identity_programs(&source).unwrap();
+            let copied =
+                copy_identity_programs(&source, &mut Budget::new(source.font.data())).unwrap();
             assert_eq!(
                 copied.chars.len(),
                 source.font.charstrings().count() as usize
@@ -976,6 +1175,257 @@ mod tests {
         }
     }
 
+    // A minimal CFF2 with one empty Font DICT.
+    fn cff2_font(global_subrs: &[u8], charstrings: &[u8]) -> Vec<u8> {
+        use crate::cff::{dict, encoding};
+        let make_top = |charstrings, fd_array| {
+            let mut top = dict::replacement(17, &[charstrings]).unwrap();
+            top.extend(dict::replacement(0x124, &[fd_array]).unwrap());
+            top
+        };
+        let charstrings_offset = 5 + make_top(0, 0).len() + global_subrs.len();
+        let top = make_top(charstrings_offset, charstrings_offset + charstrings.len());
+        let mut bytes = vec![2, 0, 5];
+        bytes.extend((top.len() as u16).to_be_bytes());
+        bytes.extend(top);
+        bytes.extend(global_subrs);
+        bytes.extend(charstrings);
+        bytes.extend(encoding::index(&[vec![]], true).unwrap());
+        bytes
+    }
+
+    // An INDEX of `2 * copies` objects whose offsets alternate between the
+    // start and the end of `data`: every even object is all of `data`, and
+    // every odd object is an inverted range.
+    fn aliased_index(copies: usize, data: &[u8], cff2: bool) -> Vec<u8> {
+        let count = 2 * copies as u32;
+        let mut bytes = if cff2 {
+            count.to_be_bytes().to_vec()
+        } else {
+            (count as u16).to_be_bytes().to_vec()
+        };
+        bytes.push(3);
+        let end = data.len() as u32 + 1;
+        for i in 0..=count {
+            let offset = if i % 2 == 0 { 1 } else { end };
+            bytes.extend(&offset.to_be_bytes()[1..]);
+        }
+        bytes.extend(data);
+        bytes
+    }
+
+    fn subset_table<F: CffFlavor>(bytes: &[u8], glyph_count: usize) -> Result<Vec<u8>> {
+        let mut plan = identity_plan(glyph_count as u32);
+        plan.subset_flags = SubsetFlags::default();
+        let source = Source::new(bytes)?;
+        let mut budget = Budget::new(bytes);
+        let programs = super::programs::<F>(&source, &plan, &mut budget)?;
+        super::assemble::<F>(&source, &plan, programs, &mut budget)
+    }
+
+    const SHARED_LEN: usize = 8192;
+    const FEW_COPIES: usize = 8;
+    const MANY_COPIES: usize = 600;
+
+    #[test]
+    fn budget_bounds_copies_of_shared_subroutines() {
+        use crate::cff::encoding;
+        let mut subr = vec![0; SHARED_LEN];
+        subr[0] = 11;
+        for copies in [FEW_COPIES, MANY_COPIES] {
+            let mut calls = Vec::new();
+            for i in 0..copies {
+                encoding::integer(&mut calls, 2 * i as i32 - encoding::bias(2 * copies));
+                calls.push(29);
+            }
+            let bytes = cff2_font(
+                &aliased_index(copies, &subr, true),
+                &encoding::index(&[vec![], calls], true).unwrap(),
+            );
+            let subset = subset_table::<Cff2>(&bytes, 2);
+            if copies == MANY_COPIES {
+                assert!(subset.is_err());
+                continue;
+            }
+            let subset = subset.unwrap();
+            let source = Source::new(&subset).unwrap();
+            let subrs = source.font.global_subrs();
+            assert_eq!(subrs.count() as usize, copies);
+            assert!((0..copies).all(|i| subrs.get(i) == Some(&subr[..])));
+        }
+    }
+
+    #[test]
+    fn budget_bounds_copies_of_shared_charstrings() {
+        let mut glyph = vec![0; SHARED_LEN];
+        glyph[0] = 11;
+        for copies in [FEW_COPIES, MANY_COPIES] {
+            let bytes = cff2_font(&[0; 4], &aliased_index(copies, &glyph, true));
+            let subset = subset_table::<Cff2>(&bytes, 2 * copies);
+            if copies == MANY_COPIES {
+                assert!(subset.is_err());
+                continue;
+            }
+            let subset = subset.unwrap();
+            let source = Source::new(&subset).unwrap();
+            let chars = source.font.charstrings();
+            assert_eq!(chars.count() as usize, 2 * copies);
+            assert!((1..copies).all(|i| chars.get(2 * i) == Some(&glyph[..])));
+        }
+    }
+
+    #[test]
+    fn budget_bounds_copies_of_shared_strings() {
+        use crate::cff::encoding;
+        let name = vec![b'a'; SHARED_LEN];
+        for copies in [FEW_COPIES, MANY_COPIES] {
+            let mut charset = vec![0];
+            for i in 0..copies as u16 {
+                charset.extend((391 + 2 * i).to_be_bytes());
+            }
+            let chars = encoding::index(&vec![vec![14]; copies + 1], false).unwrap();
+            let bytes = name_keyed_font(
+                &chars,
+                &aliased_index(copies, &name, false),
+                &[0, 0],
+                &charset,
+            );
+            let subset = subset_table::<Cff1>(&bytes, copies + 1);
+            if copies == MANY_COPIES {
+                assert!(subset.is_err());
+                continue;
+            }
+            let subset = subset.unwrap();
+            let source = Source::new(&subset).unwrap();
+            assert_eq!(source.strings.count() as usize, copies);
+            assert!((0..copies).all(|i| source.strings.get(i) == Some(&name[..])));
+        }
+    }
+
+    #[test]
+    fn budget_charges_empty_objects() {
+        let mut budget = Budget::new(&[]);
+        assert_eq!(budget.remaining(), super::MAX_SUBSET_TABLE_SIZE_MIN);
+        assert!(budget.charge(&[]).is_ok());
+        assert_eq!(budget.remaining(), super::MAX_SUBSET_TABLE_SIZE_MIN - 1);
+
+        let mut tiny = Budget(1);
+        assert!(tiny.charge(&[]).is_ok());
+        assert!(tiny.charge(&[]).is_err());
+    }
+
+    #[test]
+    fn closure_bounds_aliased_charstring_bytes() {
+        use crate::cff::encoding;
+        // Ten aliased charstrings each spanning 8,192 bytes exceed the table size.
+        let glyph = vec![11; SHARED_LEN];
+        let globals = encoding::index(&[vec![14]], false).unwrap();
+        let bytes = name_keyed_font(&aliased_index(10, &glyph, false), &[0, 0], &globals, &[0]);
+        let source = Source::new(&bytes).unwrap();
+        let mut glyphs = (0..10).map(|i| GlyphId::new(2 * i)).collect();
+        assert!(super::closure(&source, &mut glyphs).is_err());
+    }
+
+    // Glyphs 9 to 8 + `heavy` call global subroutines that execute ~189,208
+    // operators and operands (within MAX_GLYPH_OPS = 200,000), and end in a
+    // seac of one of the glyphs 1 to 8.
+    fn shared_subr_font(heavy: u16) -> Vec<u8> {
+        use crate::cff::encoding;
+        let mut cmd = vec![139; 46];
+        cmd.push(21);
+        let work = [cmd.repeat(10), vec![11]].concat();
+        let calls = [[32, 29].repeat(400), vec![11]].concat();
+        let mut chars = vec![vec![14]; 9];
+        chars.extend((0..heavy).map(|i| {
+            let code = 204 + (i % 8) as u8;
+            vec![33, 29, 139, 139, code, code, 14]
+        }));
+        let mut charset = vec![0];
+        for sid in 34..34 + chars.len() as u16 - 1 {
+            charset.extend(sid.to_be_bytes());
+        }
+        name_keyed_font(
+            &encoding::index(&chars, false).unwrap(),
+            &[0, 0],
+            &encoding::index(&[work, calls], false).unwrap(),
+            &charset,
+        )
+    }
+
+    #[test]
+    fn closure_fails_when_the_glyphs_execute_too_much() {
+        // Two heavy glyphs stay well within the 2^25 floor, while 178 heavy
+        // glyphs (~33.7M ops) exceed it.
+        let bytes = shared_subr_font(2);
+        let source = Source::new(&bytes).unwrap();
+        let mut glyphs = (9..11).map(GlyphId::new).collect();
+        super::closure(&source, &mut glyphs).unwrap();
+        assert_eq!(
+            glyphs.iter().map(GlyphId::to_u32).collect::<Vec<_>>(),
+            [1, 2, 9, 10]
+        );
+
+        let heavy = 178u16;
+        let bytes = shared_subr_font(heavy);
+        let source = Source::new(&bytes).unwrap();
+        let mut glyphs = (9..9 + heavy as u32).map(GlyphId::new).collect();
+        assert!(super::closure(&source, &mut glyphs).is_err());
+
+        // Plan records the closure exhaustion so CFF subsetting fails immediately.
+        use crate::{subset_font, SubsetError};
+        use read_fonts::types::Tag;
+        use write_fonts::FontBuilder;
+        let num_glyphs = 9 + heavy;
+        let mut maxp = [0u8, 0, 0x50, 0, 0, 0];
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+        let font_bytes = FontBuilder::new()
+            .add_raw(Tag::new(b"maxp"), &maxp[..])
+            .add_raw(Tag::new(b"CFF "), bytes)
+            .build();
+        let font = FontRef::new(&font_bytes).unwrap();
+        let gids: read_fonts::collections::IntSet<GlyphId> =
+            (9..num_glyphs as u32).map(GlyphId::new).collect();
+        let plan = Plan::new(
+            &gids,
+            &Default::default(),
+            &font,
+            SubsetFlags::SUBSET_FLAGS_DEFAULT,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        assert!(plan.layout_ops_exceeded.contains(Tag::new(b"CFF ")));
+        assert!(matches!(
+            subset_font(&font, &plan),
+            Err(SubsetError::SubsetTableError(tag)) if tag == Tag::new(b"CFF ")
+        ));
+    }
+
+    #[test]
+    fn programs_fail_when_the_glyphs_execute_too_much() {
+        for flags in [
+            SubsetFlags::SUBSET_FLAGS_NOTDEF_OUTLINE,
+            SubsetFlags::SUBSET_FLAGS_DEFAULT,
+            SubsetFlags::SUBSET_FLAGS_DESUBROUTINIZE,
+        ] {
+            let programs = |heavy| {
+                let bytes = shared_subr_font(heavy);
+                let source = Source::new(&bytes).unwrap();
+                let mut plan = identity_plan(9 + heavy as u32);
+                plan.subset_flags = flags;
+                // Isolate the charstring op budget from the materialized-bytes
+                // Budget, which would otherwise reject the flattened output first.
+                let mut budget = Budget(usize::MAX);
+                super::programs::<Cff1>(&source, &plan, &mut budget)
+                    .map(|programs| programs.chars.len())
+            };
+            assert_eq!(programs(2).ok(), Some(11));
+            assert!(programs(178).is_err());
+        }
+    }
+
     #[test]
     fn identity_program_copy_supports_multiple_font_dicts() {
         let font = FontRef::new(include_bytes!(
@@ -986,7 +1436,8 @@ mod tests {
         assert!(source.fds.len() > 1);
 
         let plan = identity_plan(source.font.num_glyphs());
-        assert!(all_source_programs_reachable::<Cff1>(&source, &plan).unwrap());
+        let mut ops_left = super::charstring::max_ops(source.font.data().len());
+        assert!(all_source_programs_reachable::<Cff1>(&source, &plan, &mut ops_left).unwrap());
     }
 
     #[test]
