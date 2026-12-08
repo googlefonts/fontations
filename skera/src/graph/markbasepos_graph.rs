@@ -173,9 +173,7 @@ fn compute_split_points(
         + BaseArray::MIN_SIZE
         + base_cov_table_size;
 
-    let mark_class_count = table_info.mark_class_count;
     let base_count = table_info.base_count;
-    let base_array_idx = table_info.base_array_idx;
     let class_mark_indices = &table_info.class_mark_indices;
 
     let mut partial_coverage_size = 4;
@@ -188,37 +186,67 @@ fn compute_split_points(
         partial_coverage_size += 2 * num_marks_for_class;
 
         // base record size + mark record size for this class
-        let mut delta = base_count * Offset16::RAW_BYTE_LEN + num_marks_for_class * 4;
-        for i in 0..base_count {
-            let pos = 2 + (i * mark_class_count + class) * Offset16::RAW_BYTE_LEN;
-            let Some(base_anchor_idx) = graph.index_for_position(base_array_idx, pos as u32) else {
-                continue;
-            };
-            delta +=
-                graph.find_subgraph_size(base_anchor_idx, &mut visited, &mut queue, u16::MAX)?;
-        }
-
-        // mark record size for this class
-        let mark_array_index = table_info.mark_array_idx;
-        for idx in mark_indices.iter() {
-            let Some(mark_anchor_idx) =
-                graph.index_for_position(mark_array_index, 4 + 4 * idx as u32)
-            else {
-                continue;
-            };
-            delta +=
-                graph.find_subgraph_size(mark_anchor_idx, &mut visited, &mut queue, u16::MAX)?;
-        }
-
-        accumulated += delta;
+        let records_size = base_count * Offset16::RAW_BYTE_LEN + num_marks_for_class * 4;
+        accumulated += records_size
+            + size_of_class_anchors(
+                graph,
+                table_info,
+                class,
+                mark_indices,
+                &mut visited,
+                &mut queue,
+            )?;
         if accumulated + partial_coverage_size > u16::MAX as usize {
             out.push(class);
-            accumulated = base_size + delta;
-            partial_coverage_size = 4 + 2 * num_marks_for_class;
+            // Node sharing isn't allowed between splits, so this class, which is the first one
+            // in the next subtable, has to be counted again in full: otherwise what it shares
+            // with the previous subtable would be missing, and what it shares with the
+            // following classes would be counted twice.
             visited.clear();
+            accumulated = base_size
+                + records_size
+                + size_of_class_anchors(
+                    graph,
+                    table_info,
+                    class,
+                    mark_indices,
+                    &mut visited,
+                    &mut queue,
+                )?;
+            partial_coverage_size = 4 + 2 * num_marks_for_class;
         }
     }
     Ok(out)
+}
+
+// Size of the base and mark anchors of a mark class that are not in visited yet.
+fn size_of_class_anchors(
+    graph: &mut Graph,
+    table_info: &TableInfo,
+    class: usize,
+    mark_indices: &IntSet<u16>,
+    visited: &mut IntSet<u32>,
+    queue: &mut Vec<ObjIdx>,
+) -> Result<usize, RepackError> {
+    let mut size = 0;
+    for i in 0..table_info.base_count {
+        let pos = 2 + (i * table_info.mark_class_count + class) * Offset16::RAW_BYTE_LEN;
+        let Some(base_anchor_idx) = graph.index_for_position(table_info.base_array_idx, pos as u32)
+        else {
+            continue;
+        };
+        size += graph.find_subgraph_size(base_anchor_idx, visited, queue, u16::MAX)?;
+    }
+
+    for idx in mark_indices.iter() {
+        let Some(mark_anchor_idx) =
+            graph.index_for_position(table_info.mark_array_idx, 4 + 4 * idx as u32)
+        else {
+            continue;
+        };
+        size += graph.find_subgraph_size(mark_anchor_idx, visited, queue, u16::MAX)?;
+    }
+    Ok(size)
 }
 
 // Create a new MarkBasePos that has all of the data for classes from [start, end).
@@ -607,5 +635,73 @@ impl<'a> BaseArray<'a> {
 
     fn set_base_count(&mut self, base_count: u16) {
         self.0.write_at(base_count, Self::BASE_COUNT_POS);
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::{
+        graph::test::{add_object, add_offset},
+        serialize::Serializer,
+    };
+
+    #[test]
+    fn test_split_counts_shared_anchor_once_per_subtable() {
+        let mark_class_count = 50_u16;
+        let mut s = Serializer::new(100_000).unwrap();
+        s.start_serialize().unwrap();
+
+        // Two base anchors that don't fit in one subtable together: one for the first class and
+        // one that all the others share.
+        let bytes = [0_u8; 33000];
+        let first = add_object(&mut s, &bytes, bytes.len(), false);
+        let shared = add_object(&mut s, &bytes, bytes.len(), false);
+        let mark_anchor = add_object(&mut s, &[0, 1, 0, 0, 0, 0], 6, false);
+
+        // one base
+        s.push().unwrap();
+        s.embed(1_u16).unwrap();
+        add_offset(&mut s, first);
+        for _ in 1..mark_class_count {
+            add_offset(&mut s, shared);
+        }
+        let base_array = s.pop_pack(false).unwrap();
+
+        // one mark per class
+        s.push().unwrap();
+        s.embed(mark_class_count).unwrap();
+        for class in 0..mark_class_count {
+            s.embed(class).unwrap();
+            add_offset(&mut s, mark_anchor);
+        }
+        let mark_array = s.pop_pack(false).unwrap();
+
+        s.push().unwrap();
+        s.embed(1_u16).unwrap();
+        s.embed(mark_class_count).unwrap();
+        for glyph in 0..mark_class_count {
+            s.embed(glyph).unwrap();
+        }
+        let mark_coverage = s.pop_pack(false).unwrap();
+        let base_coverage = add_object(&mut s, &[0, 1, 0, 1, 0, 100], 6, false);
+
+        s.push().unwrap();
+        s.embed(1_u16).unwrap();
+        add_offset(&mut s, mark_coverage);
+        add_offset(&mut s, base_coverage);
+        s.embed(mark_class_count).unwrap();
+        add_offset(&mut s, mark_array);
+        add_offset(&mut s, base_array);
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        let table_idx = graph.root_idx();
+        let new_tables = split_markbase_pos(&mut graph, table_idx).unwrap();
+        // one split after the first class, all the others share a base anchor and fit together.
+        assert_eq!(new_tables.len(), 1);
+        let new_table = MarkBasePosFormat1::from_graph(&mut graph, new_tables[0]).unwrap();
+        assert_eq!(new_table.mark_class_count(), mark_class_count - 1);
     }
 }
