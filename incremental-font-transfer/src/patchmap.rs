@@ -3,6 +3,7 @@
 //! The IFT and IFTX tables encode mappings from subset definitions to URL's which host patches
 //! that can be applied to the font to add support for the corresponding subset definition.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::hash_map;
 use std::collections::BTreeMap;
@@ -56,20 +57,196 @@ struct IftTable {
     entries: Vec<Entry>,
 }
 
-/// Residual entry indices per table that could not be reduced to single-dimension exact unions.
-#[derive(Clone, Debug, Default)]
-struct ResidualEntries([Vec<usize>; 2]);
+/// Necessary (over-approximating) condition for a residual entry's subgraph.
+#[derive(Clone, Default)]
+struct EntryGate<'a> {
+    codepoints: Option<Cow<'a, IntSet<u32>>>,
+    features: Option<Cow<'a, FeatureSet>>,
+    design_space: Option<Cow<'a, DesignSpace>>,
+}
 
-impl ResidualEntries {
-    fn has_intersecting(&self, tables: &[Option<IftTable>; 2], subset: &SubsetDefinition) -> bool {
-        for (ti, idxs) in self.0.iter().enumerate() {
-            if idxs.is_empty() {
-                continue;
+impl<'a> EntryGate<'a> {
+    fn from_entry(entry: &'a Entry) -> Self {
+        Self {
+            codepoints: (!entry.subset_definition.codepoints.is_empty())
+                .then_some(Cow::Borrowed(&entry.subset_definition.codepoints)),
+            features: (!entry.subset_definition.feature_tags.is_empty())
+                .then_some(Cow::Borrowed(&entry.subset_definition.feature_tags)),
+            design_space: (!entry.subset_definition.design_space.is_empty())
+                .then_some(Cow::Borrowed(&entry.subset_definition.design_space)),
+        }
+    }
+
+    fn and_with(&mut self, other: &Self) {
+        if self.codepoints.is_none() {
+            self.codepoints = other.codepoints.clone();
+        }
+        if self.features.is_none() {
+            self.features = other.features.clone();
+        }
+        if self.design_space.is_none() {
+            self.design_space = other.design_space.clone();
+        }
+    }
+
+    fn or_of(children: &[usize], gates: &[Self]) -> Self {
+        let Some((&first, rest)) = children.split_first() else {
+            return Self::default();
+        };
+        let first_gate = &gates[first];
+
+        let codepoints = if first_gate.codepoints.is_some()
+            && rest.iter().all(|&c| gates[c].codepoints.is_some())
+        {
+            let mut u = first_gate.codepoints.as_ref().unwrap().as_ref().clone();
+            for &c in rest {
+                u.union(gates[c].codepoints.as_ref().unwrap().as_ref());
             }
-            let Some(table) = &tables[ti] else { continue };
-            let mut cache = EntryIntersectionCache::new(&table.entries, subset);
-            if idxs.iter().any(|&idx| cache.intersects(idx)) {
+            Some(Cow::Owned(u))
+        } else {
+            None
+        };
+
+        let features = if first_gate.features.is_some()
+            && rest.iter().all(|&c| gates[c].features.is_some())
+        {
+            let mut u = first_gate.features.as_ref().unwrap().as_ref().clone();
+            for &c in rest {
+                u.union(gates[c].features.as_ref().unwrap().as_ref());
+            }
+            Some(Cow::Owned(u))
+        } else {
+            None
+        };
+
+        let design_space = if first_gate.design_space.is_some()
+            && rest.iter().all(|&c| gates[c].design_space.is_some())
+        {
+            let mut u = first_gate.design_space.as_ref().unwrap().as_ref().clone();
+            for &c in rest {
+                u.union(gates[c].design_space.as_ref().unwrap().as_ref());
+            }
+            Some(Cow::Owned(u))
+        } else {
+            None
+        };
+
+        Self {
+            codepoints,
+            features,
+            design_space,
+        }
+    }
+}
+
+/// Residual complex predicates that could not be reduced to single-dimension exact unions.
+#[derive(Clone, Debug, Default)]
+struct ResidualIndex {
+    /// Factored `(codepoints AND features)` leaves grouped by identical `FeatureSet`.
+    factored_cp_feat: Vec<(FeatureSet, IntSet<u32>)>,
+    /// Factored `(codepoints AND design_space)` leaves grouped by identical `DesignSpace`.
+    factored_cp_ds: Vec<(DesignSpace, IntSet<u32>)>,
+    /// Remaining general residual entries per table (3-dim leaves or non-absorbed DAG roots),
+    /// with optional necessary-condition union pre-filters.
+    table_residuals: [Option<TableResidual>; 2],
+}
+
+#[derive(Clone, Debug, Default)]
+struct TableResidual {
+    feature_entries: Vec<usize>,
+    feature_union: FeatureSet,
+
+    design_space_entries: Vec<usize>,
+    design_space_union: DesignSpace,
+
+    codepoint_entries: Vec<usize>,
+    codepoint_union: IntSet<u32>,
+
+    unconditional_entries: Vec<usize>,
+}
+
+impl TableResidual {
+    fn is_empty(&self) -> bool {
+        self.feature_entries.is_empty()
+            && self.design_space_entries.is_empty()
+            && self.codepoint_entries.is_empty()
+            && self.unconditional_entries.is_empty()
+    }
+
+    fn has_intersecting(&self, table: &IftTable, subset: &SubsetDefinition) -> bool {
+        let check_uncond = !self.unconditional_entries.is_empty();
+        let check_cp = !self.codepoint_entries.is_empty()
+            && self.codepoint_union.intersects_set(&subset.codepoints);
+        let check_ft = !self.feature_entries.is_empty()
+            && self.feature_union.intersects(&subset.feature_tags);
+        let check_ds = !self.design_space_entries.is_empty()
+            && self.design_space_union.intersects(&subset.design_space);
+
+        if !check_uncond && !check_cp && !check_ft && !check_ds {
+            return false;
+        }
+
+        let mut cache = EntryIntersectionCache::new(&table.entries, subset);
+
+        if check_uncond
+            && self
+                .unconditional_entries
+                .iter()
+                .any(|&idx| cache.intersects(idx))
+        {
+            return true;
+        }
+        if check_cp
+            && self
+                .codepoint_entries
+                .iter()
+                .any(|&idx| cache.intersects(idx))
+        {
+            return true;
+        }
+        if check_ft
+            && self
+                .feature_entries
+                .iter()
+                .any(|&idx| cache.intersects(idx))
+        {
+            return true;
+        }
+        if check_ds
+            && self
+                .design_space_entries
+                .iter()
+                .any(|&idx| cache.intersects(idx))
+        {
+            return true;
+        }
+        false
+    }
+}
+
+impl ResidualIndex {
+    fn is_empty(&self) -> bool {
+        self.factored_cp_feat.is_empty()
+            && self.factored_cp_ds.is_empty()
+            && self.table_residuals[0].is_none()
+            && self.table_residuals[1].is_none()
+    }
+    fn has_intersecting(&self, tables: &[Option<IftTable>; 2], subset: &SubsetDefinition) -> bool {
+        for (ft, cp) in &self.factored_cp_feat {
+            if ft.intersects(&subset.feature_tags) && cp.intersects_set(&subset.codepoints) {
                 return true;
+            }
+        }
+        for (ds, cp) in &self.factored_cp_ds {
+            if ds.intersects(&subset.design_space) && cp.intersects_set(&subset.codepoints) {
+                return true;
+            }
+        }
+        for (ti, residual) in self.table_residuals.iter().enumerate() {
+            if let (Some(residual), Some(table)) = (residual, &tables[ti]) {
+                if residual.has_intersecting(table, subset) {
+                    return true;
+                }
             }
         }
         false
@@ -175,6 +352,55 @@ impl BmpPageLut {
         }
     }
 
+    fn is_superset_of(&self, other: &IntSet<u32>) -> bool {
+        if other.is_empty() {
+            return true;
+        }
+        if self.is_empty {
+            return false;
+        }
+        if self.fallback_all_in_intset {
+            return other.is_subset(&self.non_bmp);
+        }
+        let Some(other_pages) = other.inclusive_pages() else {
+            return false;
+        };
+        for (major, b) in other_pages {
+            if major < 128 {
+                let a = &self.pages[self.bmp_lut[major as usize] as usize];
+                let mut missing = 0;
+                for (&aw, &bw) in a.iter().zip(b.iter()) {
+                    missing |= bw & !aw;
+                }
+                if missing != 0 {
+                    return false;
+                }
+            } else {
+                let mut non_zero = 0;
+                for &w in b {
+                    non_zero |= w;
+                }
+                if non_zero == 0 {
+                    continue;
+                }
+                if !self.has_non_bmp {
+                    return false;
+                }
+                for (w, &word) in b.iter().enumerate() {
+                    let mut bits = word;
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros();
+                        if !self.non_bmp.contains((major << 9) | ((w as u32) << 6) | tz) {
+                            return false;
+                        }
+                        bits &= bits - 1;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     #[inline]
     fn intersects_set(&self, query: &IntSet<u32>) -> bool {
         if self.is_empty {
@@ -232,8 +458,8 @@ impl BmpPageLut {
 /// 1. Reverse-order flattening of unconstrained disjunctive entries.
 /// 2. Forward-order exact graph absorption (dropping conjunctive entries with any implied child
 ///    and disjunctive entries whose children are all implied).
-/// 3. Merging single-dimension leaves across both tables into exact union predicates, falling
-///    back to `EntryIntersectionCache` for any remaining complex entries.
+/// 3. Merging single-dimension leaves across both tables into exact union predicates.
+/// 4. Semantic absorption and distributivity factoring for any residual complex entries.
 #[derive(Clone, Debug, Default)]
 enum FastIntersectionIndex {
     #[default]
@@ -247,7 +473,7 @@ struct ExactIndex {
     codepoints: BmpPageLut,
     features: FeatureSet,
     design_space: DesignSpace,
-    residual: Option<Box<ResidualEntries>>,
+    residual: Option<Box<ResidualIndex>>,
 }
 
 impl FastIntersectionIndex {
@@ -358,10 +584,122 @@ impl FastIntersectionIndex {
             }
         }
 
-        let residual = if raw_residuals[0].is_empty() && raw_residuals[1].is_empty() {
-            None
+        // Step 4: If any residual entries remain, apply semantic absorption, distributivity
+        // factoring, and necessary-condition pre-filtering.
+        let residual = if !raw_residuals[0].is_empty() || !raw_residuals[1].is_empty() {
+            let mut res = ResidualIndex::default();
+
+            for (ti, idxs) in raw_residuals.iter().enumerate() {
+                if idxs.is_empty() {
+                    continue;
+                }
+                let table = tables[ti].as_ref().unwrap();
+                let entries = &table.entries;
+
+                // Compute EntryGates only when we have DAG residuals in this table.
+                let has_dag_residual = idxs.iter().any(|&i| !entries[i].child_indices.is_empty());
+                let gates: Vec<EntryGate<'_>> = if has_dag_residual {
+                    let mut g: Vec<EntryGate<'_>> = Vec::with_capacity(entries.len());
+                    for entry in entries {
+                        let mut gate = EntryGate::from_entry(entry);
+                        if !entry.child_indices.is_empty() {
+                            if entry.conjunctive_child_match {
+                                for &c in &entry.child_indices {
+                                    gate.and_with(&g[c]);
+                                }
+                            } else {
+                                let or_gate = EntryGate::or_of(&entry.child_indices, &g);
+                                gate.and_with(&or_gate);
+                            }
+                        }
+                        g.push(gate);
+                    }
+                    g
+                } else {
+                    Vec::new()
+                };
+
+                let mut table_res = TableResidual::default();
+
+                for &idx in idxs {
+                    let e = &entries[idx];
+                    let gate = if has_dag_residual {
+                        Cow::Borrowed(&gates[idx])
+                    } else {
+                        Cow::Owned(EntryGate::from_entry(e))
+                    };
+
+                    // Semantic absorption: if a necessary condition is already a subset of an
+                    // exact union checked earlier, this entry can never trigger after exact checks fail.
+                    if let Some(cp) = &gate.codepoints {
+                        if !exact_codepoints.is_empty() && exact_codepoints.is_superset_of(cp.as_ref()) {
+                            continue;
+                        }
+                    }
+                    if let Some(ft) = &gate.features {
+                        if exact_features.is_superset_of_non_empty(ft.as_ref()) {
+                            continue;
+                        }
+                    }
+
+                    // Distributivity factoring for simple 2-dimensional leaves.
+                    if e.child_indices.is_empty() {
+                        let has_cp = !e.subset_definition.codepoints.is_empty();
+                        let has_ft = !e.subset_definition.feature_tags.is_empty();
+                        let has_ds = !e.subset_definition.design_space.is_empty();
+                        if has_cp && has_ft && !has_ds {
+                            let key = &e.subset_definition.feature_tags;
+                            if let Some((_, cp_acc)) =
+                                res.factored_cp_feat.iter_mut().find(|(k, _)| k == key)
+                            {
+                                cp_acc.union(&e.subset_definition.codepoints);
+                            } else {
+                                res.factored_cp_feat
+                                    .push((key.clone(), e.subset_definition.codepoints.clone()));
+                            }
+                            continue;
+                        }
+                        if has_cp && !has_ft && has_ds {
+                            let key = &e.subset_definition.design_space;
+                            if let Some((_, cp_acc)) =
+                                res.factored_cp_ds.iter_mut().find(|(k, _)| k == key)
+                            {
+                                cp_acc.union(&e.subset_definition.codepoints);
+                            } else {
+                                res.factored_cp_ds
+                                    .push((key.clone(), e.subset_definition.codepoints.clone()));
+                            }
+                            continue;
+                        }
+                    }
+
+                    // Bucket remaining complex entries by necessary condition.
+                    if let Some(ft) = &gate.features {
+                        table_res.feature_union.union(ft.as_ref());
+                        table_res.feature_entries.push(idx);
+                    } else if let Some(ds) = &gate.design_space {
+                        table_res.design_space_union.union(ds.as_ref());
+                        table_res.design_space_entries.push(idx);
+                    } else if let Some(cp) = &gate.codepoints {
+                        table_res.codepoint_union.union(cp.as_ref());
+                        table_res.codepoint_entries.push(idx);
+                    } else {
+                        table_res.unconditional_entries.push(idx);
+                    }
+                }
+
+                if !table_res.is_empty() {
+                    res.table_residuals[ti] = Some(table_res);
+                }
+            }
+
+            if res.is_empty() {
+                None
+            } else {
+                Some(Box::new(res))
+            }
         } else {
-            Some(Box::new(ResidualEntries(raw_residuals)))
+            None
         };
 
         if exact_codepoints.is_empty()
@@ -1323,6 +1661,16 @@ impl FeatureSet {
         }
     }
 
+    fn is_superset_of_non_empty(&self, other: &FeatureSet) -> bool {
+        match self {
+            Self::All => true,
+            Self::Set(set) => match other {
+                Self::All => false,
+                Self::Set(other_set) => !set.is_empty() && set.is_superset(other_set),
+            },
+        }
+    }
+
     fn intersects(&self, other: &FeatureSet) -> bool {
         match (self, other) {
             (Self::All, _) => !other.is_empty(),
@@ -1330,7 +1678,6 @@ impl FeatureSet {
             (Self::Set(a), Self::Set(b)) => !a.is_disjoint(b),
         }
     }
-
     /// Add tag to this feature set.
     ///
     /// Returns true if the tag was newly inserted.
@@ -1375,7 +1722,6 @@ impl DesignSpace {
             Self::Ranges(ranges) => ranges.is_empty(),
         }
     }
-
     fn union(&mut self, other: &DesignSpace) {
         match (other, self) {
             (_, DesignSpace::All) => {}
@@ -3122,7 +3468,7 @@ mod tests {
             ],
             vec![],
         );
-        // Case 3: Conjunctive with ignored children (non-absorbed!) + multi-dim leaves + non-BMP
+        // Case 3: Conjunctive with ignored children (non-absorbed!) + factored (cp&feat) + factored (cp&ds) + semantic absorption + non-BMP
         let pm_complex = build_pm(
             vec![
                 // 0: ignored cp {10}
