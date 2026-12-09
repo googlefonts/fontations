@@ -252,24 +252,76 @@ impl BitPage {
         (*self.element(val) & elem_index_bit_mask(val)) != 0
     }
 
+    #[cfg(test)]
     pub(crate) fn union(a: &BitPage, b: &BitPage) -> BitPage {
         a.process(b, |a, b| a | b)
     }
 
     /// Unions `other` into `self` and returns the number of newly added members.
-    #[cfg(feature = "std")]
+    #[inline]
     pub(crate) fn union_in_place(&mut self, other: &BitPage) -> u32 {
+        // Compute newly-added bits in a single unrolled pass so LLVM keeps them in
+        // SIMD registers, skips stores+popcount when `other` adds nothing, and
+        // auto-vectorizes the popcount when bits change.
+        let mut new_bits = [0; PAGE_SIZE as usize];
+        let mut any = 0;
+        for ((nb, &dst), &src) in new_bits.iter_mut().zip(&self.storage).zip(&other.storage) {
+            *nb = src & !dst;
+            any |= *nb;
+        }
+        if any == 0 {
+            return 0;
+        }
         if self.is_empty() {
             *self = other.clone();
             return self.length;
         }
-        let mut added = 0;
-        for (dst, &src) in self.storage.iter_mut().zip(other.storage.iter()) {
-            added += (src & !*dst).count_ones();
-            *dst |= src;
+        for (dst, &nb) in self.storage.iter_mut().zip(new_bits.iter()) {
+            *dst |= nb;
         }
+        let added: u32 = new_bits.iter().copied().map(u64::count_ones).sum();
         self.length += added;
         added
+    }
+
+    /// Retains only members present in both `self` and `other`, returning the number of removed members.
+    #[inline]
+    pub(crate) fn intersect_in_place(&mut self, other: &BitPage) -> u32 {
+        let mut cleared = [0; PAGE_SIZE as usize];
+        let mut any = 0;
+        for ((c, &dst), &src) in cleared.iter_mut().zip(&self.storage).zip(&other.storage) {
+            *c = dst & !src;
+            any |= *c;
+        }
+        if any == 0 {
+            return 0;
+        }
+        for (dst, &c) in self.storage.iter_mut().zip(cleared.iter()) {
+            *dst ^= c;
+        }
+        let removed: u32 = cleared.iter().copied().map(u64::count_ones).sum();
+        self.length -= removed;
+        removed
+    }
+
+    /// Removes all members of `other` from `self`, returning the number of removed members.
+    #[inline]
+    pub(crate) fn subtract_in_place(&mut self, other: &BitPage) -> u32 {
+        let mut cleared = [0; PAGE_SIZE as usize];
+        let mut any = 0;
+        for ((c, &dst), &src) in cleared.iter_mut().zip(&self.storage).zip(&other.storage) {
+            *c = dst & src;
+            any |= *c;
+        }
+        if any == 0 {
+            return 0;
+        }
+        for (dst, &c) in self.storage.iter_mut().zip(cleared.iter()) {
+            *dst ^= c;
+        }
+        let removed: u32 = cleared.iter().copied().map(u64::count_ones).sum();
+        self.length -= removed;
+        removed
     }
 
     /// Returns a page holding only the members of `self` in `[first, last]` (modulo page width).
@@ -294,6 +346,7 @@ impl BitPage {
         out
     }
 
+    #[cfg(test)]
     pub(crate) fn intersect(a: &BitPage, b: &BitPage) -> BitPage {
         a.process(b, |a, b| a & b)
     }
@@ -1216,5 +1269,46 @@ mod test {
                 assert_eq!(got.len(), expected.len(), "len for range ({first}, {last})");
             }
         }
+    }
+
+    #[test]
+    fn intersect_and_subtract_in_place() {
+        let empty = BitPage::new_zeroes();
+        let a = BitPage::from_iter([0, 32, 63, 64, 400, 511]);
+        let b = BitPage::from_iter([32, 64, 200, 300]);
+
+        // intersect_in_place: subset (no-op fast path)
+        let mut p = BitPage::from_iter([32, 64]);
+        assert_eq!(p.intersect_in_place(&a), 0);
+        assert_eq!(p, BitPage::from_iter([32, 64]));
+        assert_eq!(p.len(), 2);
+
+        // intersect_in_place: partial overlap
+        let mut p = a.clone();
+        assert_eq!(p.intersect_in_place(&b), 4);
+        assert_eq!(p, BitPage::intersect(&a, &b));
+        assert_eq!(p.len(), 2);
+
+        // intersect_in_place: disjoint / empty
+        assert_eq!(p.intersect_in_place(&empty), 2);
+        assert_eq!(p, empty);
+        assert_eq!(p.len(), 0);
+
+        // subtract_in_place: disjoint (no-op fast path)
+        let mut p = BitPage::from_iter([1, 65]);
+        assert_eq!(p.subtract_in_place(&a), 0);
+        assert_eq!(p, BitPage::from_iter([1, 65]));
+        assert_eq!(p.len(), 2);
+
+        // subtract_in_place: partial overlap
+        let mut p = a.clone();
+        assert_eq!(p.subtract_in_place(&b), 2);
+        assert_eq!(p, BitPage::subtract(&a, &b));
+        assert_eq!(p.len(), 4);
+
+        // subtract_in_place: self - self
+        assert_eq!(p.subtract_in_place(&a), 4);
+        assert_eq!(p, empty);
+        assert_eq!(p.len(), 0);
     }
 }
