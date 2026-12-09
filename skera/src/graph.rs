@@ -23,6 +23,16 @@ const MAX_VERTICES: usize = 800000;
 // by a copy of a shared subgraph, so the limits on iterations and vertices alone still allow
 // about a thousand sorts of a graph near MAX_VERTICES.
 const MAX_SORTED_VERTICES: usize = 32 * MAX_VERTICES;
+// Total number of links sort_shortest_distance() may walk over the lifetime of a graph.
+// A single vertex can carry tens of thousands of links, so counting vertices alone doesn't
+// bound repeated sorting after duplicating high-degree vertices.
+const MAX_SORTED_LINKS: usize = 4 * MAX_SORTED_VERTICES;
+// Total bytes of table data and links duplicate_vertex() may copy over the lifetime of a graph.
+// Any number of parents can share one large vertex (all the MarkBasePos subtables of a lookup
+// sharing one BaseArray, say) and each of them gets a copy of its own when it's split or
+// isolated, so the limit on the number of vertices alone doesn't bound the memory the copies
+// take or the size of the repacked table.
+const MAX_DUPLICATED_BYTES: usize = 64 << 20;
 
 #[derive(Debug)]
 pub(crate) enum RepackError {
@@ -630,6 +640,10 @@ pub(crate) struct Graph {
     /// Vertices visited by sort_shortest_distance() so far, checked against
     /// MAX_SORTED_VERTICES.
     sorted_vertices: usize,
+    /// Links walked by sort_shortest_distance() so far, checked against MAX_SORTED_LINKS.
+    sorted_links: usize,
+    /// Bytes copied by duplicate_vertex() so far, checked against MAX_DUPLICATED_BYTES.
+    duplicated_bytes: usize,
 
     // graph state flags
     parents_invalid: bool,
@@ -729,7 +743,13 @@ impl Graph {
         }
 
         self.sorted_vertices = self.sorted_vertices.saturating_add(self.vertices.len());
-        if self.sorted_vertices > MAX_SORTED_VERTICES {
+        let num_links: usize = self
+            .vertices
+            .iter()
+            .map(|v| v.real_links.len() + v.virtual_links.len())
+            .sum();
+        self.sorted_links = self.sorted_links.saturating_add(num_links);
+        if self.sorted_vertices > MAX_SORTED_VERTICES || self.sorted_links > MAX_SORTED_LINKS {
             return Err(RepackError::ErrorMaxOperationsExceeded);
         }
 
@@ -1541,6 +1561,20 @@ impl Graph {
         if self.vertices.len() >= MAX_VERTICES {
             return Err(RepackError::ErrorMaxOperationsExceeded);
         }
+        let v = self
+            .vertex(obj_idx)
+            .ok_or(RepackError::GraphErrorInvalidObjIndex)?;
+        // The table data counts even when it isn't copied here: the copy is serialized as a
+        // table of its own.
+        let table_size = v.table_size();
+        let num_links = v.real_links.len() + v.virtual_links.len();
+        let copy_size =
+            table_size.saturating_add(num_links.saturating_mul(std::mem::size_of::<Link>()));
+        self.duplicated_bytes = self.duplicated_bytes.saturating_add(copy_size);
+        if self.duplicated_bytes > MAX_DUPLICATED_BYTES {
+            return Err(RepackError::ErrorMaxOperationsExceeded);
+        }
+
         let clone_idx = to_obj_idx(self.vertices.len());
         self.positions_invalid = true;
         self.distance_invalid = true;
@@ -1548,11 +1582,7 @@ impl Graph {
         self.reserve_vertex();
         self.ordering.push(clone_idx);
 
-        let v = self
-            .vertex(obj_idx)
-            .ok_or(RepackError::GraphErrorInvalidObjIndex)?;
-
-        let table_size = v.table_size();
+        let v = &self.vertices[obj_idx as usize];
         let mut new_v = Vertex::duplicate(v);
         if copy_data && table_size > 0 {
             new_v.head = self.data.len();
@@ -2914,6 +2944,63 @@ pub(crate) mod test {
             graph.sort_shortest_distance(),
             Err(RepackError::ErrorMaxOperationsExceeded)
         ));
+
+        // Sorting links are charged over the life of the graph too.
+        graph.sorted_vertices = 0;
+        let num_links = 2;
+        graph.sorted_links = MAX_SORTED_LINKS - num_links;
+        graph.sort_shortest_distance().unwrap();
+        assert_eq!(graph.sorted_links, MAX_SORTED_LINKS);
+        assert!(matches!(
+            graph.sort_shortest_distance(),
+            Err(RepackError::ErrorMaxOperationsExceeded)
+        ));
+    }
+
+    #[test]
+    fn duplicated_bytes_are_limited_over_the_life_of_a_graph() {
+        let mut s = Serializer::new(1024).unwrap();
+        s.start_serialize().unwrap();
+        let leaf = add_object(&mut s, b"leaf", 4, false);
+        start_object(&mut s, b"shared", 6);
+        add_offset(&mut s, leaf);
+        let shared = s.pop_pack(false).unwrap();
+        let mut parents = [0; 3];
+        for (i, p) in parents.iter_mut().enumerate() {
+            start_object(&mut s, &[b'p', b'0' + i as u8], 2);
+            add_offset(&mut s, shared);
+            *p = s.pop_pack(false).unwrap();
+        }
+        s.push().unwrap();
+        for p in parents {
+            add_offset(&mut s, p);
+        }
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+        let mut graph = Graph::from_serializer(s).unwrap();
+        graph.sort_shortest_distance().unwrap();
+
+        // A copy is charged for its table data and its links, whether or not the data is
+        // copied right away.
+        let copy_size = 8 + std::mem::size_of::<Link>();
+        graph.duplicate_vertex(shared, false).unwrap();
+        assert_eq!(graph.duplicated_bytes, copy_size);
+
+        // The subtable splitters unshare children one parent at a time; the budget runs out
+        // exactly at the limit and nothing is copied beyond it.
+        graph.duplicated_bytes = MAX_DUPLICATED_BYTES - copy_size;
+        let copy = graph.unshared_child(parents[0], shared, 2).unwrap();
+        assert_ne!(copy, shared);
+        assert_eq!(graph.duplicated_bytes, MAX_DUPLICATED_BYTES);
+        let count = graph.vertices.len();
+        let data_len = graph.data.len();
+        assert!(matches!(
+            graph.unshared_child(parents[1], shared, 2),
+            Err(RepackError::ErrorMaxOperationsExceeded)
+        ));
+        assert_eq!(graph.vertices.len(), count);
+        assert_eq!(graph.ordering.len(), count);
+        assert_eq!(graph.data.len(), data_len);
     }
 
     // A parent with 16, 24 and 32 bit links into two space roots, one of which also has a 16
