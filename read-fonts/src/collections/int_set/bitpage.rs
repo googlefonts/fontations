@@ -218,18 +218,23 @@ impl BitPage {
         let first_elem_idx = first / ELEM_BITS;
         let last_elem_idx = last / ELEM_BITS;
 
+        let mut removed = 0;
         for elem_idx in first_elem_idx..=last_elem_idx {
             let elem_start = first.max(elem_idx * ELEM_BITS) & ELEM_MASK;
             let elem_last = last.min(((elem_idx + 1) * ELEM_BITS) - 1) & ELEM_MASK;
 
             let end_shift = ELEM_BITS - elem_last - 1;
-            let mask = u64::MAX << (elem_start + end_shift);
-            let mask = !(mask >> end_shift);
+            let mask = (u64::MAX << (elem_start + end_shift)) >> end_shift;
 
-            self.storage[elem_idx as usize] &= mask;
+            let elem = &mut self.storage[elem_idx as usize];
+            let cleared = *elem & mask;
+            if cleared != 0 {
+                removed += cleared.count_ones();
+                *elem &= !mask;
+            }
         }
 
-        self.recompute_length();
+        self.length -= removed;
     }
 
     pub(crate) fn clear(&mut self) {
@@ -325,7 +330,7 @@ impl BitPage {
     }
 
     /// Returns a page holding only the members of `self` in `[first, last]` (modulo page width).
-    #[cfg(feature = "std")]
+    #[cfg(test)]
     pub(crate) fn masked_range(&self, first: u32, last: u32) -> BitPage {
         let first = first & PAGE_MASK;
         let last = last & PAGE_MASK;
@@ -344,6 +349,84 @@ impl BitPage {
         }
         out.recompute_length();
         out
+    }
+
+    /// Returns true if this page has any bit set in `[first, last]` (modulo page width).
+    #[cfg(any(feature = "std", test))]
+    #[inline]
+    pub(crate) fn has_bits_in_range(&self, first: u32, last: u32) -> bool {
+        let first = first & PAGE_MASK;
+        let last = last & PAGE_MASK;
+        debug_assert!(first <= last);
+        let first_elem = (first / ELEM_BITS) as usize;
+        let last_elem = (last / ELEM_BITS) as usize;
+        let start_mask = Element::MAX << (first & ELEM_MASK);
+        let end_mask = Element::MAX >> (ELEM_MASK - (last & ELEM_MASK));
+
+        if first_elem == last_elem {
+            return (self.storage[first_elem] & start_mask & end_mask) != 0;
+        }
+        let mut acc =
+            (self.storage[first_elem] & start_mask) | (self.storage[last_elem] & end_mask);
+        for &word in &self.storage[first_elem + 1..last_elem] {
+            acc |= word;
+        }
+        acc != 0
+    }
+
+    /// Unions members of `other` in `[first, last]` (modulo page width) into `self`,
+    /// returning the number of newly added members.
+    #[cfg(any(feature = "std", test))]
+    #[inline]
+    pub(crate) fn union_range_from(&mut self, other: &BitPage, first: u32, last: u32) -> u32 {
+        let first = first & PAGE_MASK;
+        let last = last & PAGE_MASK;
+        debug_assert!(first <= last);
+        let first_elem = (first / ELEM_BITS) as usize;
+        let last_elem = (last / ELEM_BITS) as usize;
+        let start_mask = Element::MAX << (first & ELEM_MASK);
+        let end_mask = Element::MAX >> (ELEM_MASK - (last & ELEM_MASK));
+
+        if first_elem == last_elem {
+            let bits = other.storage[first_elem] & start_mask & end_mask;
+            let dst = &mut self.storage[first_elem];
+            let new_bits = bits & !*dst;
+            if new_bits == 0 {
+                return 0;
+            }
+            *dst |= bits;
+            let added = new_bits.count_ones();
+            self.length += added;
+            return added;
+        }
+
+        let mut added = 0;
+        let first_bits = other.storage[first_elem] & start_mask;
+        let dst_first = &mut self.storage[first_elem];
+        let new_first = first_bits & !*dst_first;
+        if new_first != 0 {
+            *dst_first |= first_bits;
+            added += new_first.count_ones();
+        }
+        for (dst, &src) in self.storage[first_elem + 1..last_elem]
+            .iter_mut()
+            .zip(&other.storage[first_elem + 1..last_elem])
+        {
+            let new_bits = src & !*dst;
+            if new_bits != 0 {
+                *dst |= src;
+                added += new_bits.count_ones();
+            }
+        }
+        let last_bits = other.storage[last_elem] & end_mask;
+        let dst_last = &mut self.storage[last_elem];
+        let new_last = last_bits & !*dst_last;
+        if new_last != 0 {
+            *dst_last |= last_bits;
+            added += new_last.count_ones();
+        }
+        self.length += added;
+        added
     }
 
     #[cfg(test)]
@@ -1267,6 +1350,29 @@ mod test {
                 let expected = expected_masked(page, first, last);
                 assert_eq!(got, expected, "range ({first}, {last})");
                 assert_eq!(got.len(), expected.len(), "len for range ({first}, {last})");
+                assert_eq!(
+                    page.has_bits_in_range(first, last),
+                    !expected.is_empty(),
+                    "has_bits_in_range ({first}, {last})"
+                );
+
+                // Verify union_range_from into both an empty page and a pre-populated page.
+                let mut into_empty = BitPage::new_zeroes();
+                let added = into_empty.union_range_from(page, first, last);
+                assert_eq!(added, expected.len(), "added empty ({first}, {last})");
+                assert_eq!(
+                    into_empty, expected,
+                    "union_range_from empty ({first}, {last})"
+                );
+                assert_eq!(into_empty.len(), expected.len());
+
+                let seed = BitPage::from_iter([0, 32, 64, 128, 256, 511]);
+                let mut into_seed = seed.clone();
+                let expected_seed = BitPage::union(&seed, &expected);
+                let added = into_seed.union_range_from(page, first, last);
+                assert_eq!(added, expected_seed.len() - seed.len());
+                assert_eq!(into_seed, expected_seed);
+                assert_eq!(into_seed.len(), expected_seed.len());
             }
         }
     }

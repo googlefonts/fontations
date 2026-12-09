@@ -171,12 +171,9 @@ impl U32Set {
             if page_start == 0 && page_end == PAGE_BITS - 1 {
                 let dst_page = self.ensure_page_for_major_cached_mut(major);
                 total_added += dst_page.union_in_place(src_page) as u64;
-            } else {
-                let masked = src_page.masked_range(page_start, page_end);
-                if !masked.is_empty() {
-                    let dst_page = self.ensure_page_for_major_cached_mut(major);
-                    total_added += dst_page.union_in_place(&masked) as u64;
-                }
+            } else if src_page.has_bits_in_range(page_start, page_end) {
+                let dst_page = self.ensure_page_for_major_cached_mut(major);
+                total_added += dst_page.union_range_from(src_page, page_start, page_end) as u64;
             }
         }
 
