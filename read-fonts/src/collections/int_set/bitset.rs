@@ -69,6 +69,14 @@ impl Clone for U32Set {
             last_page_map_index: default_last_page_map_index(),
         }
     }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.pages.clone_from(&source.pages);
+        self.page_map.clone_from(&source.page_map);
+        self.length = source.length;
+        self.last_page_map_index
+            .store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl FromIterator<u32> for U32Set {
@@ -163,12 +171,9 @@ impl U32Set {
             if page_start == 0 && page_end == PAGE_BITS - 1 {
                 let dst_page = self.ensure_page_for_major_cached_mut(major);
                 total_added += dst_page.union_in_place(src_page) as u64;
-            } else {
-                let masked = src_page.masked_range(page_start, page_end);
-                if !masked.is_empty() {
-                    let dst_page = self.ensure_page_for_major_cached_mut(major);
-                    total_added += dst_page.union_in_place(&masked) as u64;
-                }
+            } else if src_page.has_bits_in_range(page_start, page_end) {
+                let dst_page = self.ensure_page_for_major_cached_mut(major);
+                total_added += dst_page.union_range_from(src_page, page_start, page_end) as u64;
             }
         }
 
@@ -345,39 +350,37 @@ impl U32Set {
 
     /// Returns true if this set is a subset of `other`.
     pub fn is_subset(&self, other: &U32Set) -> bool {
+        if self.is_empty() {
+            return true;
+        }
         if self.len() > other.len() {
             return false;
         }
-        let mut a_index = 0;
+
+        let a_map = self.page_map.as_slice();
+        let b_map = other.page_map.as_slice();
+        let a_pages = self.pages.as_slice();
+        let b_pages = other.pages.as_slice();
+        let b_len = b_map.len();
         let mut b_index = 0;
 
-        while a_index < self.page_map.len() {
-            let a_info = &self.page_map[a_index];
-            let page_a = &self.pages[a_info.index as usize];
-            if page_a.is_empty() {
-                a_index += 1;
-                continue;
+        for a_info in a_map {
+            let a_major = a_info.major_value;
+            while b_index < b_len && b_map[b_index].major_value < a_major {
+                b_index += 1;
             }
 
-            while b_index < other.page_map.len() {
-                if other.page_map[b_index].major_value < a_info.major_value {
-                    b_index += 1;
-                } else {
-                    break;
-                }
-            }
-
-            let Some(b_info) = &other.page_map.get(b_index) else {
-                return false;
-            };
-            if b_info.major_value == a_info.major_value {
-                let page_b = &other.pages[b_info.index as usize];
+            if b_index < b_len && b_map[b_index].major_value == a_major {
+                // An empty `page_a` (`[0; 8]`) trivially passes `BitPage::is_subset`,
+                // so defer `page_a.is_empty()` to the cold mismatch path and avoid
+                // loading `page_a.length` on a second cache line for matching pages.
+                let page_a = &a_pages[a_info.index as usize];
+                let page_b = &b_pages[b_map[b_index].index as usize];
                 if !page_a.is_subset(page_b) {
                     return false;
                 }
-                a_index += 1;
                 b_index += 1;
-            } else {
+            } else if !a_pages[a_info.index as usize].is_empty() {
                 return false;
             }
         }
@@ -451,17 +454,199 @@ impl U32Set {
 
     /// Sets the members of this set to the union of self and other.
     pub fn union(&mut self, other: &U32Set) {
-        self.process(BitPage::union, other);
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            self.clone_from(other);
+            return;
+        }
+
+        let len_a = self.page_map.len();
+        let len_b = other.page_map.len();
+        let mut idx_a = 0;
+        let mut idx_b = 0;
+        let mut new_pages = 0usize;
+        let mut added = 0u64;
+
+        // Pass 1: union all matching pages in-place while counting non-empty pages in
+        // `other` that are missing from `self`.
+        while idx_a < len_a && idx_b < len_b {
+            let a_info = self.page_map[idx_a];
+            let b_info = other.page_map[idx_b];
+            match a_info.major_value.cmp(&b_info.major_value) {
+                Ordering::Equal => {
+                    added += self.pages[a_info.index as usize]
+                        .union_in_place(&other.pages[b_info.index as usize])
+                        as u64;
+                    idx_a += 1;
+                    idx_b += 1;
+                }
+                Ordering::Less => idx_a += 1,
+                Ordering::Greater => {
+                    if !other.pages[b_info.index as usize].is_empty() {
+                        new_pages += 1;
+                    }
+                    idx_b += 1;
+                }
+            }
+        }
+        while idx_b < len_b {
+            if !other.pages[other.page_map[idx_b].index as usize].is_empty() {
+                new_pages += 1;
+            }
+            idx_b += 1;
+        }
+
+        self.length += added;
+        if new_pages == 0 {
+            return;
+        }
+
+        // Pass 2: merge only the newly added pages into `page_map` and `pages`
+        // back-to-front without reprocessing already-merged pages.
+        let total_pages = len_a + new_pages;
+        self.resize(total_pages);
+        let mut next_page = len_a;
+        let mut write = total_pages;
+        let mut a_rem = len_a;
+        let mut b_rem = len_b;
+
+        while a_rem > 0 && b_rem > 0 {
+            let a_info = self.page_map[a_rem - 1];
+            let b_info = other.page_map[b_rem - 1];
+            match a_info.major_value.cmp(&b_info.major_value) {
+                Ordering::Equal => {
+                    a_rem -= 1;
+                    b_rem -= 1;
+                    write -= 1;
+                    self.page_map[write] = a_info;
+                }
+                Ordering::Greater => {
+                    a_rem -= 1;
+                    write -= 1;
+                    self.page_map[write] = a_info;
+                }
+                Ordering::Less => {
+                    b_rem -= 1;
+                    let page_b = &other.pages[b_info.index as usize];
+                    if !page_b.is_empty() {
+                        write -= 1;
+                        self.page_map[write] = PageInfo {
+                            major_value: b_info.major_value,
+                            index: next_page as u32,
+                        };
+                        self.pages[next_page] = page_b.clone();
+                        self.length += page_b.len() as u64;
+                        next_page += 1;
+                    }
+                }
+            }
+        }
+
+        while a_rem > 0 {
+            a_rem -= 1;
+            write -= 1;
+            self.page_map[write] = self.page_map[a_rem];
+        }
+
+        while b_rem > 0 {
+            b_rem -= 1;
+            let b_info = other.page_map[b_rem];
+            let page_b = &other.pages[b_info.index as usize];
+            if !page_b.is_empty() {
+                write -= 1;
+                self.page_map[write] = PageInfo {
+                    major_value: b_info.major_value,
+                    index: next_page as u32,
+                };
+                self.pages[next_page] = page_b.clone();
+                self.length += page_b.len() as u64;
+                next_page += 1;
+            }
+        }
     }
 
     /// Sets the members of this set to the intersection of self and other.
     pub fn intersect(&mut self, other: &U32Set) {
-        self.process(BitPage::intersect, other);
+        if self.is_empty() {
+            return;
+        }
+        if other.is_empty() {
+            self.clear();
+            return;
+        }
+
+        let len_a = self.page_map.len();
+        let len_b = other.page_map.len();
+        let mut idx_a = 0;
+        let mut idx_b = 0;
+        let mut write_idx = 0;
+        let mut new_length = 0u64;
+
+        while idx_a < len_a && idx_b < len_b {
+            let a_info = self.page_map[idx_a];
+            let b_info = other.page_map[idx_b];
+            match a_info.major_value.cmp(&b_info.major_value) {
+                Ordering::Equal => {
+                    let page_a = &mut self.pages[a_info.index as usize];
+                    page_a.intersect_in_place(&other.pages[b_info.index as usize]);
+                    let page_len = page_a.len();
+                    if page_len > 0 {
+                        if write_idx < idx_a {
+                            self.page_map[write_idx] = a_info;
+                        }
+                        write_idx += 1;
+                        new_length += page_len as u64;
+                    }
+                    idx_a += 1;
+                    idx_b += 1;
+                }
+                Ordering::Less => idx_a += 1,
+                Ordering::Greater => idx_b += 1,
+            }
+        }
+
+        if write_idx == 0 {
+            self.clear();
+            return;
+        }
+        if write_idx < len_a {
+            self.compact(write_idx);
+            self.resize(write_idx);
+        }
+        self.length = new_length;
     }
 
     /// Sets the members of this set to self - other.
     pub fn subtract(&mut self, other: &U32Set) {
-        self.process(BitPage::subtract, other);
+        if self.is_empty() || other.is_empty() {
+            return;
+        }
+
+        let len_a = self.page_map.len();
+        let len_b = other.page_map.len();
+        let mut idx_a = 0;
+        let mut idx_b = 0;
+        let mut removed = 0u64;
+
+        while idx_a < len_a && idx_b < len_b {
+            let a_info = self.page_map[idx_a];
+            let b_info = other.page_map[idx_b];
+            match a_info.major_value.cmp(&b_info.major_value) {
+                Ordering::Equal => {
+                    removed += self.pages[a_info.index as usize]
+                        .subtract_in_place(&other.pages[b_info.index as usize])
+                        as u64;
+                    idx_a += 1;
+                    idx_b += 1;
+                }
+                Ordering::Less => idx_a += 1,
+                Ordering::Greater => idx_b += 1,
+            }
+        }
+
+        self.length -= removed;
     }
 
     pub(super) fn symmetric_difference(&mut self, other: &U32Set) {
