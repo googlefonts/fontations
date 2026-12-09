@@ -56,7 +56,7 @@ struct IftTable {
     entries: Vec<Entry>,
 }
 
-/// Residual entry indices per table that could not be reduced to exact unions.
+/// Residual entry indices per table that could not be reduced to single-dimension exact unions.
 #[derive(Clone, Debug, Default)]
 struct ResidualEntries([Vec<usize>; 2]);
 
@@ -78,9 +78,9 @@ impl ResidualEntries {
 
 /// Cross-table exact index for `PatchMap::has_intersecting_patches`.
 ///
-/// Merges codepoint-only active leaf entries across IFT and IFTX into a single exact
-/// `IntSet<u32>` union, falling back to `EntryIntersectionCache` for entries with feature tags,
-/// design-space constraints, or child indices.
+/// Merges single-dimension active leaf entries across IFT and IFTX into exact union predicates
+/// (codepoints, features, design space), falling back to `EntryIntersectionCache` for
+/// multi-dimensional leaves and entries with child indices.
 #[derive(Clone, Debug, Default)]
 enum FastIntersectionIndex {
     #[default]
@@ -88,6 +88,8 @@ enum FastIntersectionIndex {
     AlwaysTrue,
     Exact {
         codepoints: IntSet<u32>,
+        features: FeatureSet,
+        design_space: DesignSpace,
         residual: Option<Box<ResidualEntries>>,
     },
 }
@@ -95,6 +97,8 @@ enum FastIntersectionIndex {
 impl FastIntersectionIndex {
     fn build(tables: &[Option<IftTable>; 2]) -> Self {
         let mut exact_codepoints = IntSet::<u32>::empty();
+        let mut exact_features = FeatureSet::default();
+        let mut exact_design_space = DesignSpace::default();
         let mut raw_residuals: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
 
         for (ti, table_opt) in tables.iter().enumerate() {
@@ -115,6 +119,12 @@ impl FastIntersectionIndex {
                     (true, false, false) => {
                         exact_codepoints.union(&e.subset_definition.codepoints)
                     }
+                    (false, true, false) => {
+                        exact_features.union(&e.subset_definition.feature_tags)
+                    }
+                    (false, false, true) => {
+                        exact_design_space.union(&e.subset_definition.design_space)
+                    }
                     _ => raw_residuals[ti].push(i),
                 }
             }
@@ -126,11 +136,17 @@ impl FastIntersectionIndex {
             Some(Box::new(ResidualEntries(raw_residuals)))
         };
 
-        if exact_codepoints.is_empty() && residual.is_none() {
+        if exact_codepoints.is_empty()
+            && exact_features.is_empty()
+            && exact_design_space.is_empty()
+            && residual.is_none()
+        {
             Self::Empty
         } else {
             Self::Exact {
                 codepoints: exact_codepoints,
+                features: exact_features,
+                design_space: exact_design_space,
                 residual,
             }
         }
@@ -143,9 +159,17 @@ impl FastIntersectionIndex {
             Self::AlwaysTrue => true,
             Self::Exact {
                 codepoints,
+                features,
+                design_space,
                 residual,
             } => {
                 if !codepoints.is_empty() && codepoints.intersects_set(&subset.codepoints) {
+                    return true;
+                }
+                if !features.is_empty() && features.intersects(&subset.feature_tags) {
+                    return true;
+                }
+                if !design_space.is_empty() && design_space.intersects(&subset.design_space) {
                     return true;
                 }
                 if let Some(residual) = residual {
@@ -1062,8 +1086,24 @@ impl FeatureSet {
         }
     }
 
+    #[inline]
     fn is_empty(&self) -> bool {
         matches!(self, Self::Set(set) if set.is_empty())
+    }
+
+    fn union(&mut self, other: &FeatureSet) {
+        match other {
+            FeatureSet::All => *self = FeatureSet::All,
+            FeatureSet::Set(set) => self.extend(set.iter().copied()),
+        }
+    }
+
+    fn intersects(&self, other: &FeatureSet) -> bool {
+        match (self, other) {
+            (Self::All, _) => !other.is_empty(),
+            (_, Self::All) => !self.is_empty(),
+            (Self::Set(a), Self::Set(b)) => !a.is_disjoint(b),
+        }
     }
 
     /// Add tag to this feature set.
@@ -1103,11 +1143,55 @@ impl Default for DesignSpace {
 }
 
 impl DesignSpace {
+    #[inline]
     fn is_empty(&self) -> bool {
         match self {
             Self::All => false,
             Self::Ranges(ranges) => ranges.is_empty(),
         }
+    }
+
+    fn union(&mut self, other: &DesignSpace) {
+        match (other, self) {
+            (_, DesignSpace::All) => {}
+            (DesignSpace::All, dest) => *dest = DesignSpace::All,
+            (DesignSpace::Ranges(other_ranges), DesignSpace::Ranges(self_ranges)) => {
+                for (tag, segments) in other_ranges.iter() {
+                    self_ranges.entry(*tag).or_default().extend(segments.iter());
+                }
+            }
+        }
+    }
+
+    fn intersects(&self, other: &DesignSpace) -> bool {
+        match (self, other) {
+            (Self::All, _) => !other.is_empty(),
+            (_, Self::All) => !self.is_empty(),
+            (Self::Ranges(a), Self::Ranges(b)) => {
+                if a.len() <= b.len() {
+                    Self::ranges_intersect(a, b)
+                } else {
+                    Self::ranges_intersect(b, a)
+                }
+            }
+        }
+    }
+
+    fn ranges_intersect(
+        a: &HashMap<Tag, RangeSet<Fixed>>,
+        b: &HashMap<Tag, RangeSet<Fixed>>,
+    ) -> bool {
+        for (tag, a_segments) in a {
+            let Some(b_segments) = b.get(tag) else {
+                continue;
+            };
+
+            if a_segments.intersection(b_segments).next().is_some() {
+                return true;
+            }
+        }
+
+        false
     }
 }
 
@@ -1151,20 +1235,8 @@ impl SubsetDefinition {
 
     pub fn union(&mut self, other: &SubsetDefinition) {
         self.codepoints.union(&other.codepoints);
-
-        match &other.feature_tags {
-            FeatureSet::All => self.feature_tags = FeatureSet::All,
-            FeatureSet::Set(set) => self.feature_tags.extend(set.iter().copied()),
-        };
-
-        match (&other.design_space, &mut self.design_space) {
-            (_, DesignSpace::All) | (DesignSpace::All, _) => self.design_space = DesignSpace::All,
-            (DesignSpace::Ranges(other_ranges), DesignSpace::Ranges(self_ranges)) => {
-                for (tag, segments) in other_ranges.iter() {
-                    self_ranges.entry(*tag).or_default().extend(segments.iter());
-                }
-            }
-        };
+        self.feature_tags.union(&other.feature_tags);
+        self.design_space.union(&other.design_space);
     }
 
     fn intersection(&self, other: &Self) -> Self {
@@ -1257,30 +1329,21 @@ impl Entry {
             return false;
         }
 
-        let features_intersects = match &self.subset_definition.feature_tags {
-            FeatureSet::All => subset_definition.feature_tags.len() > 0,
-            FeatureSet::Set(set) => match &subset_definition.feature_tags {
-                FeatureSet::All => true,
-                FeatureSet::Set(other) => {
-                    set.is_empty() || set.intersection(other).next().is_some()
-                }
-            },
-        };
+        let features_intersects = self.subset_definition.feature_tags.is_empty()
+            || self
+                .subset_definition
+                .feature_tags
+                .intersects(&subset_definition.feature_tags);
 
         if !features_intersects {
             return false;
         }
 
-        match &self.subset_definition.design_space {
-            DesignSpace::All => !subset_definition.design_space.is_empty(),
-            DesignSpace::Ranges(entry_ranges) => match &subset_definition.design_space {
-                DesignSpace::All => true,
-                DesignSpace::Ranges(other_ranges) => {
-                    entry_ranges.is_empty()
-                        || Self::design_space_intersects(entry_ranges, other_ranges)
-                }
-            },
-        }
+        self.subset_definition.design_space.is_empty()
+            || self
+                .subset_definition
+                .design_space
+                .intersects(&subset_definition.design_space)
     }
 
     fn populate_urls(
@@ -1309,23 +1372,6 @@ impl Entry {
         }
 
         Ok(())
-    }
-
-    fn design_space_intersects(
-        a: &HashMap<Tag, RangeSet<Fixed>>,
-        b: &HashMap<Tag, RangeSet<Fixed>>,
-    ) -> bool {
-        for (tag, a_segments) in a {
-            let Some(b_segments) = b.get(tag) else {
-                continue;
-            };
-
-            if a_segments.intersection(b_segments).next().is_some() {
-                return true;
-            }
-        }
-
-        false
     }
 }
 
@@ -2879,7 +2925,38 @@ mod tests {
             ],
         );
 
-        for (case_idx, pm) in [&pm_empty, &pm_always, &pm_complex].into_iter().enumerate() {
+        // Case 4: Feature-only and design-space-only active leaves across IFT and IFTX
+        let pm_feat_ds = build_pm(
+            vec![
+                make_entry(&[], f_smcp.clone(), DesignSpace::default(), &[], false, false),
+                make_entry(&[], FeatureSet::default(), ds_w1.clone(), &[], false, false),
+            ],
+            vec![
+                make_entry(&[], f_liga.clone(), DesignSpace::default(), &[], false, false),
+                make_entry(&[], FeatureSet::default(), ds_w2.clone(), &[], false, false),
+            ],
+        );
+        // Case 5: FeatureSet::All and DesignSpace::All single-dimension leaves
+        let pm_feat_all = build_pm(
+            vec![make_entry(&[], FeatureSet::All, DesignSpace::default(), &[], false, false)],
+            vec![],
+        );
+        let pm_ds_all = build_pm(
+            vec![make_entry(&[], FeatureSet::default(), DesignSpace::All, &[], false, false)],
+            vec![],
+        );
+
+        for (case_idx, pm) in [
+            &pm_empty,
+            &pm_always,
+            &pm_complex,
+            &pm_feat_ds,
+            &pm_feat_all,
+            &pm_ds_all,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             for q in &queries {
                 assert_eq!(
                     pm.has_intersecting_patches(q),
@@ -2887,6 +2964,13 @@ mod tests {
                     "mismatch in case {case_idx} for query {q:?}"
                 );
             }
+        }
+        // Single-dimension feature and design-space leaves should fold cleanly with no residuals.
+        for pm in [&pm_feat_ds, &pm_feat_all, &pm_ds_all] {
+            assert!(matches!(
+                pm.fast_index.get(),
+                Some(FastIntersectionIndex::Exact { residual: None, .. })
+            ));
         }
     }
 }
