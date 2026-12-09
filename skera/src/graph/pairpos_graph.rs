@@ -51,7 +51,7 @@ fn split_format1(graph: &mut Graph, table_idx: ObjIdx) -> Result<Vec<ObjIdx>, Re
         return Ok(Vec::new());
     }
 
-    let mut new_table_indices = Vec::new();
+    let mut new_table_indices = Vec::with_capacity(split_points.len());
     for i in 0..split_points.len() {
         let start = split_points[i];
         let end = if i + 1 < split_points.len() {
@@ -62,6 +62,20 @@ fn split_format1(graph: &mut Graph, table_idx: ObjIdx) -> Result<Vec<ObjIdx>, Re
         let new_idx = clone_range_format1(graph, table_idx, start, end, &all_glyphs)?;
         new_table_indices.push(new_idx);
     }
+
+    // Move PairSet links to all new subtables in one pass over the original table's links.
+    let pair_sets_start = PairPosFormat1::PAIR_SET_OFFSETS_START;
+    let width = Offset16::RAW_BYTE_LEN as u32;
+    graph.distribute_children(table_idx, Offset16::RAW_BYTE_LEN, |pos| {
+        let offset = pos.checked_sub(pair_sets_start)?;
+        let idx = (offset / width) as usize;
+        if idx < split_points[0] || idx >= num_pair_sets {
+            return None;
+        }
+        let split_idx = split_points.partition_point(|&p| p <= idx) - 1;
+        let new_pos = pair_sets_start + offset - split_points[split_idx] as u32 * width;
+        Some((new_table_indices[split_idx], new_pos))
+    })?;
 
     shrink_format1(graph, table_idx, coverage_idx, &all_glyphs, split_points[0])?;
 
@@ -101,17 +115,6 @@ fn clone_range_format1(
     new_table.set_value_format1(v_fmt1);
     new_table.set_value_format2(v_fmt2);
     new_table.set_pair_set_count(new_pair_set_count as u16);
-
-    // Move pair sets
-    let old_start = PairPosFormat1::PAIR_SET_OFFSETS_START + start as u32 * 2;
-    let old_end = PairPosFormat1::PAIR_SET_OFFSETS_START + end as u32 * 2;
-    graph.move_children_in_range(
-        table_idx,
-        old_start..old_end,
-        new_table_idx,
-        PairPosFormat1::PAIR_SET_OFFSETS_START,
-        2,
-    )?;
 
     Ok(new_table_idx)
 }
@@ -296,6 +299,26 @@ fn split_format2(graph: &mut Graph, table_idx: ObjIdx) -> Result<Vec<ObjIdx>, Re
         };
         let new_idx = clone_range_format2(graph, start, end, glyph_classes, &table_info)?;
         new_table_indices.push(new_idx);
+    }
+
+    // Move device table links to all new subtables in one pass over the original table's links.
+    let has_device_tables = !table_info.format1_device_indices.is_empty()
+        || !table_info.format2_device_indices.is_empty();
+    if has_device_tables && table_info.class1_record_size > 0 {
+        let header_size = table_info.layout.header_size;
+        let class1_record_size = table_info.class1_record_size;
+        let _ = u32::try_from(header_size + table_info.class1_count as usize * class1_record_size)
+            .map_err(|_| RepackError::ErrorSplitSubtable)?;
+        graph.distribute_children(table_idx, Offset16::RAW_BYTE_LEN, |pos| {
+            let offset = pos.checked_sub(header_size as u32)? as usize;
+            let class1 = offset / class1_record_size;
+            if class1 < split_points[0] as usize || class1 >= table_info.class1_count as usize {
+                return None;
+            }
+            let split_idx = split_points.partition_point(|&p| (p as usize) <= class1) - 1;
+            let new_pos = pos - (split_points[split_idx] as usize * class1_record_size) as u32;
+            Some((new_table_indices[split_idx], new_pos))
+        })?;
     }
 
     shrink_format2(graph, &table_info, split_points[0])?;
@@ -762,11 +785,6 @@ fn clone_class_records(
     table_info: &Format2TableInfo,
     new_table_idx: ObjIdx,
 ) -> Result<(), RepackError> {
-    let (table_idx, format1_device_indices, format2_device_indices) = (
-        table_info.table_idx,
-        &table_info.format1_device_indices,
-        &table_info.format2_device_indices,
-    );
     // Copy records
     let copy_size = (end - start) as usize * table_info.class1_record_size;
     let start_pos = graph
@@ -785,23 +803,7 @@ fn clone_class_records(
     graph
         .data
         .copy_within(start_pos..start_pos + copy_size, new_pos);
-
-    if format1_device_indices.is_empty() && format2_device_indices.is_empty() {
-        return Ok(());
-    }
-    // Handle device tables: the only links in the copied records are their Device offsets.
-    let header_size = table_info.layout.header_size;
-    let record_pos = |class1: u16| {
-        u32::try_from(header_size + class1 as usize * table_info.class1_record_size)
-            .map_err(|_| RepackError::ErrorSplitSubtable)
-    };
-    graph.move_children_in_range(
-        table_idx,
-        record_pos(start)?..record_pos(end)?,
-        new_table_idx,
-        record_pos(0)?,
-        Offset16::RAW_BYTE_LEN,
-    )
+    Ok(())
 }
 
 fn get_glyph_classes(

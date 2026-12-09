@@ -9,7 +9,6 @@ use crate::{
     },
 };
 use read_fonts::{collections::IntSet, types::Uint24};
-use std::ops::Range;
 
 mod coverage_graph;
 pub(crate) mod layout;
@@ -208,23 +207,20 @@ impl RealLinks {
         }
     }
 
-    /// Removes the links whose position new_position maps to a new position and returns them
-    /// with their new positions, sorted by new position. The remaining links keep their order.
-    fn take_mapped(
-        &mut self,
-        mut new_position: impl FnMut(u32) -> Option<u32>,
-    ) -> Vec<(u32, Link)> {
+    /// Removes the links whose position `map` maps to `Some(key)` and returns them
+    /// with their keys, sorted by key. The remaining links keep their order.
+    fn take_mapped<K: Ord>(&mut self, mut map: impl FnMut(u32) -> Option<K>) -> Vec<(K, Link)> {
         let mut taken = Vec::new();
         match self {
             RealLinks::Unsorted(v) | RealLinks::Sorted(v) => v.retain(|l| {
-                let Some(new_pos) = new_position(l.position()) else {
+                let Some(key) = map(l.position()) else {
                     return true;
                 };
-                taken.push((new_pos, *l));
+                taken.push((key, *l));
                 false
             }),
         }
-        taken.sort_unstable_by_key(|(new_pos, _)| *new_pos);
+        taken.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         taken
     }
 }
@@ -1926,53 +1922,15 @@ impl Graph {
         Ok(())
     }
 
-    // Moves the outgoing links of old parent at positions old_offset_start + i * link_width,
-    // for i in 0..num_child, to new_offset_start + i * link_width in the new parent.
-    fn move_children(
+    // Moves each outgoing link of old parent whose position `target` maps to
+    // `Some((new_parent_idx, new_pos))` to that parent at `new_pos`, as a `link_width` bytes wide
+    // link, in a single pass over the old parent's links. Links moved to each new parent are added
+    // in ascending order of `new_pos`.
+    fn distribute_children(
         &mut self,
         old_parent_idx: ObjIdx,
-        old_offset_start: u32,
-        new_parent_idx: ObjIdx,
-        new_offset_start: u32,
-        num_child: u32,
         link_width: usize,
-    ) -> Result<(), RepackError> {
-        let width = link_width as u32;
-        self.move_children_mapped(old_parent_idx, new_parent_idx, link_width, |pos| {
-            let offset = pos.checked_sub(old_offset_start)?;
-            let (i, rem) = (offset / width, offset % width);
-            (rem == 0 && i < num_child).then(|| new_offset_start + offset)
-        })
-    }
-
-    // Moves the outgoing links of old parent with a position in old_positions to the new parent,
-    // keeping their distance from the start of the range: a link at old_positions.start moves to
-    // new_offset_start.
-    fn move_children_in_range(
-        &mut self,
-        old_parent_idx: ObjIdx,
-        old_positions: Range<u32>,
-        new_parent_idx: ObjIdx,
-        new_offset_start: u32,
-        link_width: usize,
-    ) -> Result<(), RepackError> {
-        self.move_children_mapped(old_parent_idx, new_parent_idx, link_width, |pos| {
-            old_positions
-                .contains(&pos)
-                .then(|| pos - old_positions.start + new_offset_start)
-        })
-    }
-
-    // Moves each outgoing link of old parent whose position new_position maps to a new position
-    // to that position in the new parent, as a link_width bytes wide link. The moved links are
-    // added in order of their new positions. This takes a single pass over the old parent's links
-    // rather than looking each one up.
-    fn move_children_mapped(
-        &mut self,
-        old_parent_idx: ObjIdx,
-        new_parent_idx: ObjIdx,
-        link_width: usize,
-        new_position: impl FnMut(u32) -> Option<u32>,
+        target: impl FnMut(u32) -> Option<(ObjIdx, u32)>,
     ) -> Result<(), RepackError> {
         self.distance_invalid = true;
         self.positions_invalid = true;
@@ -1983,9 +1941,9 @@ impl Graph {
             .get_mut(old_parent_idx as usize)
             .ok_or(RepackError::GraphErrorInvalidObjIndex)?
             .real_links
-            .take_mapped(new_position);
+            .take_mapped(target);
 
-        for (new_pos, link) in moved {
+        for ((new_parent_idx, new_pos), link) in moved {
             let child_idx = link.obj_idx();
             self.vertices
                 .get_mut(new_parent_idx as usize)
@@ -3098,7 +3056,11 @@ pub(crate) mod test {
         // Moving the second half of the links in one pass keeps the remaining ones sorted, and
         // adds the moved ones to the new parent in order, at the same distance from its start.
         graph
-            .move_children_in_range(parent, count..count * 2, new_parent, 0, 2)
+            .distribute_children(parent, 2, |pos| {
+                (count..count * 2)
+                    .contains(&pos)
+                    .then(|| (new_parent, pos - count))
+            })
             .unwrap();
         for v in [parent, new_parent] {
             let links = &graph.vertices[v as usize].real_links;
@@ -3121,6 +3083,73 @@ pub(crate) mod test {
                 child.incoming_edges_from_parent(new_parent),
                 new_parent_links
             );
+        }
+    }
+
+    #[test]
+    fn distribute_children_splits_links_across_many_parents_in_one_pass() {
+        let count = 2000_u32;
+        let num_targets = 200_u32;
+        let parent = count;
+        let first_target = count + 1;
+        let new_link = |i: u32| Link::new(LinkWidth::Two, i, i * 2);
+
+        let mut graph = Graph::default();
+        graph
+            .vertices
+            .resize_with((first_target + num_targets) as usize, Vertex::default);
+        graph.vertices[parent as usize].real_links =
+            RealLinks::Sorted((0..count).map(new_link).collect());
+        for i in 0..count {
+            graph.vertices[i as usize].add_parent(parent, false);
+        }
+
+        // Keep the first 100 links in `parent` and distribute the rest across `num_targets`
+        // parents in reverse position order within each bucket to verify sorting.
+        let kept = 100_u32;
+        graph
+            .distribute_children(parent, 2, |pos| {
+                let idx = pos / 2;
+                if idx < kept {
+                    return None;
+                }
+                let rem = idx - kept;
+                let bucket = rem % num_targets;
+                let slot = (count - 1 - idx) / num_targets;
+                Some((first_target + bucket, slot * 2))
+            })
+            .unwrap();
+
+        assert!(matches!(
+            graph.vertices[parent as usize].real_links,
+            RealLinks::Sorted(_)
+        ));
+        assert_eq!(
+            graph.vertices[parent as usize].real_links.len(),
+            kept as usize
+        );
+        for b in 0..num_targets {
+            let target = first_target + b;
+            assert!(matches!(
+                graph.vertices[target as usize].real_links,
+                RealLinks::Sorted(_)
+            ));
+        }
+        for i in 0..count {
+            if i < kept {
+                assert_eq!(graph.index_for_position(parent, i * 2), Some(i));
+                let child = &graph.vertices[i as usize];
+                assert_eq!(child.incoming_edges_from_parent(parent), 1);
+            } else {
+                let rem = i - kept;
+                let target = first_target + (rem % num_targets);
+                let slot = (count - 1 - i) / num_targets;
+                assert_eq!(graph.index_for_position(parent, i * 2), None);
+                assert_eq!(graph.index_for_position(target, slot * 2), Some(i));
+                let child = &graph.vertices[i as usize];
+                assert_eq!(child.incoming_edges_from_parent(parent), 0);
+                assert_eq!(child.incoming_edges_from_parent(target), 1);
+            }
         }
     }
 }

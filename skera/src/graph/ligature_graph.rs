@@ -7,7 +7,6 @@ use crate::{
         Graph, RepackError,
     },
     serialize::{LinkWidth, ObjIdx},
-    FastHashMap,
 };
 use read_fonts::{
     collections::IntSet,
@@ -42,7 +41,13 @@ pub(crate) fn split_ligature_subst(
     }
 
     let cov_glyphs = coverage_glyphs(graph, coverage_idx)?;
-    let mut out: Vec<ObjIdx> = Vec::with_capacity(split_points.len() + 1);
+    let mut out: Vec<ObjIdx> = Vec::with_capacity(split_points.len());
+    let mut new_subtables: Vec<(ObjIdx, ObjIdx)> = Vec::with_capacity(split_points.len());
+    // Whole LigatureSet links moved from `table_idx` to new subtables, and partial Ligature
+    // ranges moved out of split LigatureSets; applied in one pass per source vertex after cloning.
+    let mut moved_lig_sets: Vec<Option<(ObjIdx, u32)>> = vec![None; lig_set_count as usize];
+    let mut ligset_moves: Vec<LigSetMoves> = Vec::new();
+    let mut ligsets_to_compact: Vec<ObjIdx> = Vec::new();
     for i in 0..split_points.len() {
         // [start,end) range
         let start = split_points[i];
@@ -53,17 +58,63 @@ pub(crate) fn split_ligature_subst(
         };
 
         let can_move_first_lig_set = i != 0;
-        let new_idx = clone_range(
+        let (new_idx, new_coverage_idx) = clone_range(
             graph,
             table_idx,
-            coverage_idx,
             &cov_glyphs,
             lig_set_count as usize,
             start,
             end,
             can_move_first_lig_set,
+            &mut moved_lig_sets,
+            &mut ligset_moves,
+            &mut ligsets_to_compact,
         )?;
         out.push(new_idx);
+        new_subtables.push((new_idx, new_coverage_idx));
+    }
+
+    let lig_width = Offset16::RAW_BYTE_LEN as u32;
+    let lig_set_min = LigatureSet::MIN_SIZE as u32;
+    for LigSetMoves { src, ranges } in ligset_moves {
+        graph.distribute_children(src, Offset16::RAW_BYTE_LEN, |pos| {
+            let offset = pos.checked_sub(lig_set_min)?;
+            if offset % lig_width != 0 {
+                return None;
+            }
+            let lig_idx = offset / lig_width;
+            let idx = ranges.partition_point(|&(start, _, _)| start <= lig_idx);
+            if idx == 0 {
+                return None;
+            }
+            let (start, end, dst_ligset_idx) = ranges[idx - 1];
+            (lig_idx < end).then(|| (dst_ligset_idx, lig_set_min + (lig_idx - start) * lig_width))
+        })?;
+    }
+
+    for ligset_idx in ligsets_to_compact {
+        compact_lig_set(graph, ligset_idx)?;
+    }
+
+    let lig_subst_min = LigatureSubstFormat1::MIN_SIZE as u32;
+    graph.distribute_children(table_idx, Offset16::RAW_BYTE_LEN, |pos| {
+        let offset = pos.checked_sub(lig_subst_min)?;
+        if offset % lig_width != 0 {
+            return None;
+        }
+        moved_lig_sets
+            .get((offset / lig_width) as usize)
+            .copied()
+            .flatten()
+    })?;
+
+    let mut all_lig_idxes = IntSet::empty();
+    for &(new_lig_subst_idx, new_coverage_idx) in &new_subtables {
+        all_lig_idxes.clear();
+        find_all_child_idxes(graph, new_lig_subst_idx, 2, &mut all_lig_idxes)?;
+        all_lig_idxes.remove(new_lig_subst_idx);
+        all_lig_idxes.remove(new_coverage_idx);
+        fix_virtual_links(graph, &all_lig_idxes, coverage_idx, new_coverage_idx)?;
     }
 
     shrink(graph, table_idx, coverage_idx, &cov_glyphs, split_points[0])?;
@@ -123,13 +174,15 @@ fn compute_split_points(
 fn clone_range(
     graph: &mut Graph,
     this_index: ObjIdx,
-    coverage_idx: ObjIdx,
     cov_glyphs: &[GlyphId],
     lig_set_count: usize,
     start: u32,
     end: u32,
     can_move_first_liga_set: bool,
-) -> Result<ObjIdx, RepackError> {
+    moved_lig_sets: &mut [Option<(ObjIdx, u32)>],
+    ligset_moves: &mut Vec<LigSetMoves>,
+    ligsets_to_compact: &mut Vec<ObjIdx>,
+) -> Result<(ObjIdx, ObjIdx), RepackError> {
     // Create an oversized new liga subst, we'll adjust the size down later. We don't know
     // the final size until we process it but we also need it to exist while we're processing
     // so that nodes can be moved to it as needed.
@@ -154,19 +207,13 @@ fn clone_range(
     let end_lig_idx = end & 0xFFFF;
 
     let mut new_lig_set_count = 0;
-    // The liga sets moved as a whole to the new LigatureSubst, from their position in this
-    // table to the one in the new table. They're moved together after the loop rather than one
-    // by one, which would look up each in this table's links.
-    let mut moved_lig_sets = FastHashMap::default();
-    // The liga sets and ligas whose virtual links already point to the new coverage table.
-    let mut fixed_lig_idxes = IntSet::empty();
     for cur_lig_set_idx in start_lig_set_idx..=end_lig_set_idx {
         let ligset_pos = LigatureSubstFormat1::MIN_SIZE as u32 + cur_lig_set_idx * 2;
         let Some(ligset_graph_index) = graph.index_for_position(this_index, ligset_pos) else {
             continue;
         };
 
-        let new_ligset_idx = if cur_lig_set_idx == start_lig_set_idx {
+        if cur_lig_set_idx == start_lig_set_idx {
             if end_lig_set_idx == start_lig_set_idx
                 || (start_lig_idx != 0 && !can_move_first_liga_set)
             {
@@ -195,14 +242,15 @@ fn clone_range(
                 } else {
                     ligset_graph_index
                 };
-                graph.move_children(
+                record_ligset_move(
+                    ligset_moves,
                     ligset_graph_index,
-                    LigatureSet::MIN_SIZE as u32 + start_lig_idx * Offset16::RAW_BYTE_LEN as u32,
-                    new_ligset_table_idx,
-                    LigatureSet::MIN_SIZE as u32,
-                    num_moved_liga,
-                    Offset16::RAW_BYTE_LEN,
-                )?;
+                    (
+                        start_lig_idx,
+                        start_lig_idx + num_moved_liga,
+                        new_ligset_table_idx,
+                    ),
+                );
 
                 // link new ligset
                 graph.add_parent_child_link(
@@ -212,16 +260,14 @@ fn clone_range(
                     LigatureSubstFormat1::MIN_SIZE as u32 + new_lig_set_count * 2,
                     false,
                 )?;
-                new_ligset_table_idx
             } else {
                 // move the entire ligature set to the new ligature table
                 // no need to duplicate shared liga_set here since its data is not changed, only links are changed
-                moved_lig_sets.insert(
-                    ligset_pos,
+                moved_lig_sets[cur_lig_set_idx as usize] = Some((
+                    new_lig_subst_idx,
                     LigatureSubstFormat1::MIN_SIZE as u32 + new_lig_set_count * 2,
-                );
-                compact_lig_set(graph, ligset_graph_index)?;
-                ligset_graph_index
+                ));
+                ligsets_to_compact.push(ligset_graph_index);
             }
         } else if cur_lig_set_idx == end_lig_set_idx {
             if end_lig_idx == 0 {
@@ -241,14 +287,11 @@ fn clone_range(
             } else {
                 ligset_graph_index
             };
-            graph.move_children(
+            record_ligset_move(
+                ligset_moves,
                 ligset_graph_index,
-                LigatureSet::MIN_SIZE as u32,
-                new_ligset_table_idx,
-                LigatureSet::MIN_SIZE as u32,
-                num_liga,
-                Offset16::RAW_BYTE_LEN,
-            )?;
+                (0, num_liga, new_ligset_table_idx),
+            );
 
             // link new ligset
             graph.add_parent_child_link(
@@ -258,38 +301,16 @@ fn clone_range(
                 LigatureSubstFormat1::MIN_SIZE as u32 + new_lig_set_count * 2,
                 false,
             )?;
-
-            new_ligset_table_idx
         } else {
             // This liga set is fully contained within [start, end)
             // We can move the entire ligaset to the new liga subset object.
-            moved_lig_sets.insert(
-                ligset_pos,
+            moved_lig_sets[cur_lig_set_idx as usize] = Some((
+                new_lig_subst_idx,
                 LigatureSubstFormat1::MIN_SIZE as u32 + new_lig_set_count * 2,
-            );
-            ligset_graph_index
-        };
-        new_lig_set_count += 1;
-
-        // The new LigastureSet and all its children need to have a virtual link to the new coverage table
-        // A liga set or liga can be shared by many offsets in this range: fix it only once, as
-        // every further fix would scan its virtual links and add yet another one.
-        if fixed_lig_idxes.contains(new_ligset_idx) {
-            continue;
+            ));
         }
-        let mut all_lig_idxes = IntSet::empty();
-        find_all_child_idxes(graph, new_ligset_idx, 1, &mut all_lig_idxes)?;
-        all_lig_idxes.subtract(&fixed_lig_idxes);
-        fix_virtual_links(graph, &all_lig_idxes, coverage_idx, new_coverage_idx)?;
-        fixed_lig_idxes.union(&all_lig_idxes);
+        new_lig_set_count += 1;
     }
-
-    graph.move_children_mapped(
-        this_index,
-        new_lig_subst_idx,
-        Offset16::RAW_BYTE_LEN,
-        |pos| moved_lig_sets.get(&pos).copied(),
-    )?;
 
     graph.vertices[new_lig_subst_idx as usize].tail -=
         (lig_set_count - new_lig_set_count as usize) * Offset16::RAW_BYTE_LEN;
@@ -311,7 +332,27 @@ fn clone_range(
         cov_glyphs,
         start_lig_set_idx as usize..end_glyph as usize,
     )?;
-    Ok(new_lig_subst_idx)
+    Ok((new_lig_subst_idx, new_coverage_idx))
+}
+
+/// Pending ligature link moves out of a single partially-split LigatureSet.
+struct LigSetMoves {
+    /// Graph index of the source LigatureSet vertex whose ligature links are being split.
+    src: ObjIdx,
+    /// Disjoint, ascending `(start_lig_idx, end_lig_idx, dst_ligset_idx)` ranges specifying
+    /// ligatures `[start_lig_idx, end_lig_idx)` in `src` to move to `dst_ligset_idx` starting at
+    /// `LigatureSet::MIN_SIZE`.
+    ranges: Vec<(u32, u32, ObjIdx)>,
+}
+
+fn record_ligset_move(ligset_moves: &mut Vec<LigSetMoves>, src: ObjIdx, range: (u32, u32, ObjIdx)) {
+    match ligset_moves.last_mut() {
+        Some(entry) if entry.src == src => entry.ranges.push(range),
+        _ => ligset_moves.push(LigSetMoves {
+            src,
+            ranges: vec![range],
+        }),
+    }
 }
 
 // basically shrink the original LigatureSubst table by reducing the num of liga sets and coverage glyphs

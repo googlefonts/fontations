@@ -59,6 +59,9 @@ pub(crate) fn split_markbase_pos(
     }
 
     let mut out: Vec<ObjIdx> = Vec::with_capacity(num_split_points);
+    let mut mark_targets: Vec<Option<(ObjIdx, u32)>> =
+        vec![None; mark_cov_glyphs.len().min(table_info.mark_classes.len())];
+    let mut new_base_arrays: Vec<ObjIdx> = Vec::with_capacity(num_split_points);
     for (i, marks) in split_marks.iter().enumerate() {
         // [start,end) range
         let start = split_points[i];
@@ -68,9 +71,55 @@ pub(crate) fn split_markbase_pos(
             table_info.mark_class_count
         };
 
-        let new_idx = clone_range(graph, &table_info, start as u16, end as u16, marks)?;
+        let (new_idx, new_base_array_idx) = clone_range(
+            graph,
+            &table_info,
+            start as u16,
+            end as u16,
+            marks,
+            &mut mark_targets,
+        )?;
         out.push(new_idx);
+        new_base_arrays.push(new_base_array_idx);
     }
+
+    // Move MarkArray and BaseArray anchor links to all new subtables in one pass each.
+    let mark_start_pos = MarkArray::MIN_SIZE as u32 + 2;
+    graph.distribute_children(table_info.mark_array_idx, Offset16::RAW_BYTE_LEN, |pos| {
+        let offset = pos.checked_sub(mark_start_pos)?;
+        let (mark_idx, rem) = (offset / 4, offset % 4);
+        if rem != 0 {
+            return None;
+        }
+        mark_targets.get(mark_idx as usize).copied().flatten()
+    })?;
+
+    let base_start_pos = BaseArray::MIN_SIZE as u32;
+    let org_class_count = table_info.mark_class_count;
+    let base_count = table_info.base_count;
+    graph.distribute_children(table_info.base_array_idx, Offset16::RAW_BYTE_LEN, |pos| {
+        let offset = pos.checked_sub(base_start_pos)? as usize;
+        let (anchor_idx, rem) = (offset / 2, offset % 2);
+        if rem != 0 || org_class_count == 0 {
+            return None;
+        }
+        let (base_idx, class) = (anchor_idx / org_class_count, anchor_idx % org_class_count);
+        if base_idx >= base_count || class < split_points[0] {
+            return None;
+        }
+        let split_idx = split_points.partition_point(|&p| p <= class) - 1;
+        let start_class = split_points[split_idx];
+        let end_class = split_points
+            .get(split_idx + 1)
+            .copied()
+            .unwrap_or(org_class_count);
+        let new_class_count = end_class - start_class;
+        let new_anchor_idx = base_idx * new_class_count + class - start_class;
+        Some((
+            new_base_arrays[split_idx],
+            base_start_pos + 2 * new_anchor_idx as u32,
+        ))
+    })?;
 
     shrink(graph, &table_info, &mark_cov_glyphs, split_points[0])?;
     Ok(out)
@@ -267,7 +316,8 @@ fn clone_range(
     start: u16,
     end: u16,
     marks: &[(usize, GlyphId, u16)],
-) -> Result<ObjIdx, RepackError> {
+    mark_targets: &mut [Option<(ObjIdx, u32)>],
+) -> Result<(ObjIdx, ObjIdx), RepackError> {
     let new_markbase_pos_idx = graph.new_vertex(MarkBasePosFormat1::MIN_SIZE)?;
     let new_mark_class_count = end - start;
 
@@ -304,27 +354,27 @@ fn clone_range(
     add_new_mark_array(
         graph,
         new_markbase_pos_idx,
-        table_info.mark_array_idx,
         &mark_classes,
         start,
+        mark_targets,
     )?;
 
-    add_base_array(
+    let new_base_array_idx = add_base_array(
         graph,
         new_markbase_pos_idx,
         table_info,
         start as usize,
         end as usize,
     )?;
-    Ok(new_markbase_pos_idx)
+    Ok((new_markbase_pos_idx, new_base_array_idx))
 }
 
 fn add_new_mark_array(
     graph: &mut Graph,
     parent_idx: ObjIdx,
-    org_mark_array_idx: ObjIdx,
     org_mark_idx_classes: &[(usize, u16)],
     start_class: u16,
+    mark_targets: &mut [Option<(ObjIdx, u32)>],
 ) -> Result<(), RepackError> {
     let new_mark_count = org_mark_idx_classes.len();
     let new_mark_array_size = MarkArray::MIN_SIZE + 4 * new_mark_count;
@@ -338,22 +388,11 @@ fn add_new_mark_array(
     }
 
     let start_pos = MarkArray::MIN_SIZE as u32 + 2;
-    let new_positions: FastHashMap<u32, u32> = org_mark_idx_classes
-        .iter()
-        .enumerate()
-        .map(|(new_idx, &(old_mark_idx, _))| {
-            (
-                start_pos + old_mark_idx as u32 * 4,
-                start_pos + new_idx as u32 * 4,
-            )
-        })
-        .collect();
-    graph.move_children_mapped(
-        org_mark_array_idx,
-        new_mark_array_idx,
-        Offset16::RAW_BYTE_LEN,
-        |pos| new_positions.get(&pos).copied(),
-    )?;
+    for (new_idx, &(old_mark_idx, _)) in org_mark_idx_classes.iter().enumerate() {
+        if let Some(slot) = mark_targets.get_mut(old_mark_idx) {
+            *slot = Some((new_mark_array_idx, start_pos + new_idx as u32 * 4));
+        }
+    }
 
     graph.add_parent_child_link(
         parent_idx,
@@ -370,7 +409,7 @@ fn add_base_array(
     table_info: &TableInfo,
     start_class: usize,
     end_class: usize,
-) -> Result<(), RepackError> {
+) -> Result<ObjIdx, RepackError> {
     let new_class_count = end_class - start_class;
     let base_count = table_info.base_count;
 
@@ -380,36 +419,14 @@ fn add_base_array(
     let mut new_base_array = BaseArray::from_graph(graph, new_base_array_idx, new_class_count)?;
     new_base_array.set_base_count(base_count as u16);
 
-    let start_pos = BaseArray::MIN_SIZE as u32;
-    let org_base_array_idx = table_info.base_array_idx;
-    let org_class_count = table_info.mark_class_count;
-    // Moves the anchors of classes [start_class, end_class) of every base record at once.
-    graph.move_children_mapped(
-        org_base_array_idx,
-        new_base_array_idx,
-        Offset16::RAW_BYTE_LEN,
-        |pos| {
-            let offset = pos.checked_sub(start_pos)? as usize;
-            let (anchor_idx, rem) = (offset / 2, offset % 2);
-            if rem != 0 || org_class_count == 0 {
-                return None;
-            }
-            let (base_idx, class) = (anchor_idx / org_class_count, anchor_idx % org_class_count);
-            if base_idx >= base_count || !(start_class..end_class).contains(&class) {
-                return None;
-            }
-            let new_anchor_idx = base_idx * new_class_count + class - start_class;
-            Some(start_pos + 2 * new_anchor_idx as u32)
-        },
-    )?;
-
     graph.add_parent_child_link(
         parent_idx,
         new_base_array_idx,
         LinkWidth::Two,
         MarkBasePosFormat1::BASE_ARRAY_OFFSET_POS,
         false,
-    )
+    )?;
+    Ok(new_base_array_idx)
 }
 
 fn shrink(
