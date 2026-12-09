@@ -73,7 +73,13 @@ impl BitmapSize {
                 IndexSubtable::Format4(st) => {
                     location.format = st.image_format();
                     let array = st.glyph_array();
-                    let array_ix = match array
+                    // The array holds numGlyphs + 1 records; the last one only
+                    // marks the end of the final glyph's data and its glyph id
+                    // carries no meaning. fontTools writes 0 there, which
+                    // leaves the array out of order, so keep it out of the
+                    // search. FreeType walks exactly numGlyphs records.
+                    let searchable = array.get(..st.num_glyphs() as usize).unwrap_or(array);
+                    let array_ix = match searchable
                         .binary_search_by(|x| x.glyph_id().to_u32().cmp(&glyph_id.to_u32()))
                     {
                         Ok(ix) => ix,
@@ -448,6 +454,14 @@ mod tests {
     }
 
     fn bitmap_size_with_subtable(subtable: &[u8]) -> BeBuffer {
+        bitmap_size_with_subtable_for_glyphs(GlyphId16::new(0), GlyphId16::new(0), subtable)
+    }
+
+    fn bitmap_size_with_subtable_for_glyphs(
+        first_glyph: GlyphId16,
+        last_glyph: GlyphId16,
+        subtable: &[u8],
+    ) -> BeBuffer {
         BeBuffer::new()
             .push(BitmapSize::RAW_BYTE_LEN as u32)
             .push((IndexSubtableRecord::RAW_BYTE_LEN + subtable.len()) as u32)
@@ -455,14 +469,14 @@ mod tests {
             .push(0u32)
             .extend([0u8; SbitLineMetrics::RAW_BYTE_LEN])
             .extend([0u8; SbitLineMetrics::RAW_BYTE_LEN])
-            .push(GlyphId16::new(0))
-            .push(GlyphId16::new(0))
+            .push(first_glyph)
+            .push(last_glyph)
             .push(0u8)
             .push(0u8)
             .push(1u8)
             .push(0u8)
-            .push(GlyphId16::new(0))
-            .push(GlyphId16::new(0))
+            .push(first_glyph)
+            .push(last_glyph)
             .push(IndexSubtableRecord::RAW_BYTE_LEN as u32)
             .extend(subtable.iter().copied())
     }
@@ -527,6 +541,29 @@ mod tests {
         let location = bitmap_size_location(data.data(), GlyphId::new(0)).unwrap();
         assert_eq!(location.data_offset, 1020);
         assert_eq!(location.data_size, 10);
+    }
+
+    #[test]
+    fn format_4_ignores_the_glyph_id_of_the_end_record() {
+        // The final glyphArray record only marks the end of the last glyph's
+        // data, so its glyph id means nothing; fontTools writes 0 there, which
+        // leaves the array out of order.
+        let data = bitmap_size_with_subtable_for_glyphs(
+            GlyphId16::new(2),
+            GlyphId16::new(2),
+            &BeBuffer::new()
+                .push(4u16) // index format
+                .push(17u16) // image format
+                .push(4u32) // image data offset
+                .push(1u32) // num glyphs
+                .push(GlyphId16::new(2))
+                .push(0u16) // sbit offset
+                .push(GlyphId16::new(0)) // end record
+                .push(30u16), // end of the last glyph's data
+        );
+        let location = bitmap_size_location(data.data(), GlyphId::new(2)).unwrap();
+        assert_eq!(location.data_offset, 4);
+        assert_eq!(location.data_size, 30);
     }
 
     #[test]
