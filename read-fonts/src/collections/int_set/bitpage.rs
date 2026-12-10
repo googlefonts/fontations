@@ -486,8 +486,15 @@ impl Hash for BitPage {
 }
 
 impl std::cmp::PartialEq for BitPage {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.storage == other.storage
+        // Accumulate XOR across the whole 64-byte page so LLVM lowers this to
+        // inline branchless SIMD instead of calling libc `bcmp`/`memcmp`.
+        let mut diff = 0;
+        for (a, b) in self.storage.iter().zip(other.storage.iter()) {
+            diff |= *a ^ *b;
+        }
+        diff == 0
     }
 }
 
