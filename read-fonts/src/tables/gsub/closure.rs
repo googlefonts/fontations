@@ -250,10 +250,10 @@ mod ctx {
                 return Ok(());
             }
 
-            if lookup.may_have_non_1to1()? {
+            let subtables = lookup.subtables()?;
+            if subtables.may_have_non_1to1()? {
                 seen_seq_indices.insert_range(seq_idx..=end_idx);
             }
-            let subtables = lookup.subtables()?;
             let outer = self.enter_lookup(lookup_index);
             let ret = subtables.closure_glyphs(self, lookup_list, lookup_index);
             self.leave_lookup(outer);

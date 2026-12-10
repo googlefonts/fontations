@@ -379,8 +379,9 @@ pub struct Plan {
     layout_features: IntSet<Tag>,
     /// The tables with a walk that ran out of its [`layout::OpsBudget`], which
     /// fail to subset: layout tables, COLR, and cmap and DMAP for their UVS
-    /// tables. Also GDEF, COLR and BASE when their variation store has a
-    /// subtable that can't be read, glyf when the retained glyphs exceed
+    /// tables. Also GSUB/GPOS when lookup closure encounters malformed lookup
+    /// data, GDEF, COLR and BASE when their variation store has a subtable
+    /// that can't be read, glyf when the retained glyphs exceed
     /// [`MAX_GLYF_BYTES_FACTOR`], and CFF when seac closure exceeds its byte
     /// or charstring operation budget.
     layout_ops_exceeded: IntSet<Tag>,

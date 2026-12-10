@@ -25,7 +25,7 @@ use read_fonts::{
         layout::{FeatureRecord, LookupFlag},
     },
     types::{Compatible, MajorMinor, Offset16, Offset32, Tag},
-    FontRead, FontRef, TopLevelTable,
+    FontRead, FontRef, ReadError, TopLevelTable,
 };
 use write_fonts::FontBuilder;
 
@@ -129,24 +129,30 @@ impl LayoutClosure for Gsub<'_> {
             .subset_flags
             .contains(SubsetFlags::SUBSET_FLAGS_NO_LAYOUT_CLOSURE)
         {
-            if let Err(err) = self.closure_glyphs_with_num_glyphs(
+            match self.closure_glyphs_with_num_glyphs(
                 &lookup_indices,
                 &mut plan.glyphset_gsub,
                 num_glyphs,
             ) {
-                // A closure that ran out of its budget stopped early. Subsetting the
-                // table would walk it all again, so the table is not subset.
-                if err == MAX_OPS_EXCEEDED {
+                Ok(()) => {}
+                // A closure that ran out of its budget (MAX_OPS_EXCEEDED, which is
+                // MalformedData) or hit a malformed lookup stopped early. Subsetting
+                // the table would walk it all again or accept malformed data, so the
+                // table is not subset.
+                Err(ReadError::MalformedData(_) | ReadError::InvalidFormat(_)) => {
                     plan.layout_ops_exceeded.insert(Gsub::TAG);
+                    return;
                 }
-                return;
+                Err(_) => return,
             }
         }
-        if let Err(err) = self.closure_lookups(&plan.glyphset_gsub, &mut lookup_indices) {
-            if err == MAX_OPS_EXCEEDED {
+        match self.closure_lookups(&plan.glyphset_gsub, &mut lookup_indices) {
+            Ok(()) => {}
+            Err(ReadError::MalformedData(_) | ReadError::InvalidFormat(_)) => {
                 plan.layout_ops_exceeded.insert(Gsub::TAG);
+                return;
             }
-            return;
+            Err(_) => return,
         }
 
         let mut budget = OpsBudget::new(self.offset_data());
@@ -742,6 +748,67 @@ mod test {
         assert!(ops_exceeded);
         assert!(matches!(
             output,
+            Err(SubsetError::SubsetTableError(tag)) if tag == Gsub::TAG
+        ));
+    }
+
+    // Per the OpenType spec, all Extension subtables in a GSUB lookup must share
+    // the same extensionLookupType.
+    #[test]
+    fn test_gsub_mixed_extension_lookup_fails_to_subset() {
+        let subset = |second_type: u16| {
+            let mut buf = BeBuffer::new()
+                .extend([1u16, 0, 10, 30, 44])
+                .push(1u16)
+                .push(Tag::new(b"DFLT"))
+                .extend([8u16, 4, 0])
+                .extend([0u16, 0xFFFF, 1, 0])
+                .push(1u16)
+                .push(Tag::new(b"liga"))
+                .extend([8u16, 0, 1, 0])
+                .extend([1u16, 4])
+                // ExtensionSubst lookup with 2 subtables at +10 and +18
+                .extend([7u16, 0, 2, 10, 18])
+                // ext0 -> SingleSubstFormat1 at Lookup+26
+                .extend([1u16, 1])
+                .push(16u32)
+                // ext1 -> subtable1 at Lookup+38
+                .extend([1u16, second_type])
+                .push(20u32)
+                // subtable0: SingleSubstFormat1 (6 bytes) + CoverageFormat1 (6 bytes)
+                .extend([1u16, 6, 1])
+                .extend([1u16, 1, 1]);
+
+            if second_type == 1 {
+                // SingleSubstFormat1 (6 bytes) + CoverageFormat1 (6 bytes)
+                buf = buf.extend([1u16, 6, 1]).extend([1u16, 1, 2]);
+            } else {
+                // MultipleSubstFormat1 (8 bytes) + CoverageFormat1 (6 bytes) + Sequence (6 bytes)
+                buf = buf
+                    .extend([1u16, 8, 1, 14])
+                    .extend([1u16, 1, 2])
+                    .extend([2u16, 1, 2]);
+            }
+
+            let mut builder = FontBuilder::new();
+            builder.add_raw(Gsub::TAG, buf.to_vec());
+            let data = builder.build();
+            let font = FontRef::new(&data).unwrap();
+            let mut plan = Plan {
+                layout_scripts: IntSet::all(),
+                layout_features: IntSet::all(),
+                glyphset_gsub: IntSet::from([GlyphId::new(1), GlyphId::new(2)]),
+                ..Default::default()
+            };
+            font.gsub()
+                .unwrap()
+                .closure_glyphs_lookups_features(&mut plan);
+            subset_font(&font, &plan)
+        };
+
+        assert!(subset(1).is_ok());
+        assert!(matches!(
+            subset(2),
             Err(SubsetError::SubsetTableError(tag)) if tag == Gsub::TAG
         ));
     }

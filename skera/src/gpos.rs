@@ -129,11 +129,14 @@ impl LayoutClosure for Gpos<'_> {
                 return;
             }
         };
-        if let Err(err) = self.closure_lookups(&plan.glyphset_gsub, &mut lookup_indices) {
-            if err == MAX_OPS_EXCEEDED {
+        match self.closure_lookups(&plan.glyphset_gsub, &mut lookup_indices) {
+            Ok(()) => {}
+            // MAX_OPS_EXCEEDED is a ReadError::MalformedData variant.
+            Err(ReadError::MalformedData(_) | ReadError::InvalidFormat(_)) => {
                 plan.layout_ops_exceeded.insert(Gpos::TAG);
+                return;
             }
-            return;
+            Err(_) => return,
         }
 
         let mut budget = OpsBudget::new(self.offset_data());
@@ -572,6 +575,82 @@ mod test {
         // but 400 reads are not within 64 times 1078 bytes
         assert!(matches!(
             subsets(400),
+            Err(SubsetError::SubsetTableError(tag)) if tag == Gpos::TAG
+        ));
+    }
+
+    // Per the OpenType spec, all Extension subtables in a GPOS lookup must share
+    // the same extensionLookupType.
+    #[test]
+    fn test_gpos_mixed_extension_lookup_fails_to_subset() {
+        use crate::subset_font;
+        use font_test_data::bebuffer::BeBuffer;
+        use read_fonts::types::GlyphId;
+
+        let subset = |first_type: u16, second_glyph: u16| {
+            let sub1_off = if first_type == 1 { 22u32 } else { 32u32 };
+            let mut buf = BeBuffer::new()
+                .extend([1u16, 0, 10, 30, 44])
+                .push(1u16)
+                .push(Tag::new(b"DFLT"))
+                .extend([8u16, 4, 0])
+                .extend([0u16, 0xFFFF, 1, 0])
+                .push(1u16)
+                .push(Tag::new(b"kern"))
+                .extend([8u16, 0, 1, 0])
+                .extend([1u16, 4])
+                // ExtensionPos lookup with 2 subtables at +10 and +18
+                .extend([9u16, 0, 2, 10, 18])
+                // ext0 -> subtable0 at Lookup+26
+                .extend([1u16, first_type])
+                .push(16u32)
+                // ext1 -> subtable1
+                .extend([1u16, 1])
+                .push(sub1_off);
+
+            if first_type == 1 {
+                // SinglePosFormat1 (8 bytes) + CoverageFormat1 (6 bytes)
+                buf = buf.extend([1u16, 8, 4, 10]).extend([1u16, 1, 1]);
+            } else {
+                // PairPosFormat1 (12 bytes) + CoverageFormat1 (6 bytes) + PairSet (6 bytes)
+                buf = buf
+                    .extend([1u16, 12, 4, 0, 1, 18])
+                    .extend([1u16, 1, 1])
+                    .extend([1u16, 2, 10]);
+            }
+            // subtable1: SinglePosFormat1 (8 bytes) + CoverageFormat1 (6 bytes)
+            let buf = buf.extend([1u16, 8, 4, 20]).extend([1u16, 1, second_glyph]);
+
+            let roboto = include_bytes!("../test-data/fonts/Roboto-Regular.ttf");
+            let mut builder = FontBuilder::new();
+            builder.add_raw(Gpos::TAG, buf.to_vec());
+            builder.copy_missing_tables(FontRef::new(roboto).unwrap());
+            let data = builder.build();
+            let font = FontRef::new(&data).unwrap();
+            let plan = Plan::new(
+                &IntSet::from([GlyphId::new(1), GlyphId::new(2)]),
+                &IntSet::empty(),
+                &font,
+                crate::SubsetFlags::default(),
+                &IntSet::empty(),
+                &IntSet::all(),
+                &IntSet::all(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+            );
+            subset_font(&font, &plan)
+        };
+
+        // Uniform SinglePos Extension subtables succeed.
+        assert!(subset(1, 2).is_ok());
+
+        // Mixed PairPos + SinglePos fails, whether or not the second subtable intersects.
+        assert!(matches!(
+            subset(2, 2),
+            Err(SubsetError::SubsetTableError(tag)) if tag == Gpos::TAG
+        ));
+        assert!(matches!(
+            subset(2, 5),
             Err(SubsetError::SubsetTableError(tag)) if tag == Gpos::TAG
         ));
     }
