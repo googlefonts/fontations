@@ -145,8 +145,9 @@ fi
 echo
 
 cd "$manifest_dir"
-# fontconfig uses these custom cfgs for optional WOFF and WOFF2 support. Its
-# manifest denies warnings, so register the names with rustc's cfg checker
-# while leaving the conditions disabled for this compatibility check.
-RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--check-cfg=cfg(have_woff) --check-cfg=cfg(have_woff2)" \
+# fontconfig uses these custom cfgs for optional WOFF/WOFF2 support and
+# FreeType PCF long family names. Its manifest denies warnings, so register the
+# names with rustc's cfg checker while leaving the conditions disabled for this
+# compatibility check.
+RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--check-cfg=cfg(have_woff) --check-cfg=cfg(have_woff2) --check-cfg=cfg(freetype_pcf_long_family_names)" \
     cargo check --manifest-path "$harness/Cargo.toml"
