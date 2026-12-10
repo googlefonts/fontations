@@ -1626,6 +1626,53 @@ mod test {
     }
 
     #[test]
+    fn test_hash_table_bounds_bucket_collision_probes() {
+        // Distinct 2-byte objects whose 64-bit hashes are all distinct, yet share
+        // the same low 20 bits (SwissTable bucket index) and top 7 bits (H2 tag).
+        // `MAX_EQUAL_HASH_COMPARISONS` only counts exact 64-bit hash matches, so
+        // `find_with_hash` reports 0 comparisons while SwissTable still probes
+        // every entry in the colliding chain (O(n) per lookup, O(n^2) overall).
+        let num_objects = MAX_EQUAL_HASH_COMPARISONS * 16;
+        let total_objects = num_objects + 1;
+        let data: Vec<u8> = (0..total_objects as u16)
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let mut obj_pool = ObjectPool::default();
+        for i in 0..total_objects {
+            let pool_idx = obj_pool.alloc();
+            let obj = obj_pool.get_obj_mut(pool_idx).unwrap();
+            obj.head = 2 * i;
+            obj.tail = 2 * i + 2;
+        }
+
+        let colliding_hash = |i: PoolIdx| -> u64 { ((i as u64) + 1) << 20 };
+
+        let mut hash_table = PoolIdxHashTable::default();
+        for i in 0..num_objects as PoolIdx {
+            let hash = colliding_hash(i);
+            let (entry, num_compared) = hash_table.find_with_hash(i, hash, &data, &obj_pool);
+            assert_eq!(entry, None);
+            if num_compared < MAX_EQUAL_HASH_COMPARISONS {
+                hash_table.set_with_hash(i, hash, i);
+            }
+        }
+
+        // Count how many entries SwissTable actually visits for one more colliding hash.
+        let new = num_objects as PoolIdx;
+        let new_hash = colliding_hash(new);
+        let mut num_probed = 0;
+        let found = hash_table.hash_table.find(new_hash, |entry| {
+            num_probed += 1;
+            entry.hash == new_hash && cmp_pool_idx(new, entry.idx.0, &data, &obj_pool)
+        });
+        assert!(found.is_none());
+        assert!(
+            num_probed <= MAX_EQUAL_HASH_COMPARISONS,
+            "bucket-colliding distinct hashes bypassed MAX_EQUAL_HASH_COMPARISONS ({MAX_EQUAL_HASH_COMPARISONS}): probed {num_probed} entries"
+        );
+    }
+
+    #[test]
     fn test_push_and_pop_pack() {
         let mut s = Serializer::new(100).unwrap();
         let n = Uint24::new(80);
