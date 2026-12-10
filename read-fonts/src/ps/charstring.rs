@@ -359,6 +359,9 @@ struct Evaluator<'a> {
     stack: Stack,
     stack_ix: usize,
     in_seac: bool,
+    /// Set when a subroutine ended the whole glyph with `endchar`, so the
+    /// caller stops too instead of carrying on after `callsubr`
+    subr_ended: bool,
     /// Number of operators or numbers processed so far
     ops_done: u32,
     /// The transient array that `put` and `get` address.
@@ -392,6 +395,7 @@ impl<'a> Evaluator<'a> {
             wx: Fixed::ZERO,
             stack_ix: 0,
             in_seac: false,
+            subr_ended: false,
             ops_done: 0,
             storage: [Fixed::ZERO; STORAGE_SIZE],
             build_char: smallvec::SmallVec::new(),
@@ -453,6 +457,7 @@ impl<'a> Evaluator<'a> {
                     if let Some(operator) = Operator::read(&mut cursor, b0) {
                         seen_endchar |= operator == Operator::EndChar;
                         if !self.evaluate_operator(operator, &mut cursor, nesting_depth)? {
+                            seen_endchar |= core::mem::take(&mut self.subr_ended);
                             break;
                         }
                         // The first stack-clearing operator settles the
@@ -800,7 +805,11 @@ impl<'a> Evaluator<'a> {
                 } else {
                     self.context.global_subr(index)?
                 };
-                self.evaluate_impl(subr_charstring, nesting_depth + 1)?;
+                // A subroutine may finish the whole glyph with `endchar` rather than `return`.
+                if self.evaluate_impl(subr_charstring, nesting_depth + 1)? {
+                    self.subr_ended = true;
+                    return Ok(false);
+                }
             }
             // Sets the left sidebearing point to (sbx, 0) and the character
             // width vector to (wx, 0) in character space. Also sets current
@@ -2513,6 +2522,83 @@ mod tests {
         fn subr(&self, _index: i32) -> Result<&[u8], Error> {
             Err(Error::MissingResource)
         }
+    }
+
+    /// A context with one local and one global subroutine.
+    struct SubrContext {
+        kind: CharstringKind,
+        subr: &'static [u8],
+    }
+
+    impl CharstringContext for SubrContext {
+        fn kind(&self) -> CharstringKind {
+            self.kind
+        }
+
+        fn seac_components(&self, _base_code: i32, _accent_code: i32) -> Result<[&[u8]; 2], Error> {
+            Err(Error::InvalidOperation)
+        }
+
+        fn global_subr(&self, _index: i32) -> Result<&[u8], Error> {
+            Ok(self.subr)
+        }
+
+        fn subr(&self, _index: i32) -> Result<&[u8], Error> {
+            Ok(self.subr)
+        }
+    }
+
+    fn draw_with_subr(
+        kind: CharstringKind,
+        subr: &'static [u8],
+        charstring: &[u8],
+    ) -> Vec<Command> {
+        let mut commands = CaptureCommandSink::default();
+        evaluate(&SubrContext { kind, subr }, None, charstring, &mut commands).unwrap();
+        commands.0
+    }
+
+    #[test]
+    fn endchar_in_subr_ends_the_glyph_type2() {
+        // -107 callgsubr  100 100 rmoveto  50 hlineto  endchar
+        let global = [0x20, 0x1d, 0xef, 0xef, 0x15, 0xbd, 0x06, 0x0e];
+        // -107 callsubr, same tail
+        let local = [0x20, 0x0a, 0xef, 0xef, 0x15, 0xbd, 0x06, 0x0e];
+        for charstring in [global, local] {
+            // The subroutine is a bare `endchar`: nothing after the call is drawn.
+            assert_eq!(
+                draw_with_subr(CharstringKind::Type2, &[0x0e], &charstring),
+                []
+            );
+            // A subroutine that only returns leaves the rest of the glyph alone.
+            assert_eq!(
+                draw_with_subr(CharstringKind::Type2, &[0x0b], &charstring),
+                [
+                    Command::MoveTo(Fixed::from_i32(100), Fixed::from_i32(100)),
+                    Command::LineTo(Fixed::from_i32(150), Fixed::from_i32(100)),
+                    Command::LineTo(Fixed::from_i32(100), Fixed::from_i32(100)),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn endchar_in_subr_ends_the_glyph_type1() {
+        // 0 600 hsbw  0 0 rmoveto  100 0 rlineto  0 callsubr  0 100 rlineto  closepath endchar
+        let charstring = [
+            0x8b, 0xf8, 0xec, 0x0d, 0x8b, 0x8b, 0x15, 0xef, 0x8b, 0x05, 0x8b, 0x0a, 0x8b, 0xef,
+            0x05, 0x09, 0x0e,
+        ];
+        // The subroutine is `closepath endchar`: the second line is never drawn.
+        assert_eq!(
+            draw_with_subr(CharstringKind::Type1, &[0x09, 0x0e], &charstring),
+            [
+                Command::MoveTo(Fixed::ZERO, Fixed::ZERO),
+                Command::LineTo(Fixed::from_i32(100), Fixed::ZERO),
+                // the implicit close back to the start
+                Command::LineTo(Fixed::ZERO, Fixed::ZERO),
+            ]
+        );
     }
 
     #[test]
