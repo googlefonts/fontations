@@ -345,39 +345,37 @@ impl U32Set {
 
     /// Returns true if this set is a subset of `other`.
     pub fn is_subset(&self, other: &U32Set) -> bool {
+        if self.is_empty() {
+            return true;
+        }
         if self.len() > other.len() {
             return false;
         }
-        let mut a_index = 0;
+
+        let a_map = self.page_map.as_slice();
+        let b_map = other.page_map.as_slice();
+        let a_pages = self.pages.as_slice();
+        let b_pages = other.pages.as_slice();
+        let b_len = b_map.len();
         let mut b_index = 0;
 
-        while a_index < self.page_map.len() {
-            let a_info = &self.page_map[a_index];
-            let page_a = &self.pages[a_info.index as usize];
-            if page_a.is_empty() {
-                a_index += 1;
-                continue;
+        for a_info in a_map {
+            let a_major = a_info.major_value;
+            while b_index < b_len && b_map[b_index].major_value < a_major {
+                b_index += 1;
             }
 
-            while b_index < other.page_map.len() {
-                if other.page_map[b_index].major_value < a_info.major_value {
-                    b_index += 1;
-                } else {
-                    break;
-                }
-            }
-
-            let Some(b_info) = &other.page_map.get(b_index) else {
-                return false;
-            };
-            if b_info.major_value == a_info.major_value {
-                let page_b = &other.pages[b_info.index as usize];
+            if b_index < b_len && b_map[b_index].major_value == a_major {
+                // An empty `page_a` (`[0; 8]`) trivially passes `BitPage::is_subset`,
+                // so defer `page_a.is_empty()` to the cold mismatch path and avoid
+                // loading `page_a.length` on a second cache line for matching pages.
+                let page_a = &a_pages[a_info.index as usize];
+                let page_b = &b_pages[b_map[b_index].index as usize];
                 if !page_a.is_subset(page_b) {
                     return false;
                 }
-                a_index += 1;
                 b_index += 1;
-            } else {
+            } else if !a_pages[a_info.index as usize].is_empty() {
                 return false;
             }
         }

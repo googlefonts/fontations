@@ -68,14 +68,17 @@ impl BitPage {
     }
 
     /// Returns true if this page is a subset of `other`.
+    #[inline]
     pub(crate) fn is_subset(&self, other: &BitPage) -> bool {
-        if self.len() > other.len() {
-            return false;
+        // Accumulate across the whole 64-byte page without early exit so LLVM
+        // can unroll and auto-vectorize this into branchless SIMD (unlike
+        // `.all()`, which lowers to a branchy scalar chain) and avoid touching
+        // `self.length` on a second cache line.
+        let mut diff = 0;
+        for (a, b) in self.storage.iter().zip(other.storage.iter()) {
+            diff |= *a & !*b;
         }
-        self.storage
-            .iter()
-            .zip(other.storage.iter())
-            .all(|(a, b)| (*a & *b) == *a)
+        diff == 0
     }
 
     /// Returns the number of members present in both `self` and `other`.
