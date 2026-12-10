@@ -813,8 +813,19 @@ impl Plan {
             self.closure_cmap_glyphs(&dmap.as_cmap(), Dmap::TAG);
         }
 
-        // Preserve MATH-to-GSUB dependencies before layout closure.
+        // HarfBuzz doesn't read a MATH table that its sanitizer rejects for what
+        // its offsets share.
+        let mut close_over_math = false;
         if !self.drop_tables.contains(Math::TAG) {
+            if let Ok(math) = font.math() {
+                let mut budget = layout::OpsBudget::new(math.offset_data());
+                close_over_math = layout::count_math_ops(&math, &mut budget);
+                budget.record(Math::TAG, self);
+            }
+        }
+
+        // Preserve MATH-to-GSUB dependencies before layout closure.
+        if close_over_math {
             math::closure(font, &mut self.glyphset_gsub);
             remove_invalid_gids(&mut self.glyphset_gsub, self.font_num_glyphs);
         }
@@ -825,7 +836,7 @@ impl Plan {
         // GSUB outputs may have MATH metrics and constructions of their own.
         // These new variants are rendering glyphs; do not feed them into GSUB.
         self.glyphset_mathed = self.glyphset_gsub.clone();
-        if !self.drop_tables.contains(Math::TAG) {
+        if close_over_math {
             math::closure(font, &mut self.glyphset_mathed);
             remove_invalid_gids(&mut self.glyphset_mathed, self.font_num_glyphs);
         }
@@ -1157,7 +1168,7 @@ impl Plan {
                 budget.record(Gsub::TAG, self);
             }
         }
-        if !self.drop_tables.contains(Math::TAG) {
+        if !self.drop_tables.contains(Math::TAG) && !self.layout_ops_exceeded.contains(Math::TAG) {
             if let Ok(math) = font.math() {
                 math.collect_variation_indices(&mut CollectVariationIndicesContext::new(
                     self,

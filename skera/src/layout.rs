@@ -7,7 +7,7 @@ use condition::condition_ops_budget;
 mod count_ops;
 mod extended;
 pub(crate) mod header;
-pub(crate) use count_ops::{count_gdef_ops, CountOps};
+pub(crate) use count_ops::{count_gdef_ops, count_math_ops, CountOps};
 #[cfg(test)]
 mod lookup_list_tests;
 mod lookup_variations;
