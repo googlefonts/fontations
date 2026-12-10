@@ -666,7 +666,12 @@ impl Serializer {
         let mut obj_duplicate = None;
         let mut share = share;
         if share {
-            hash = hash_one_pool_idx(pool_idx, &self.data, &self.object_pool);
+            hash = hash_one_pool_idx(
+                &self.packed_map.hash_state,
+                pool_idx,
+                &self.data,
+                &self.object_pool,
+            );
             let (entry, num_compared) =
                 self.packed_map
                     .find_with_hash(pool_idx, hash, &self.data, &self.object_pool);
@@ -764,7 +769,12 @@ impl Serializer {
                 break;
             }
 
-            let hash = hash_one_pool_idx(pool_idx, &self.data, &self.object_pool);
+            let hash = hash_one_pool_idx(
+                &self.packed_map.hash_state,
+                pool_idx,
+                &self.data,
+                &self.object_pool,
+            );
             self.packed_map
                 .del(pool_idx, hash, &self.data, &self.object_pool);
             self.object_pool.release(pool_idx);
@@ -1174,14 +1184,18 @@ impl ObjectPool {
 }
 
 /// At most this many distinct objects with the same hash are kept in the table that pop_pack
-/// looks up duplicates in, so that a lookup compares at most this many objects in full. The
-/// hash has a fixed seed, so a font can be built to make hashes collide; other than that they
-/// collide only by chance. An object that isn't added is merely not shared.
+/// looks up duplicates in, so that a lookup compares at most this many objects in full. An object
+/// that isn't added is merely not shared.
 const MAX_EQUAL_HASH_COMPARISONS: usize = 32;
 
 // Hash an Object: Virtual links aren't considered for equality since they don't affect the functionality of the object.
-fn hash_one_pool_idx(pool_idx: PoolIdx, data: &[u8], obj_pool: &ObjectPool) -> u64 {
-    let mut hasher = foldhash::fast::FixedState::default().build_hasher();
+fn hash_one_pool_idx(
+    hash_state: &foldhash::fast::RandomState,
+    pool_idx: PoolIdx,
+    data: &[u8],
+    obj_pool: &ObjectPool,
+) -> u64 {
+    let mut hasher = hash_state.build_hasher();
     let Some(obj) = obj_pool.get_obj(pool_idx) else {
         return hasher.finish();
     };
@@ -1227,6 +1241,7 @@ struct PoolIdxEntry {
 #[derive(Default)]
 struct PoolIdxHashTable {
     hash_table: HashTable<PoolIdxEntry>,
+    hash_state: foldhash::fast::RandomState,
 }
 
 impl PoolIdxHashTable {
@@ -1472,11 +1487,11 @@ mod test {
         assert!(!cmp_pool_idx(1, 3, &data, &obj_pool));
 
         let mut hash_table = PoolIdxHashTable::default();
-        let hash_0 = hash_one_pool_idx(0, &data, &obj_pool);
-        let hash_1 = hash_one_pool_idx(1, &data, &obj_pool);
+        let hash_0 = hash_one_pool_idx(&hash_table.hash_state, 0, &data, &obj_pool);
+        let hash_1 = hash_one_pool_idx(&hash_table.hash_state, 1, &data, &obj_pool);
         assert_eq!(hash_0, hash_1);
-        let hash_2 = hash_one_pool_idx(2, &data, &obj_pool);
-        let hash_3 = hash_one_pool_idx(3, &data, &obj_pool);
+        let hash_2 = hash_one_pool_idx(&hash_table.hash_state, 2, &data, &obj_pool);
+        let hash_3 = hash_one_pool_idx(&hash_table.hash_state, 3, &data, &obj_pool);
         assert_ne!(hash_0, hash_2);
         assert_ne!(hash_0, hash_3);
         assert_ne!(hash_2, hash_3);
@@ -1521,7 +1536,7 @@ mod test {
             obj_3.real_links.push(link);
         }
 
-        let hash_3_new = hash_one_pool_idx(3, &data, &obj_pool);
+        let hash_3_new = hash_one_pool_idx(&hash_table.hash_state, 3, &data, &obj_pool);
         assert_ne!(hash_3, hash_3_new);
         // old entries found with old hash
         assert_eq!(
@@ -1586,10 +1601,11 @@ mod test {
             obj.tail = tail;
         }
 
+        let hash_state = foldhash::fast::RandomState::default();
         assert!(!cmp_pool_idx(0, 1, &data, &obj_pool));
         assert_ne!(
-            hash_one_pool_idx(0, &data, &obj_pool),
-            hash_one_pool_idx(1, &data, &obj_pool)
+            hash_one_pool_idx(&hash_state, 0, &data, &obj_pool),
+            hash_one_pool_idx(&hash_state, 1, &data, &obj_pool)
         );
     }
 

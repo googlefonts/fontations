@@ -101,7 +101,7 @@ impl<'a> SubsetTable<'a> for ClassDef<'a> {
         // one entry per retained class, plus class 0
         let mut class_map = ClassMap::with_capacity_and_hasher(
             retained_classes.len() as usize + 1,
-            foldhash::fast::FixedState::default(),
+            foldhash::fast::RandomState::default(),
         );
         if !use_class_zero {
             class_map.insert(0, 0);

@@ -1604,7 +1604,7 @@ impl Graph {
         // at least one key for each of them.
         let mut wide_links = WideLinks::with_capacity_and_hasher(
             objs.len() as usize,
-            foldhash::fast::FixedState::default(),
+            foldhash::fast::RandomState::default(),
         );
         for parent_idx in parents.iter() {
             for (link_idx, l) in vertices[parent_idx as usize]

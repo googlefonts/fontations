@@ -285,7 +285,7 @@ impl<'s> Recorder<'s> {
         Self {
             programs: FastHashMap::with_capacity_and_hasher(
                 capacity,
-                foldhash::fast::FixedState::default(),
+                foldhash::fast::RandomState::default(),
             ),
             needs_flatten: false,
             retained: 0,

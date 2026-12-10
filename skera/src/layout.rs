@@ -18,7 +18,7 @@ use std::{
     mem,
 };
 
-use foldhash::fast::FixedState;
+use foldhash::fast::RandomState;
 
 use crate::FastHashMap;
 use crate::{
@@ -1074,6 +1074,7 @@ pub(crate) fn find_duplicate_features(
     let mut ops = budget.walk();
     // distinct features that a later feature may duplicate, by tag and hash
     let mut unique_features: FastHashMap<(Tag, u64), Vec<(u16, Feature)>> = FastHashMap::default();
+    let hash_state = RandomState::default();
     for i in feature_indices.iter() {
         let Some(rec) = feature_recs.get(i as usize) else {
             continue;
@@ -1097,7 +1098,7 @@ pub(crate) fn find_duplicate_features(
         if !ops.visit(&f) || !ops.charge(params.map_or(0, <[u8]>::len)) {
             continue;
         }
-        let mut hasher = FixedState::default().build_hasher();
+        let mut hasher = hash_state.build_hasher();
         params.hash(&mut hasher);
         retained_lookups(&f, lookup_indices).for_each(|i| hasher.write_u16(i));
 

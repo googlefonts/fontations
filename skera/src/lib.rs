@@ -102,8 +102,8 @@ use thiserror::Error;
 use write_fonts::FontBuilder;
 
 /// The hash map type used in skera's API, e.g. for [`Plan::new_with_glyph_map`].
-pub type FastHashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::FixedState>;
-pub(crate) type FastHashSet<T> = std::collections::HashSet<T, foldhash::fast::FixedState>;
+pub type FastHashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
+pub(crate) type FastHashSet<T> = std::collections::HashSet<T, foldhash::fast::RandomState>;
 
 const MAX_COMPOSITE_OPERATIONS_PER_GLYPH: u8 = 64;
 const MAX_NESTING_LEVEL: usize = read_fonts::limits::MAX_RECURSION_DEPTH;
@@ -1329,9 +1329,9 @@ fn remap_delta_set_indices(
     // at most one entry per delta set index in each map
     let capacity = delta_set_indices.len() as usize;
     let mut new_deltaset_idx_varidx_map =
-        FastHashMap::with_capacity_and_hasher(capacity, foldhash::fast::FixedState::default());
+        FastHashMap::with_capacity_and_hasher(capacity, foldhash::fast::RandomState::default());
     let mut deltaset_idx_delta_map =
-        FastHashMap::with_capacity_and_hasher(capacity, foldhash::fast::FixedState::default());
+        FastHashMap::with_capacity_and_hasher(capacity, foldhash::fast::RandomState::default());
     let mut new_idx = 0_u32;
 
     for deltaset_idx in delta_set_indices.iter() {
@@ -1441,7 +1441,7 @@ pub(crate) fn remap_indices<T: Domain + std::cmp::Eq + std::hash::Hash + TryFrom
     // map grows (e.g. tens of thousands of COLRv1 layers)
     let mut map = FastHashMap::with_capacity_and_hasher(
         indices.len() as usize,
-        foldhash::fast::FixedState::default(),
+        foldhash::fast::RandomState::default(),
     );
     map.extend(
         indices
