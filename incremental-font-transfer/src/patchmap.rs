@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::io::Read;
+use std::ops::RangeInclusive;
 
 use font_types::Fixed;
 use font_types::Int24;
@@ -1103,8 +1104,23 @@ impl<const N: usize> From<[Tag; N]> for FeatureSet {
     }
 }
 
-/// Stores a collection of ranges across zero or more axes.
-#[derive(Debug, Clone, PartialEq)]
+/// Stores a collection of ranges across zero or more axes, can additionally represent all design
+/// space.
+///
+/// Prefer using the methods and trait implementations on `DesignSpace` rather than constructing or
+/// pattern-matching the enum variants directly, as this type may become an opaque struct in a
+/// future release.
+///
+/// ```
+/// use font_types::{Fixed, Tag};
+/// use incremental_font_transfer::patchmap::DesignSpace;
+///
+/// let mut ds = DesignSpace::empty();
+/// assert!(ds.insert(Tag::new(b"wght"), Fixed::from_i32(400)..=Fixed::from_i32(700)));
+/// assert!(!ds.insert(Tag::new(b"wght"), Fixed::from_i32(500)..=Fixed::from_i32(600)));
+/// assert!(ds.contains(Tag::new(b"wght"), Fixed::from_i32(500)..=Fixed::from_i32(600)));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesignSpace {
     Ranges(HashMap<Tag, RangeSet<Fixed>>),
     All,
@@ -1117,11 +1133,152 @@ impl Default for DesignSpace {
 }
 
 impl DesignSpace {
-    fn is_empty(&self) -> bool {
+    /// Returns an empty design space.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Returns a design space containing all axes and coordinate ranges.
+    pub fn all() -> Self {
+        Self::All
+    }
+
+    /// Add `range` on `axis` to this design space.
+    ///
+    /// Returns `true` if the design space was modified. Empty ranges
+    /// (`range.start() > range.end()`) are ignored and return `false`.
+    pub fn insert(&mut self, axis: Tag, range: RangeInclusive<Fixed>) -> bool {
+        if range.start() > range.end() {
+            return false;
+        }
+        let Self::Ranges(ranges) = self else {
+            return false;
+        };
+        let entry = ranges.entry(axis).or_default();
+        // RangeSet merges overlapping and adjacent ranges, so a contiguous range is already
+        // fully covered iff it is contained within a single stored range.
+        if entry
+            .iter()
+            .any(|r| r.start() <= range.start() && range.end() <= r.end())
+        {
+            return false;
+        }
+        entry.insert(range);
+        true
+    }
+
+    /// Remove all ranges from this design space, including clearing the all-design-space state.
+    pub fn clear(&mut self) {
+        match self {
+            Self::Ranges(ranges) => ranges.clear(),
+            Self::All => *self = Self::default(),
+        }
+    }
+
+    /// Adds all design space ranges from `other` into `self`.
+    pub fn union(&mut self, other: &DesignSpace) {
+        match (other, self) {
+            (_, this @ Self::All) | (Self::All, this) => *this = Self::All,
+            (Self::Ranges(other_ranges), Self::Ranges(self_ranges)) => {
+                for (tag, segments) in other_ranges.iter() {
+                    if !segments.is_empty() {
+                        self_ranges.entry(*tag).or_default().extend(segments.iter());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if every value in `range` on `axis` is included in this design space.
+    ///
+    /// Returns `false` if `range` is empty (`range.start() > range.end()`).
+    pub fn contains(&self, axis: Tag, range: RangeInclusive<Fixed>) -> bool {
+        if range.start() > range.end() {
+            return false;
+        }
+        match self {
+            Self::All => true,
+            Self::Ranges(ranges) => ranges.get(&axis).is_some_and(|axis_ranges| {
+                // RangeSet merges overlapping and adjacent ranges, so a contiguous range is
+                // fully covered iff it is contained within a single stored range.
+                axis_ranges
+                    .iter()
+                    .any(|r| r.start() <= range.start() && range.end() <= r.end())
+            }),
+        }
+    }
+
+    /// Returns `true` if this represents all design space.
+    pub fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    /// Returns `true` if this design space contains no ranges.
+    pub fn is_empty(&self) -> bool {
         match self {
             Self::All => false,
-            Self::Ranges(ranges) => ranges.is_empty(),
+            Self::Ranges(ranges) => ranges.values().all(RangeSet::is_empty),
         }
+    }
+
+    /// Returns an iterator over all `(axis, range)` entries in this design space, or `None` if
+    /// this represents all design space.
+    pub fn iter(&self) -> Option<impl Iterator<Item = (Tag, RangeInclusive<Fixed>)> + '_> {
+        match self {
+            Self::All => None,
+            Self::Ranges(ranges) => Some(
+                ranges
+                    .iter()
+                    .flat_map(|(tag, axis_ranges)| axis_ranges.iter().map(move |r| (*tag, r))),
+            ),
+        }
+    }
+
+    fn intersection(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::All, Self::All) => Self::All,
+            (Self::All, Self::Ranges(ranges)) | (Self::Ranges(ranges), Self::All) => {
+                Self::Ranges(ranges.clone())
+            }
+            (Self::Ranges(self_ranges), Self::Ranges(other_ranges)) => {
+                let mut result: HashMap<Tag, RangeSet<Fixed>> = Default::default();
+                for (tag, input_segments) in other_ranges {
+                    let Some(entry_segments) = self_ranges.get(tag) else {
+                        continue;
+                    };
+
+                    let ranges: RangeSet<Fixed> =
+                        input_segments.intersection(entry_segments).collect();
+                    if !ranges.is_empty() {
+                        result.insert(*tag, ranges);
+                    }
+                }
+
+                Self::Ranges(result)
+            }
+        }
+    }
+}
+
+impl Extend<(Tag, RangeInclusive<Fixed>)> for DesignSpace {
+    fn extend<T: IntoIterator<Item = (Tag, RangeInclusive<Fixed>)>>(&mut self, iter: T) {
+        for (axis, range) in iter {
+            self.insert(axis, range);
+        }
+    }
+}
+
+impl FromIterator<(Tag, RangeInclusive<Fixed>)> for DesignSpace {
+    fn from_iter<T: IntoIterator<Item = (Tag, RangeInclusive<Fixed>)>>(iter: T) -> Self {
+        let mut result = Self::empty();
+        result.extend(iter);
+        result
+    }
+}
+
+impl<const N: usize> From<[(Tag, RangeInclusive<Fixed>); N]> for DesignSpace {
+    fn from(ranges: [(Tag, RangeInclusive<Fixed>); N]) -> Self {
+        Self::from_iter(ranges)
     }
 }
 
@@ -1154,27 +1311,31 @@ impl SubsetDefinition {
         }
     }
 
+    /// Returns an empty `SubsetDefinition` containing no codepoints, feature tags, or design space.
+    pub fn empty() -> SubsetDefinition {
+        SubsetDefinition::default()
+    }
+
     /// Returns a SubsetDefinition which includes all things.
     pub fn all() -> SubsetDefinition {
         SubsetDefinition {
             codepoints: IntSet::all(),
             feature_tags: FeatureSet::all(),
-            design_space: DesignSpace::All,
+            design_space: DesignSpace::all(),
         }
+    }
+
+    /// Removes all codepoints, feature tags, and design space ranges from this subset definition.
+    pub fn clear(&mut self) {
+        self.codepoints.clear();
+        self.feature_tags.clear();
+        self.design_space.clear();
     }
 
     pub fn union(&mut self, other: &SubsetDefinition) {
         self.codepoints.union(&other.codepoints);
         self.feature_tags.union(&other.feature_tags);
-
-        match (&other.design_space, &mut self.design_space) {
-            (_, DesignSpace::All) | (DesignSpace::All, _) => self.design_space = DesignSpace::All,
-            (DesignSpace::Ranges(other_ranges), DesignSpace::Ranges(self_ranges)) => {
-                for (tag, segments) in other_ranges.iter() {
-                    self_ranges.entry(*tag).or_default().extend(segments.iter());
-                }
-            }
-        };
+        self.design_space.union(&other.design_space);
     }
 
     fn intersection(&self, other: &Self) -> Self {
@@ -1184,31 +1345,7 @@ impl SubsetDefinition {
         SubsetDefinition {
             codepoints,
             feature_tags: self.feature_tags.intersection(&other.feature_tags),
-            design_space: self.design_space_intersection(&other.design_space),
-        }
-    }
-
-    fn design_space_intersection(&self, other_design_space: &DesignSpace) -> DesignSpace {
-        match (&self.design_space, other_design_space) {
-            (DesignSpace::All, DesignSpace::All) => DesignSpace::All,
-            (DesignSpace::All, DesignSpace::Ranges(ranges)) => DesignSpace::Ranges(ranges.clone()),
-            (DesignSpace::Ranges(ranges), DesignSpace::All) => DesignSpace::Ranges(ranges.clone()),
-            (DesignSpace::Ranges(self_ranges), DesignSpace::Ranges(other_ranges)) => {
-                let mut result: HashMap<Tag, RangeSet<Fixed>> = Default::default();
-                for (tag, input_segments) in other_ranges {
-                    let Some(entry_segments) = self_ranges.get(tag) else {
-                        continue;
-                    };
-
-                    let ranges: RangeSet<Fixed> =
-                        input_segments.intersection(entry_segments).collect();
-                    if !ranges.is_empty() {
-                        result.insert(*tag, ranges);
-                    }
-                }
-
-                DesignSpace::Ranges(result)
-            }
+            design_space: self.design_space.intersection(&other.design_space),
         }
     }
 }
@@ -2704,6 +2841,96 @@ mod tests {
         let mut all = FeatureSet::all();
         all.union(&FeatureSet::from([Tag::new(b"smcp")]));
         assert!(all.is_all());
+    }
+
+    #[test]
+    fn design_space_insert_returns_true_only_when_coverage_expands() {
+        let wght = Tag::new(b"wght");
+        let fx = Fixed::from_i32;
+        let mut ds = DesignSpace::empty();
+
+        assert!(ds.insert(wght, fx(200)..=fx(400)));
+        assert!(!ds.insert(wght, fx(200)..=fx(400)));
+        assert!(!ds.insert(wght, fx(250)..=fx(350)));
+        assert!(ds.insert(wght, fx(350)..=fx(700)));
+        assert!(!ds.insert(wght, fx(200)..=fx(700)));
+        assert!(ds.contains(wght, fx(200)..=fx(700)));
+    }
+
+    #[test]
+    fn design_space_insert_inverted_range_is_ignored() {
+        let wght = Tag::new(b"wght");
+        let fx = Fixed::from_i32;
+        let mut ds = DesignSpace::empty();
+
+        assert!(!ds.insert(wght, fx(500)..=fx(400)));
+        assert!(ds.is_empty());
+    }
+
+    #[test]
+    fn design_space_union_merges_overlapping_ranges() {
+        let wght = Tag::new(b"wght");
+        let wdth = Tag::new(b"wdth");
+        let fx = Fixed::from_i32;
+
+        let mut a = DesignSpace::from_iter([(wght, fx(100)..=fx(300))]);
+        let b =
+            <DesignSpace as From<_>>::from([(wght, fx(250)..=fx(500)), (wdth, fx(50)..=fx(100))]);
+        a.union(&b);
+
+        let mut entries: Vec<_> = a.iter().unwrap().collect();
+        entries.sort_by_key(|(tag, r)| (*tag, *r.start()));
+        assert_eq!(
+            entries,
+            vec![(wdth, fx(50)..=fx(100)), (wght, fx(100)..=fx(500))]
+        );
+    }
+
+    #[test]
+    fn design_space_union_with_all_becomes_all() {
+        let wght = Tag::new(b"wght");
+        let fx = Fixed::from_i32;
+
+        let mut ranges = DesignSpace::from_iter([(wght, fx(100)..=fx(300))]);
+        ranges.union(&DesignSpace::all());
+        assert!(ranges.is_all());
+
+        let mut all = DesignSpace::all();
+        all.union(&DesignSpace::from_iter([(wght, fx(100)..=fx(300))]));
+        assert!(all.is_all());
+    }
+
+    #[test]
+    fn design_space_stale_empty_range_set_treated_as_empty() {
+        let wght = Tag::new(b"wght");
+        let fx = Fixed::from_i32;
+
+        let mut stale = DesignSpace::Ranges(HashMap::from([(wght, RangeSet::default())]));
+        assert!(stale.is_empty());
+
+        let mut target = DesignSpace::empty();
+        target.union(&stale);
+        assert_eq!(target, DesignSpace::empty());
+
+        assert!(stale.insert(wght, fx(400)..=fx(400)));
+        assert!(!stale.is_empty());
+    }
+
+    #[test]
+    fn subset_definition_clear_resets_populated_and_all_fields() {
+        let mut subset = SubsetDefinition::empty();
+        subset.codepoints.insert('a' as u32);
+        subset.feature_tags.insert(Tag::new(b"liga"));
+        subset.design_space.insert(
+            Tag::new(b"wght"),
+            Fixed::from_i32(400)..=Fixed::from_i32(700),
+        );
+        subset.clear();
+        assert_eq!(subset, SubsetDefinition::empty());
+
+        let mut all = SubsetDefinition::all();
+        all.clear();
+        assert_eq!(all, SubsetDefinition::empty());
     }
 
     #[test]
