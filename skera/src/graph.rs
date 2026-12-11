@@ -9,7 +9,6 @@ use crate::{
     },
 };
 use read_fonts::{collections::IntSet, types::Uint24};
-use std::ops::Range;
 
 mod coverage_graph;
 pub(crate) mod layout;
@@ -24,6 +23,24 @@ const MAX_VERTICES: usize = 800000;
 // by a copy of a shared subgraph, so the limits on iterations and vertices alone still allow
 // about a thousand sorts of a graph near MAX_VERTICES.
 const MAX_SORTED_VERTICES: usize = 32 * MAX_VERTICES;
+// Total number of links sort_shortest_distance() may walk over the lifetime of a graph.
+// A single vertex can carry tens of thousands of links, so counting vertices alone doesn't
+// bound repeated sorting after duplicating high-degree vertices.
+const MAX_SORTED_LINKS: usize = 4 * MAX_SORTED_VERTICES;
+// Total bytes of table data and links duplicate_vertex() may copy over the lifetime of a graph.
+// Any number of parents can share one large vertex (all the MarkBasePos subtables of a lookup
+// sharing one BaseArray, say) and each of them gets a copy of its own when it's split or
+// isolated, so the limit on the number of vertices alone doesn't bound the memory the copies
+// take or the size of the repacked table.
+const MAX_DUPLICATED_BYTES: usize = 64 << 20;
+// Total number of links find_space_roots_with_nested() may walk while searching below nested
+// links for 32-bit roots. Different nested children can share overlapping subgraphs, so the
+// size of the graph alone doesn't bound repeated searches.
+const MAX_ROOT_SEARCH_LINKS: usize = 32 * MAX_VERTICES;
+// Total number of links find_subgraph_size() may walk over the lifetime of a graph.
+// Extension promotion and subtable splitters size many lookups/subtables that can share large
+// subgraphs, so each call starts with a fresh visited set.
+const MAX_SIZED_LINKS: usize = 32 * MAX_VERTICES;
 
 #[derive(Debug)]
 pub(crate) enum RepackError {
@@ -208,23 +225,20 @@ impl RealLinks {
         }
     }
 
-    /// Removes the links whose position new_position maps to a new position and returns them
-    /// with their new positions, sorted by new position. The remaining links keep their order.
-    fn take_mapped(
-        &mut self,
-        mut new_position: impl FnMut(u32) -> Option<u32>,
-    ) -> Vec<(u32, Link)> {
+    /// Removes the links whose position `map` maps to `Some(key)` and returns them
+    /// with their keys, sorted by key. The remaining links keep their order.
+    fn take_mapped<K: Ord>(&mut self, mut map: impl FnMut(u32) -> Option<K>) -> Vec<(K, Link)> {
         let mut taken = Vec::new();
         match self {
             RealLinks::Unsorted(v) | RealLinks::Sorted(v) => v.retain(|l| {
-                let Some(new_pos) = new_position(l.position()) else {
+                let Some(key) = map(l.position()) else {
                     return true;
                 };
-                taken.push((new_pos, *l));
+                taken.push((key, *l));
                 false
             }),
         }
-        taken.sort_unstable_by_key(|(new_pos, _)| *new_pos);
+        taken.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         taken
     }
 }
@@ -634,6 +648,15 @@ pub(crate) struct Graph {
     /// Vertices visited by sort_shortest_distance() so far, checked against
     /// MAX_SORTED_VERTICES.
     sorted_vertices: usize,
+    /// Links walked by sort_shortest_distance() so far, checked against MAX_SORTED_LINKS.
+    sorted_links: usize,
+    /// Bytes copied by duplicate_vertex() so far, checked against MAX_DUPLICATED_BYTES.
+    duplicated_bytes: usize,
+    /// Links walked by find_space_roots_with_nested() so far, checked against
+    /// MAX_ROOT_SEARCH_LINKS.
+    root_search_links: usize,
+    /// Links walked by find_subgraph_size() so far, checked against MAX_SIZED_LINKS.
+    sized_links: usize,
 
     // graph state flags
     parents_invalid: bool,
@@ -733,7 +756,13 @@ impl Graph {
         }
 
         self.sorted_vertices = self.sorted_vertices.saturating_add(self.vertices.len());
-        if self.sorted_vertices > MAX_SORTED_VERTICES {
+        let num_links: usize = self
+            .vertices
+            .iter()
+            .map(|v| v.real_links.len() + v.virtual_links.len())
+            .sum();
+        self.sorted_links = self.sorted_links.saturating_add(num_links);
+        if self.sorted_vertices > MAX_SORTED_VERTICES || self.sorted_links > MAX_SORTED_LINKS {
             return Err(RepackError::ErrorMaxOperationsExceeded);
         }
 
@@ -1164,7 +1193,7 @@ impl Graph {
         Ok(())
     }
 
-    fn find_space_roots(&self) -> Result<(IntSet<u32>, IntSet<u32>), RepackError> {
+    fn find_space_roots(&mut self) -> Result<(IntSet<u32>, IntSet<u32>), RepackError> {
         let (roots, visited) = self.find_space_roots_with_nested(true)?;
         if roots.len() < MAX_SPACES as u64 {
             return Ok((roots, visited));
@@ -1174,7 +1203,7 @@ impl Graph {
     }
 
     fn find_space_roots_with_nested(
-        &self,
+        &mut self,
         prefer_inner: bool,
     ) -> Result<(IntSet<u32>, IntSet<u32>), RepackError> {
         let root_idx = self.root_idx();
@@ -1182,6 +1211,8 @@ impl Graph {
         let mut roots = IntSet::empty();
         let vertices = &self.vertices;
         let mut queue = vec![0; vertices.len()];
+        // Children of nested links that were already searched for 32-bit roots.
+        let mut searched = IntSet::empty();
         for i in &self.ordering {
             if visited.contains(*i) {
                 continue;
@@ -1207,9 +1238,20 @@ impl Graph {
                 };
                 match l.link_width() {
                     LinkWidth::Three | LinkWidth::Four if nested => {
-                        let mut sub_roots = IntSet::empty();
                         let obj_idx = l.obj_idx();
-                        self.find_32bit_roots(obj_idx, &mut sub_roots, &mut queue)?;
+                        // Many links can lead to one child; searching it again would find
+                        // the same roots, which are already recorded.
+                        if !searched.insert(obj_idx) {
+                            continue;
+                        }
+                        let mut sub_roots = IntSet::empty();
+                        Self::find_32bit_roots(
+                            vertices,
+                            obj_idx,
+                            &mut sub_roots,
+                            &mut queue,
+                            &mut self.root_search_links,
+                        )?;
                         if sub_roots.is_empty() {
                             roots.insert(obj_idx);
                             self.find_subgraph_nodes(obj_idx, &mut visited, &mut queue)?;
@@ -1243,7 +1285,7 @@ impl Graph {
             queue,
             &self.vertices,
             obj_idx,
-            |_parent, _link, child, _depth| subgraph.insert(child),
+            |_parent, _link, child, _depth| Ok(subgraph.insert(child)),
         )
     }
 
@@ -1258,7 +1300,7 @@ impl Graph {
             start_idx,
             |_parent, _link, child, depth| {
                 if depth == 0 {
-                    return true;
+                    return Ok(true);
                 }
                 let mut is_new = false;
                 subgraph_map
@@ -1268,52 +1310,60 @@ impl Graph {
                         is_new = true;
                         1
                     });
-                is_new
+                Ok(is_new)
             },
         )
     }
 
     pub(crate) fn find_subgraph_size(
-        &self,
+        &mut self,
         obj_idx: ObjIdx,
         visited: &mut IntSet<u32>,
         queue: &mut Vec<ObjIdx>,
         max_depth: u16,
     ) -> Result<usize, RepackError> {
         let mut size = 0;
-        traverse_directed_bfs(
-            queue,
-            &self.vertices,
-            obj_idx,
-            |_parent, _link, child, depth| {
-                if !visited.insert(child) {
-                    return false;
-                }
+        let vertices = &self.vertices;
+        let sized_links = &mut self.sized_links;
+        traverse_directed_bfs(queue, vertices, obj_idx, |_parent, _link, child, depth| {
+            if *sized_links >= MAX_SIZED_LINKS {
+                return Err(RepackError::ErrorMaxOperationsExceeded);
+            }
+            *sized_links += 1;
+            if !visited.insert(child) {
+                return Ok(false);
+            }
 
-                if let Some(v) = self.vertices.get(child as usize) {
-                    size += v.table_size();
-                };
-                depth < max_depth as usize
-            },
-        )?;
+            if let Some(v) = vertices.get(child as usize) {
+                size += v.table_size();
+            };
+            Ok(depth < max_depth as usize)
+        })?;
         Ok(size)
     }
 
-    // Finds the topmost children of 32bit offsets in the subgraph starting at obj_idx
+    // Finds the topmost children of 32bit offsets in the subgraph starting at obj_idx.
+    // Adds the number of links walked to `walked_links`, aborting immediately if
+    // `MAX_ROOT_SEARCH_LINKS` would be exceeded.
     fn find_32bit_roots(
-        &self,
+        vertices: &[Vertex],
         obj_idx: ObjIdx,
         roots: &mut IntSet<u32>,
         queue: &mut Vec<ObjIdx>,
+        walked_links: &mut usize,
     ) -> Result<(), RepackError> {
         // Note: this specifically requires a BFS based traversal to ensure we don't recurse through
         // a node that is accessible via both 32bit and non-32 bit links.
         let mut visited = IntSet::empty();
-        traverse_directed_bfs(queue, &self.vertices, obj_idx, |parent, link, child, _| {
+        traverse_directed_bfs(queue, vertices, obj_idx, |parent, link, child, _| {
+            if *walked_links >= MAX_ROOT_SEARCH_LINKS {
+                return Err(RepackError::ErrorMaxOperationsExceeded);
+            }
+            *walked_links += 1;
             if let (Some(parent), Some(_link)) = (parent, link) {
                 if roots.contains(parent) {
                     // Don't traverse from something that's already marked as a root.
-                    return false;
+                    return Ok(false);
                 }
             }
 
@@ -1321,10 +1371,10 @@ impl Graph {
                 if !link.is_signed() && link.link_width() == LinkWidth::Four {
                     roots.insert(child);
                     visited.insert(child);
-                    return false;
+                    return Ok(false);
                 }
             }
-            visited.insert(child)
+            Ok(visited.insert(child))
         })
     }
 
@@ -1512,10 +1562,10 @@ impl Graph {
             start_idx,
             |_parent, _link, child, _depth| {
                 if index_map.contains_key(&child) || !visited.insert(child) {
-                    return false;
+                    return Ok(false);
                 }
                 to_duplicate.push(child);
-                true
+                Ok(true)
             },
         )?;
 
@@ -1545,6 +1595,20 @@ impl Graph {
         if self.vertices.len() >= MAX_VERTICES {
             return Err(RepackError::ErrorMaxOperationsExceeded);
         }
+        let v = self
+            .vertex(obj_idx)
+            .ok_or(RepackError::GraphErrorInvalidObjIndex)?;
+        // The table data counts even when it isn't copied here: the copy is serialized as a
+        // table of its own.
+        let table_size = v.table_size();
+        let num_links = v.real_links.len() + v.virtual_links.len();
+        let copy_size =
+            table_size.saturating_add(num_links.saturating_mul(std::mem::size_of::<Link>()));
+        self.duplicated_bytes = self.duplicated_bytes.saturating_add(copy_size);
+        if self.duplicated_bytes > MAX_DUPLICATED_BYTES {
+            return Err(RepackError::ErrorMaxOperationsExceeded);
+        }
+
         let clone_idx = to_obj_idx(self.vertices.len());
         self.positions_invalid = true;
         self.distance_invalid = true;
@@ -1552,11 +1616,7 @@ impl Graph {
         self.reserve_vertex();
         self.ordering.push(clone_idx);
 
-        let v = self
-            .vertex(obj_idx)
-            .ok_or(RepackError::GraphErrorInvalidObjIndex)?;
-
-        let table_size = v.table_size();
+        let v = &self.vertices[obj_idx as usize];
         let mut new_v = Vertex::duplicate(v);
         if copy_data && table_size > 0 {
             new_v.head = self.data.len();
@@ -1926,53 +1986,15 @@ impl Graph {
         Ok(())
     }
 
-    // Moves the outgoing links of old parent at positions old_offset_start + i * link_width,
-    // for i in 0..num_child, to new_offset_start + i * link_width in the new parent.
-    fn move_children(
+    // Moves each outgoing link of old parent whose position `target` maps to
+    // `Some((new_parent_idx, new_pos))` to that parent at `new_pos`, as a `link_width` bytes wide
+    // link, in a single pass over the old parent's links. Links moved to each new parent are added
+    // in ascending order of `new_pos`.
+    fn distribute_children(
         &mut self,
         old_parent_idx: ObjIdx,
-        old_offset_start: u32,
-        new_parent_idx: ObjIdx,
-        new_offset_start: u32,
-        num_child: u32,
         link_width: usize,
-    ) -> Result<(), RepackError> {
-        let width = link_width as u32;
-        self.move_children_mapped(old_parent_idx, new_parent_idx, link_width, |pos| {
-            let offset = pos.checked_sub(old_offset_start)?;
-            let (i, rem) = (offset / width, offset % width);
-            (rem == 0 && i < num_child).then(|| new_offset_start + offset)
-        })
-    }
-
-    // Moves the outgoing links of old parent with a position in old_positions to the new parent,
-    // keeping their distance from the start of the range: a link at old_positions.start moves to
-    // new_offset_start.
-    fn move_children_in_range(
-        &mut self,
-        old_parent_idx: ObjIdx,
-        old_positions: Range<u32>,
-        new_parent_idx: ObjIdx,
-        new_offset_start: u32,
-        link_width: usize,
-    ) -> Result<(), RepackError> {
-        self.move_children_mapped(old_parent_idx, new_parent_idx, link_width, |pos| {
-            old_positions
-                .contains(&pos)
-                .then(|| pos - old_positions.start + new_offset_start)
-        })
-    }
-
-    // Moves each outgoing link of old parent whose position new_position maps to a new position
-    // to that position in the new parent, as a link_width bytes wide link. The moved links are
-    // added in order of their new positions. This takes a single pass over the old parent's links
-    // rather than looking each one up.
-    fn move_children_mapped(
-        &mut self,
-        old_parent_idx: ObjIdx,
-        new_parent_idx: ObjIdx,
-        link_width: usize,
-        new_position: impl FnMut(u32) -> Option<u32>,
+        target: impl FnMut(u32) -> Option<(ObjIdx, u32)>,
     ) -> Result<(), RepackError> {
         self.distance_invalid = true;
         self.positions_invalid = true;
@@ -1983,9 +2005,9 @@ impl Graph {
             .get_mut(old_parent_idx as usize)
             .ok_or(RepackError::GraphErrorInvalidObjIndex)?
             .real_links
-            .take_mapped(new_position);
+            .take_mapped(target);
 
-        for (new_pos, link) in moved {
+        for ((new_parent_idx, new_pos), link) in moved {
             let child_idx = link.obj_idx();
             self.vertices
                 .get_mut(new_parent_idx as usize)
@@ -2101,7 +2123,7 @@ fn traverse_directed_bfs<VisitEdgeFunc>(
     mut visit_edge: VisitEdgeFunc,
 ) -> Result<(), RepackError>
 where
-    VisitEdgeFunc: FnMut(Option<ObjIdx>, Option<&Link>, ObjIdx, usize) -> bool,
+    VisitEdgeFunc: FnMut(Option<ObjIdx>, Option<&Link>, ObjIdx, usize) -> Result<bool, RepackError>,
 {
     let num_v = vertices.len();
     if num_v == 0 {
@@ -2111,7 +2133,7 @@ where
         return Err(RepackError::GraphErrorInvalidObjIndex);
     }
 
-    if !visit_edge(None, None, start_idx, 0) {
+    if !visit_edge(None, None, start_idx, 0)? {
         return Ok(());
     }
 
@@ -2130,7 +2152,7 @@ where
             let v = &vertices[node_idx as usize];
             for l in v.all_links() {
                 let child_idx = l.obj_idx();
-                if !visit_edge(Some(node_idx), Some(l), child_idx, depth + 1) {
+                if !visit_edge(Some(node_idx), Some(l), child_idx, depth + 1)? {
                     continue;
                 }
                 if tail >= num_v {
@@ -2828,9 +2850,14 @@ pub(crate) mod test {
 
         let mut roots = IntSet::empty();
         let mut queue = Vec::new();
-        graph
-            .find_32bit_roots(graph.root_idx(), &mut roots, &mut queue)
-            .unwrap();
+        Graph::find_32bit_roots(
+            &graph.vertices,
+            graph.root_idx(),
+            &mut roots,
+            &mut queue,
+            &mut 0,
+        )
+        .unwrap();
         assert!(roots.contains(leaf1 as u32));
         assert!(roots.contains(leaf2 as u32));
         assert!(!roots.contains(mid));
@@ -2863,9 +2890,14 @@ pub(crate) mod test {
 
         let mut roots2 = IntSet::empty();
         let mut queue = Vec::new();
-        graph2
-            .find_32bit_roots(graph2.root_idx(), &mut roots2, &mut queue)
-            .unwrap();
+        Graph::find_32bit_roots(
+            &graph2.vertices,
+            graph2.root_idx(),
+            &mut roots2,
+            &mut queue,
+            &mut 0,
+        )
+        .unwrap();
         assert_eq!(roots2.len(), 1);
         assert!(roots2.contains(a));
         assert!(!roots2.contains(b as u32));
@@ -2956,6 +2988,63 @@ pub(crate) mod test {
             graph.sort_shortest_distance(),
             Err(RepackError::ErrorMaxOperationsExceeded)
         ));
+
+        // Sorting links are charged over the life of the graph too.
+        graph.sorted_vertices = 0;
+        let num_links = 2;
+        graph.sorted_links = MAX_SORTED_LINKS - num_links;
+        graph.sort_shortest_distance().unwrap();
+        assert_eq!(graph.sorted_links, MAX_SORTED_LINKS);
+        assert!(matches!(
+            graph.sort_shortest_distance(),
+            Err(RepackError::ErrorMaxOperationsExceeded)
+        ));
+    }
+
+    #[test]
+    fn duplicated_bytes_are_limited_over_the_life_of_a_graph() {
+        let mut s = Serializer::new(1024).unwrap();
+        s.start_serialize().unwrap();
+        let leaf = add_object(&mut s, b"leaf", 4, false);
+        start_object(&mut s, b"shared", 6);
+        add_offset(&mut s, leaf);
+        let shared = s.pop_pack(false).unwrap();
+        let mut parents = [0; 3];
+        for (i, p) in parents.iter_mut().enumerate() {
+            start_object(&mut s, &[b'p', b'0' + i as u8], 2);
+            add_offset(&mut s, shared);
+            *p = s.pop_pack(false).unwrap();
+        }
+        s.push().unwrap();
+        for p in parents {
+            add_offset(&mut s, p);
+        }
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+        let mut graph = Graph::from_serializer(s).unwrap();
+        graph.sort_shortest_distance().unwrap();
+
+        // A copy is charged for its table data and its links, whether or not the data is
+        // copied right away.
+        let copy_size = 8 + std::mem::size_of::<Link>();
+        graph.duplicate_vertex(shared, false).unwrap();
+        assert_eq!(graph.duplicated_bytes, copy_size);
+
+        // The subtable splitters unshare children one parent at a time; the budget runs out
+        // exactly at the limit and nothing is copied beyond it.
+        graph.duplicated_bytes = MAX_DUPLICATED_BYTES - copy_size;
+        let copy = graph.unshared_child(parents[0], shared, 2).unwrap();
+        assert_ne!(copy, shared);
+        assert_eq!(graph.duplicated_bytes, MAX_DUPLICATED_BYTES);
+        let count = graph.vertices.len();
+        let data_len = graph.data.len();
+        assert!(matches!(
+            graph.unshared_child(parents[1], shared, 2),
+            Err(RepackError::ErrorMaxOperationsExceeded)
+        ));
+        assert_eq!(graph.vertices.len(), count);
+        assert_eq!(graph.ordering.len(), count);
+        assert_eq!(graph.data.len(), data_len);
     }
 
     // A parent with 16, 24 and 32 bit links into two space roots, one of which also has a 16
@@ -3045,6 +3134,141 @@ pub(crate) mod test {
         assert!(!spaces.contains(0));
     }
 
+    // A child with many links below it, as a LigatureSet whose Ligatures have virtual links to
+    // distinct Coverages. `tops` objects link to the child with 24 bit links, directly or through
+    // an intermediate vertex of their own each.
+    fn graph_with_shared_nested_child(
+        tops: usize,
+        num_links: usize,
+        direct: bool,
+    ) -> (Graph, ObjIdx) {
+        let mut s = Serializer::new(tops * 32 + 1024).unwrap();
+        s.start_serialize().unwrap();
+        let leaf = add_object(&mut s, b"leaf", 4, false);
+        start_object(&mut s, b"set ", 4);
+        add_offset(&mut s, leaf);
+        for _ in 0..num_links {
+            add_virtual_offset(&mut s, leaf);
+        }
+        let shared = s.pop_pack(false).unwrap();
+        let tops: Vec<_> = (0..tops)
+            .map(|i| {
+                let mut child = shared;
+                if !direct {
+                    start_object(&mut s, &(i as u32).to_be_bytes(), 4);
+                    add_offset(&mut s, shared);
+                    child = s.pop_pack(false).unwrap();
+                }
+                start_object(&mut s, &(i as u32).to_be_bytes(), 4);
+                add_24_offset(&mut s, child);
+                s.pop_pack(false).unwrap()
+            })
+            .collect();
+        s.push().unwrap();
+        for top in &tops {
+            add_offset(&mut s, *top);
+        }
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+        assert!(!s.in_error());
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        graph.sort_shortest_distance().unwrap();
+        (graph, shared)
+    }
+
+    // Searching the shared child again for every one of the 1000 links to it would walk more
+    // links than MAX_ROOT_SEARCH_LINKS.
+    #[test]
+    fn space_roots_search_a_shared_child_once() {
+        let (mut graph, shared) = graph_with_shared_nested_child(1000, 30_000, true);
+        let (roots, _) = graph.find_space_roots().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert!(roots.contains(shared));
+        assert!(graph.assign_spaces().unwrap());
+        assert_eq!(graph.num_roots_for_space.len(), 2);
+    }
+
+    // Distinct children of 24-bit links that share a large subgraph are bounded by
+    // MAX_ROOT_SEARCH_LINKS.
+    #[test]
+    fn space_root_search_work_is_limited() {
+        let (mut graph, _) = graph_with_shared_nested_child(10, 5_000, false);
+        assert_eq!(graph.find_space_roots().unwrap().0.len(), 10);
+        assert!(graph.assign_spaces().unwrap());
+
+        let (mut graph, _) = graph_with_shared_nested_child(20, 5_000, false);
+        graph.root_search_links = MAX_ROOT_SEARCH_LINKS - 50_000;
+        assert!(matches!(
+            graph.assign_spaces(),
+            Err(RepackError::ErrorMaxOperationsExceeded)
+        ));
+        assert_eq!(graph.root_search_links, MAX_ROOT_SEARCH_LINKS);
+    }
+
+    // Repeated find_subgraph_size() walks over shared subgraphs are bounded by MAX_SIZED_LINKS,
+    // and hitting the budget aborts BFS immediately without draining remaining queued links.
+    #[test]
+    fn find_subgraph_size_work_is_limited() {
+        let (mut graph, shared) = graph_with_shared_nested_child(2, 5_000, false);
+        let mut visited = IntSet::empty();
+        let mut queue = Vec::new();
+        let sz = graph
+            .find_subgraph_size(shared, &mut visited, &mut queue, u16::MAX)
+            .unwrap();
+        assert_eq!(sz, 10);
+        let walked_once = graph.sized_links;
+        assert!(walked_once > 5_000);
+
+        graph.sized_links = MAX_SIZED_LINKS - walked_once;
+        visited.clear();
+        assert_eq!(
+            graph
+                .find_subgraph_size(shared, &mut visited, &mut queue, u16::MAX)
+                .unwrap(),
+            10
+        );
+        assert_eq!(graph.sized_links, MAX_SIZED_LINKS);
+
+        visited.clear();
+        assert!(matches!(
+            graph.find_subgraph_size(shared, &mut visited, &mut queue, u16::MAX),
+            Err(RepackError::ErrorMaxOperationsExceeded)
+        ));
+        assert_eq!(graph.sized_links, MAX_SIZED_LINKS);
+
+        // Two-level fanout: root queues 10 children that each have 5,000 links.
+        // Budget runs out right after queueing the children; BFS must abort immediately
+        // instead of draining all 50,000 child links.
+        let mut s = Serializer::new(4096).unwrap();
+        s.start_serialize().unwrap();
+        let leaf = add_object(&mut s, b"leaf", 4, false);
+        let children: Vec<_> = (0..10_u32)
+            .map(|i| {
+                start_object(&mut s, &i.to_be_bytes(), 4);
+                add_offset(&mut s, leaf);
+                for _ in 0..5_000 {
+                    add_virtual_offset(&mut s, leaf);
+                }
+                s.pop_pack(false).unwrap()
+            })
+            .collect();
+        s.push().unwrap();
+        for c in &children {
+            add_offset(&mut s, *c);
+        }
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+        let mut fanout = Graph::from_serializer(s).unwrap();
+        fanout.sized_links = MAX_SIZED_LINKS - 11;
+        visited.clear();
+        assert!(matches!(
+            fanout.find_subgraph_size(fanout.root_idx(), &mut visited, &mut queue, u16::MAX),
+            Err(RepackError::ErrorMaxOperationsExceeded)
+        ));
+        assert_eq!(fanout.sized_links, MAX_SIZED_LINKS);
+    }
+
     #[test]
     fn link_positions_are_checked_in_any_order() {
         use LinkWidth::{Four, Two};
@@ -3098,7 +3322,11 @@ pub(crate) mod test {
         // Moving the second half of the links in one pass keeps the remaining ones sorted, and
         // adds the moved ones to the new parent in order, at the same distance from its start.
         graph
-            .move_children_in_range(parent, count..count * 2, new_parent, 0, 2)
+            .distribute_children(parent, 2, |pos| {
+                (count..count * 2)
+                    .contains(&pos)
+                    .then(|| (new_parent, pos - count))
+            })
             .unwrap();
         for v in [parent, new_parent] {
             let links = &graph.vertices[v as usize].real_links;
@@ -3121,6 +3349,73 @@ pub(crate) mod test {
                 child.incoming_edges_from_parent(new_parent),
                 new_parent_links
             );
+        }
+    }
+
+    #[test]
+    fn distribute_children_splits_links_across_many_parents_in_one_pass() {
+        let count = 2000_u32;
+        let num_targets = 200_u32;
+        let parent = count;
+        let first_target = count + 1;
+        let new_link = |i: u32| Link::new(LinkWidth::Two, i, i * 2);
+
+        let mut graph = Graph::default();
+        graph
+            .vertices
+            .resize_with((first_target + num_targets) as usize, Vertex::default);
+        graph.vertices[parent as usize].real_links =
+            RealLinks::Sorted((0..count).map(new_link).collect());
+        for i in 0..count {
+            graph.vertices[i as usize].add_parent(parent, false);
+        }
+
+        // Keep the first 100 links in `parent` and distribute the rest across `num_targets`
+        // parents in reverse position order within each bucket to verify sorting.
+        let kept = 100_u32;
+        graph
+            .distribute_children(parent, 2, |pos| {
+                let idx = pos / 2;
+                if idx < kept {
+                    return None;
+                }
+                let rem = idx - kept;
+                let bucket = rem % num_targets;
+                let slot = (count - 1 - idx) / num_targets;
+                Some((first_target + bucket, slot * 2))
+            })
+            .unwrap();
+
+        assert!(matches!(
+            graph.vertices[parent as usize].real_links,
+            RealLinks::Sorted(_)
+        ));
+        assert_eq!(
+            graph.vertices[parent as usize].real_links.len(),
+            kept as usize
+        );
+        for b in 0..num_targets {
+            let target = first_target + b;
+            assert!(matches!(
+                graph.vertices[target as usize].real_links,
+                RealLinks::Sorted(_)
+            ));
+        }
+        for i in 0..count {
+            if i < kept {
+                assert_eq!(graph.index_for_position(parent, i * 2), Some(i));
+                let child = &graph.vertices[i as usize];
+                assert_eq!(child.incoming_edges_from_parent(parent), 1);
+            } else {
+                let rem = i - kept;
+                let target = first_target + (rem % num_targets);
+                let slot = (count - 1 - i) / num_targets;
+                assert_eq!(graph.index_for_position(parent, i * 2), None);
+                assert_eq!(graph.index_for_position(target, slot * 2), Some(i));
+                let child = &graph.vertices[i as usize];
+                assert_eq!(child.incoming_edges_from_parent(parent), 0);
+                assert_eq!(child.incoming_edges_from_parent(target), 1);
+            }
         }
     }
 }

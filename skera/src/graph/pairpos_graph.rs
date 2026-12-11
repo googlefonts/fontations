@@ -51,7 +51,7 @@ fn split_format1(graph: &mut Graph, table_idx: ObjIdx) -> Result<Vec<ObjIdx>, Re
         return Ok(Vec::new());
     }
 
-    let mut new_table_indices = Vec::new();
+    let mut new_table_indices = Vec::with_capacity(split_points.len());
     for i in 0..split_points.len() {
         let start = split_points[i];
         let end = if i + 1 < split_points.len() {
@@ -62,6 +62,20 @@ fn split_format1(graph: &mut Graph, table_idx: ObjIdx) -> Result<Vec<ObjIdx>, Re
         let new_idx = clone_range_format1(graph, table_idx, start, end, &all_glyphs)?;
         new_table_indices.push(new_idx);
     }
+
+    // Move PairSet links to all new subtables in one pass over the original table's links.
+    let pair_sets_start = PairPosFormat1::PAIR_SET_OFFSETS_START;
+    let width = Offset16::RAW_BYTE_LEN as u32;
+    graph.distribute_children(table_idx, Offset16::RAW_BYTE_LEN, |pos| {
+        let offset = pos.checked_sub(pair_sets_start)?;
+        let idx = (offset / width) as usize;
+        if idx < split_points[0] || idx >= num_pair_sets {
+            return None;
+        }
+        let split_idx = split_points.partition_point(|&p| p <= idx) - 1;
+        let new_pos = pair_sets_start + offset - split_points[split_idx] as u32 * width;
+        Some((new_table_indices[split_idx], new_pos))
+    })?;
 
     shrink_format1(graph, table_idx, coverage_idx, &all_glyphs, split_points[0])?;
 
@@ -101,17 +115,6 @@ fn clone_range_format1(
     new_table.set_value_format1(v_fmt1);
     new_table.set_value_format2(v_fmt2);
     new_table.set_pair_set_count(new_pair_set_count as u16);
-
-    // Move pair sets
-    let old_start = PairPosFormat1::PAIR_SET_OFFSETS_START + start as u32 * 2;
-    let old_end = PairPosFormat1::PAIR_SET_OFFSETS_START + end as u32 * 2;
-    graph.move_children_in_range(
-        table_idx,
-        old_start..old_end,
-        new_table_idx,
-        PairPosFormat1::PAIR_SET_OFFSETS_START,
-        2,
-    )?;
 
     Ok(new_table_idx)
 }
@@ -157,10 +160,15 @@ fn compute_format1_split_points(
 
         if accumulated + partial_coverage_size.min(coverage_table_size) > u16::MAX as usize {
             out.push(i);
-            // Reset for the next subtable
+            // Reset for the next subtable. Node sharing isn't allowed between splits, so this
+            // PairSet, which is the first one in the next subtable, has to be counted again in
+            // full: otherwise what it shares with the previous subtable would be missing, and
+            // what it shares with the following PairSets would be counted twice.
+            visited.clear();
+            let pairset_size =
+                graph.find_subgraph_size(pairset_idx, &mut visited, &mut queue, u16::MAX)?;
             accumulated = PairPosFormat1::MIN_SIZE + Offset16::RAW_BYTE_LEN + pairset_size;
             partial_coverage_size = 4 + Offset16::RAW_BYTE_LEN;
-            visited.clear();
         }
     }
 
@@ -269,16 +277,48 @@ fn split_format2(graph: &mut Graph, table_idx: ObjIdx) -> Result<Vec<ObjIdx>, Re
         return Ok(Vec::new());
     }
 
-    let mut new_table_indices = Vec::new();
-    for i in 0..split_points.len() {
+    // Group the glyphs by the new subtable their class moves to in a single pass, rather than
+    // filtering the whole list once per split point. Each group keeps the Coverage order.
+    let mut split_glyph_classes = vec![Vec::new(); split_points.len()];
+    for &(g, class) in &table_info.glyph_classes {
+        // Classes before the first split point stay in the original subtable.
+        if class < split_points[0] || class >= table_info.class1_count {
+            continue;
+        }
+        let i = split_points.partition_point(|&p| p <= class) - 1;
+        split_glyph_classes[i].push((g, class));
+    }
+
+    let mut new_table_indices = Vec::with_capacity(split_points.len());
+    for (i, glyph_classes) in split_glyph_classes.iter().enumerate() {
         let start = split_points[i];
         let end = if i + 1 < split_points.len() {
             split_points[i + 1]
         } else {
             table_info.class1_count
         };
-        let new_idx = clone_range_format2(graph, start, end, &table_info)?;
+        let new_idx = clone_range_format2(graph, start, end, glyph_classes, &table_info)?;
         new_table_indices.push(new_idx);
+    }
+
+    // Move device table links to all new subtables in one pass over the original table's links.
+    let has_device_tables = !table_info.format1_device_indices.is_empty()
+        || !table_info.format2_device_indices.is_empty();
+    if has_device_tables && table_info.class1_record_size > 0 {
+        let header_size = table_info.layout.header_size;
+        let class1_record_size = table_info.class1_record_size;
+        let _ = u32::try_from(header_size + table_info.class1_count as usize * class1_record_size)
+            .map_err(|_| RepackError::ErrorSplitSubtable)?;
+        graph.distribute_children(table_idx, Offset16::RAW_BYTE_LEN, |pos| {
+            let offset = pos.checked_sub(header_size as u32)? as usize;
+            let class1 = offset / class1_record_size;
+            if class1 < split_points[0] as usize || class1 >= table_info.class1_count as usize {
+                return None;
+            }
+            let split_idx = split_points.partition_point(|&p| (p as usize) <= class1) - 1;
+            let new_pos = pos - (split_points[split_idx] as usize * class1_record_size) as u32;
+            Some((new_table_indices[split_idx], new_pos))
+        })?;
     }
 
     shrink_format2(graph, &table_info, split_points[0])?;
@@ -353,13 +393,8 @@ fn compute_format2_split_points(
     let class_def_2_size = class_def2_table_v.table_size();
 
     let mut estimator = ClassDefSizeEstimator::new(&table_info.glyph_classes);
-    let (format1_device_indices, format2_device_indices) = (
-        &table_info.format1_device_indices,
-        &table_info.format2_device_indices,
-    );
-
-    let has_device_tables =
-        !format1_device_indices.is_empty() || !format2_device_indices.is_empty();
+    let has_device_tables = !table_info.format1_device_indices.is_empty()
+        || !table_info.format2_device_indices.is_empty();
     if table_info.layout.format == 4 && !has_device_tables {
         return Ok(Vec::new());
     }
@@ -368,7 +403,6 @@ fn compute_format2_split_points(
     let mut split_points = Vec::new();
     let mut visited = IntSet::empty();
 
-    let class2_count = table_info.class2_count as u32;
     let mut queue = vec![0; graph.vertices.len()];
     for i in 0..table_info.class1_count {
         let mut accumulated_delta = table_info.class1_record_size;
@@ -376,29 +410,8 @@ fn compute_format2_split_points(
         let coverage_size = estimator.coverage_size();
 
         if has_device_tables {
-            for j in 0..class2_count {
-                let value1_index = table_info.total_value_len * (class2_count * i as u32 + j);
-                let value2_index = value1_index + table_info.v1_len;
-
-                accumulated_delta += size_of_value_record_children(
-                    graph,
-                    table_info.table_idx,
-                    format1_device_indices,
-                    table_info.layout.header_size,
-                    value1_index,
-                    &mut visited,
-                    &mut queue,
-                )?;
-                accumulated_delta += size_of_value_record_children(
-                    graph,
-                    table_info.table_idx,
-                    format2_device_indices,
-                    table_info.layout.header_size,
-                    value2_index,
-                    &mut visited,
-                    &mut queue,
-                )?;
-            }
+            accumulated_delta +=
+                size_of_class1_children(graph, table_info, i, &mut visited, &mut queue)?;
         }
 
         accumulated += accumulated_delta;
@@ -416,20 +429,30 @@ fn compute_format2_split_points(
                 return Err(RepackError::ErrorSplitSubtable);
             }
             split_points.push(i);
-            accumulated = table_info.layout.header_size + accumulated_delta;
+            // Node sharing isn't allowed between splits, so class i, which is the first one
+            // in the next subtable, has to be counted again in full: otherwise what it shares
+            // with the previous subtable would be missing, and what it shares with the
+            // following classes would be counted twice.
+            visited.clear();
+            accumulated = table_info.layout.header_size + table_info.class1_record_size;
+            if has_device_tables {
+                accumulated +=
+                    size_of_class1_children(graph, table_info, i, &mut visited, &mut queue)?;
+            }
             estimator.reset();
             estimator.add_class_def_size(i);
-            visited.clear();
         }
     }
 
     Ok(split_points)
 }
 
+// glyph_classes holds the glyphs of classes [start, end) with their classes, in Coverage order.
 fn clone_range_format2(
     graph: &mut Graph,
     start: u16,
     end: u16,
+    glyph_classes: &[(GlyphId, u16)],
     table_info: &Format2TableInfo,
 ) -> Result<ObjIdx, RepackError> {
     let num_new_class1 = end - start;
@@ -446,15 +469,11 @@ fn clone_range_format2(
 
     clone_class_records(graph, start, end, table_info, new_table_idx)?;
     // new coverage glyphs and classes
-    let cap = table_info.glyph_classes.len();
+    let cap = glyph_classes.len();
     let mut new_cov_glyphs = Vec::with_capacity(cap);
     let mut gid_and_new_classes = Vec::with_capacity(cap);
 
-    for &(g, class) in table_info
-        .glyph_classes
-        .iter()
-        .filter(|(_, c)| *c >= start && *c < end)
-    {
+    for &(g, class) in glyph_classes {
         new_cov_glyphs.push(g);
         gid_and_new_classes.push((g.to_u32(), u32::from(class - start)));
     }
@@ -702,6 +721,43 @@ fn get_device_table_indices(val: u16) -> Vec<u8> {
     indices
 }
 
+// Size of the device tables of all the value records of a class1 record that are not in
+// visited yet.
+fn size_of_class1_children(
+    graph: &mut Graph,
+    table_info: &Format2TableInfo,
+    class1: u16,
+    visited: &mut IntSet<u32>,
+    queue: &mut Vec<ObjIdx>,
+) -> Result<usize, RepackError> {
+    let class2_count = table_info.class2_count as u32;
+    let mut size = 0;
+    for j in 0..class2_count {
+        let value1_index = table_info.total_value_len * (class2_count * class1 as u32 + j);
+        let value2_index = value1_index + table_info.v1_len;
+
+        size += size_of_value_record_children(
+            graph,
+            table_info.table_idx,
+            &table_info.format1_device_indices,
+            table_info.layout.header_size,
+            value1_index,
+            visited,
+            queue,
+        )?;
+        size += size_of_value_record_children(
+            graph,
+            table_info.table_idx,
+            &table_info.format2_device_indices,
+            table_info.layout.header_size,
+            value2_index,
+            visited,
+            queue,
+        )?;
+    }
+    Ok(size)
+}
+
 fn size_of_value_record_children(
     graph: &mut Graph,
     table_idx: ObjIdx,
@@ -729,11 +785,6 @@ fn clone_class_records(
     table_info: &Format2TableInfo,
     new_table_idx: ObjIdx,
 ) -> Result<(), RepackError> {
-    let (table_idx, format1_device_indices, format2_device_indices) = (
-        table_info.table_idx,
-        &table_info.format1_device_indices,
-        &table_info.format2_device_indices,
-    );
     // Copy records
     let copy_size = (end - start) as usize * table_info.class1_record_size;
     let start_pos = graph
@@ -752,23 +803,7 @@ fn clone_class_records(
     graph
         .data
         .copy_within(start_pos..start_pos + copy_size, new_pos);
-
-    if format1_device_indices.is_empty() && format2_device_indices.is_empty() {
-        return Ok(());
-    }
-    // Handle device tables: the only links in the copied records are their Device offsets.
-    let header_size = table_info.layout.header_size;
-    let record_pos = |class1: u16| {
-        u32::try_from(header_size + class1 as usize * table_info.class1_record_size)
-            .map_err(|_| RepackError::ErrorSplitSubtable)
-    };
-    graph.move_children_in_range(
-        table_idx,
-        record_pos(start)?..record_pos(end)?,
-        new_table_idx,
-        record_pos(0)?,
-        Offset16::RAW_BYTE_LEN,
-    )
+    Ok(())
 }
 
 fn get_glyph_classes(
@@ -960,6 +995,7 @@ fn add_new_class_def(
 #[cfg(test)]
 pub(crate) mod test {
     use super::*;
+    use crate::graph::test::{add_object, add_offset};
 
     fn actual_class_def_size(glyph_and_classes: &[(u32, u32)]) -> usize {
         let mut s = Serializer::new(100).unwrap();
@@ -1269,5 +1305,222 @@ pub(crate) mod test {
             estimator.coverage_size(),
             ClassDefSizeEstimator::COVERAGE_MIN_SIZE + ClassDefSizeEstimator::BYTES_PER_GLYPH
         );
+    }
+
+    // Two objects that don't fit in one subtable together: one for the first PairSet/class and
+    // one that all the others share.
+    fn add_two_large_objects(s: &mut Serializer) -> (ObjIdx, ObjIdx) {
+        let bytes = [0_u8; 33000];
+        (
+            add_object(s, &bytes, bytes.len(), false),
+            add_object(s, &bytes, bytes.len(), false),
+        )
+    }
+
+    fn add_coverage(s: &mut Serializer, glyph_count: u16) -> ObjIdx {
+        let glyphs: Vec<_> = (0..glyph_count).map(GlyphId::from).collect();
+        s.push().unwrap();
+        CoverageTable::serialize(s, &glyphs).unwrap();
+        s.pop_pack(false).unwrap()
+    }
+
+    #[test]
+    fn test_format1_split_counts_shared_pair_set_once_per_subtable() {
+        let num_pair_sets = 50_u16;
+        let mut s = Serializer::new(100_000).unwrap();
+        s.start_serialize().unwrap();
+        let (first, shared) = add_two_large_objects(&mut s);
+        let coverage = add_coverage(&mut s, num_pair_sets);
+
+        s.push().unwrap();
+        s.embed(1_u16).unwrap();
+        add_offset(&mut s, coverage);
+        s.embed(0_u16).unwrap();
+        s.embed(0_u16).unwrap();
+        s.embed(num_pair_sets).unwrap();
+        add_offset(&mut s, first);
+        for _ in 1..num_pair_sets {
+            add_offset(&mut s, shared);
+        }
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        let table_idx = graph.root_idx();
+        let new_tables = split_pairpos(&mut graph, table_idx).unwrap();
+        // one split after the first PairSet, all the others share a PairSet and fit together.
+        assert_eq!(new_tables.len(), 1);
+        let new_table = PairPosFormat1::from_graph(&mut graph, new_tables[0]).unwrap();
+        assert_eq!(new_table.num_pair_sets(), num_pair_sets - 1);
+    }
+
+    #[test]
+    fn test_format2_split_counts_shared_device_once_per_subtable() {
+        let class1_count = 50_u16;
+        let mut s = Serializer::new(100_000).unwrap();
+        s.start_serialize().unwrap();
+        let (first, shared) = add_two_large_objects(&mut s);
+        let coverage = add_coverage(&mut s, class1_count);
+
+        let glyph_and_classes: Vec<_> = (0..u32::from(class1_count)).map(|i| (i, i)).collect();
+        s.push().unwrap();
+        ClassDef::serialize(&mut s, &glyph_and_classes).unwrap();
+        let class_def1 = s.pop_pack(false).unwrap();
+        // format 2, no ranges
+        let class_def2 = add_object(&mut s, &[0, 2, 0, 0], 4, false);
+
+        s.push().unwrap();
+        s.embed(2_u16).unwrap();
+        add_offset(&mut s, coverage);
+        s.embed(ValueFormat::X_PLACEMENT_DEVICE.bits()).unwrap();
+        s.embed(0_u16).unwrap();
+        add_offset(&mut s, class_def1);
+        add_offset(&mut s, class_def2);
+        s.embed(class1_count).unwrap();
+        s.embed(1_u16).unwrap();
+        add_offset(&mut s, first);
+        for _ in 1..class1_count {
+            add_offset(&mut s, shared);
+        }
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        let table_idx = graph.root_idx();
+        let new_tables = split_pairpos(&mut graph, table_idx).unwrap();
+        // one split after the first class, all the others share a device table and fit together.
+        assert_eq!(new_tables.len(), 1);
+        let layout = ClassPairLayout::for_format(2).unwrap();
+        let new_table = ClassPairPos::from_graph(&mut graph, new_tables[0], layout).unwrap();
+        assert_eq!(new_table.class1_count(), class1_count - 1);
+    }
+
+    #[test]
+    fn test_format2_split_recounts_device_shared_with_previous_subtable() {
+        let class1_count = 3_u16;
+        let mut s = Serializer::new(120_000).unwrap();
+        s.start_serialize().unwrap();
+        let a = add_object(&mut s, &[0_u8; 20_000], 20_000, false);
+        let shared = add_object(&mut s, &[0_u8; 25_000], 25_000, false);
+        let b = add_object(&mut s, &[0_u8; 25_000], 25_000, false);
+        let c = add_object(&mut s, &[0_u8; 25_000], 25_000, false);
+        let coverage = add_coverage(&mut s, class1_count);
+
+        let glyph_and_classes: Vec<_> = (0..u32::from(class1_count)).map(|i| (i, i)).collect();
+        s.push().unwrap();
+        ClassDef::serialize(&mut s, &glyph_and_classes).unwrap();
+        let class_def1 = s.pop_pack(false).unwrap();
+        let class_def2 = add_object(&mut s, &[0, 2, 0, 0], 4, false);
+
+        s.push().unwrap();
+        s.embed(2_u16).unwrap();
+        add_offset(&mut s, coverage);
+        s.embed(ValueFormat::X_PLACEMENT_DEVICE.bits()).unwrap();
+        s.embed(0_u16).unwrap();
+        add_offset(&mut s, class_def1);
+        add_offset(&mut s, class_def2);
+        s.embed(class1_count).unwrap();
+        s.embed(2_u16).unwrap();
+        // class 0: a + shared = 45 KB
+        add_offset(&mut s, a);
+        add_offset(&mut s, shared);
+        // class 1: shares `shared` with class 0 and adds `b` (total 70 KB -> split at 1).
+        // In the new subtable, class 1 owns both `shared` and `b` (50 KB).
+        add_offset(&mut s, shared);
+        add_offset(&mut s, b);
+        // class 2: adds `c` (25 KB), pushing the second subtable to 75 KB -> must split at 2.
+        add_offset(&mut s, c);
+        add_offset(&mut s, c);
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        let table_idx = graph.root_idx();
+        let new_tables = split_pairpos(&mut graph, table_idx).unwrap();
+        assert_eq!(new_tables.len(), 2);
+        let layout = ClassPairLayout::for_format(2).unwrap();
+        for new_idx in new_tables {
+            let new_table = ClassPairPos::from_graph(&mut graph, new_idx, layout).unwrap();
+            assert_eq!(new_table.class1_count(), 1);
+        }
+    }
+
+    #[test]
+    fn test_split_format2_glyph_classes() {
+        // glyph 4 has class 0 and glyph 9 has a class that's out of range.
+        let glyph_classes = [
+            (1, 2),
+            (2, 4),
+            (3, 3),
+            (5, 5),
+            (6, 1),
+            (7, 2),
+            (8, 4),
+            (9, 7),
+            (10, 3),
+        ];
+        let class1_count = 6_u16;
+
+        let mut s = Serializer::new(1024 * 1024).unwrap();
+        s.start_serialize().unwrap();
+        s.push().unwrap();
+        let glyphs: Vec<_> = (1..=10_u16).map(GlyphId::from).collect();
+        CoverageTable::serialize(&mut s, &glyphs).unwrap();
+        let coverage = s.pop_pack(false).unwrap();
+        s.push().unwrap();
+        ClassDef::serialize(&mut s, &glyph_classes).unwrap();
+        let class_def1 = s.pop_pack(false).unwrap();
+        s.push().unwrap();
+        ClassDef::serialize(&mut s, &[(20, 1)]).unwrap();
+        let class_def2 = s.pop_pack(false).unwrap();
+        // Each class1 record has its own Device table: two fit in one subtable, three don't.
+        let devices: Vec<_> = (0..class1_count)
+            .map(|i| {
+                let mut bytes = vec![0; 30000];
+                bytes[..2].copy_from_slice(&i.to_be_bytes());
+                add_object(&mut s, &bytes, bytes.len(), false)
+            })
+            .collect();
+        s.push().unwrap();
+        s.embed(2_u16).unwrap();
+        add_offset(&mut s, coverage);
+        s.embed(0x10_u16).unwrap(); // XPlaDevice
+        s.embed(0_u16).unwrap();
+        add_offset(&mut s, class_def1);
+        add_offset(&mut s, class_def2);
+        s.embed(class1_count).unwrap();
+        s.embed(1_u16).unwrap();
+        for &device in &devices {
+            add_offset(&mut s, device);
+        }
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        let table_idx = graph.root_idx();
+        let new_tables = split_pairpos(&mut graph, table_idx).unwrap();
+        assert_eq!(new_tables.len(), 2);
+
+        // Each subtable covers the glyphs of its classes, in glyph order.
+        let expected: [&[(u16, u16)]; 3] = [
+            &[(4, 0), (6, 1)],
+            &[(1, 0), (3, 1), (7, 0), (10, 1)],
+            &[(2, 0), (5, 1), (8, 0)],
+        ];
+        let layout = ClassPairLayout::for_format(2).unwrap();
+        for (idx, expected) in std::iter::once(table_idx).chain(new_tables).zip(expected) {
+            let table = ClassPairPos::from_graph(&mut graph, idx, layout).unwrap();
+            assert_eq!(table.class1_count(), 2);
+            let coverage_idx = graph.index_for_position(idx, 2).unwrap();
+            let class_def1_idx = graph
+                .index_for_position(idx, layout.class_def1_pos)
+                .unwrap();
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|&(g, class)| (GlyphId::from(g), class))
+                .collect();
+            let actual = get_glyph_classes(&graph, coverage_idx, class_def1_idx).unwrap();
+            assert_eq!(actual, expected);
+        }
     }
 }
