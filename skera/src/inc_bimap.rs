@@ -25,15 +25,11 @@ impl IncBiMap {
     /// Add a mapping from lhs to rhs with a unique value if lhs is unknown.
     /// Return the rhs value as the result.
     pub(crate) fn add(&mut self, lhs: u32) -> u32 {
-        match self.forw_map.get(&lhs) {
-            Some(&rhs) => rhs,
-            None => {
-                let rhs = self.back_map.len() as u32;
-                self.forw_map.insert(lhs, rhs);
-                self.back_map.push(lhs);
-                rhs
-            }
-        }
+        *self.forw_map.entry(lhs).or_insert_with(|| {
+            let rhs = self.back_map.len() as u32;
+            self.back_map.push(lhs);
+            rhs
+        })
     }
 
     pub(crate) fn get(&self, lhs: u32) -> Option<&u32> {
