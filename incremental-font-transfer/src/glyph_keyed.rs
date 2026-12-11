@@ -30,7 +30,7 @@ use read_fonts::{
 use shared_brotli_patch_decoder::SharedBrotliDecoder;
 use skera::serialize::{OffsetWhence, SerializeErrorFlags, Serializer};
 use skrifa::GlyphId;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::ops::{Range, RangeInclusive};
 
 use write_fonts::FontBuilder;
@@ -223,8 +223,7 @@ fn dedup_gid_replacement_data<'a>(
     // see: https://w3c.github.io/IFT/Overview.html#extend-font-subset) if two patches affect the same gid we can choose
     // one arbitrarily to remain applied. In this case we choose the first applied patch for each gid be the one that takes
     // priority.
-    let mut gids: IntSet<GlyphId> = IntSet::default();
-    let mut data_for_gid: HashMap<GlyphId, &'a [u8]> = HashMap::default();
+    let mut entries: Vec<(GlyphId, &'a [u8])> = Vec::new();
     for glyph_patch in glyph_patches {
         let Some((table_index, _)) = glyph_patch
             .tables()
@@ -238,18 +237,17 @@ fn dedup_gid_replacement_data<'a>(
         glyph_patch
             .glyph_data_for_table(table_index)
             .try_for_each(|result| {
-                let (gid, data) = result?;
-                data_for_gid.entry(gid).or_insert(data);
-                gids.insert(gid);
+                entries.push(result?);
                 Ok(())
             })?;
     }
 
-    let mut deduped: Vec<&'a [u8]> = Vec::with_capacity(data_for_gid.len());
-    gids.iter().for_each(|gid| {
-        // in the above loop for each gid in gids there is always an  entry in data_for_gid
-        deduped.push(data_for_gid.get(&gid).unwrap());
-    });
+    // Stable sort preserves first-patch priority for duplicate gids; dedup_by_key retains the first.
+    entries.sort_by_key(|(gid, _)| *gid);
+    entries.dedup_by_key(|(gid, _)| *gid);
+
+    let gids = IntSet::from_iter(entries.iter().map(|(gid, _)| *gid));
+    let deduped = entries.into_iter().map(|(_, data)| data).collect();
 
     Ok((gids, deduped))
 }
