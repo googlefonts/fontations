@@ -948,8 +948,25 @@ impl IntersectionInfo {
     }
 }
 
-/// Stores a set of features tags, can additionally represent all features.
-#[derive(Debug, Clone, PartialEq)]
+/// Stores a set of feature tags, can additionally represent all features.
+///
+/// Prefer using the methods and trait implementations on `FeatureSet` rather than constructing or
+/// pattern-matching the enum variants directly, as this type may become an opaque struct in a
+/// future release.
+///
+/// ```
+/// use font_types::Tag;
+/// use incremental_font_transfer::patchmap::FeatureSet;
+///
+/// let mut features = FeatureSet::empty();
+/// features.insert(Tag::new(b"liga"));
+/// features.extend([Tag::new(b"smcp"), Tag::new(b"kern")]);
+/// assert!(features.contains(Tag::new(b"liga")));
+///
+/// features.remove(Tag::new(b"smcp"));
+/// assert!(!features.contains(Tag::new(b"smcp")));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeatureSet {
     Set(BTreeSet<Tag>),
     All,
@@ -962,6 +979,16 @@ impl Default for FeatureSet {
 }
 
 impl FeatureSet {
+    /// Returns an empty feature set.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Returns a feature set containing all feature tags.
+    pub fn all() -> Self {
+        Self::All
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::All => usize::MAX,
@@ -969,9 +996,9 @@ impl FeatureSet {
         }
     }
 
-    /// Add tag to this feature set.
+    /// Add `tag` to this feature set.
     ///
-    /// Returns true if the tag was newly inserted.
+    /// Returns `true` if the tag was newly inserted.
     pub fn insert(&mut self, tag: Tag) -> bool {
         match self {
             FeatureSet::All => false,
@@ -979,9 +1006,10 @@ impl FeatureSet {
         }
     }
 
+    /// Adds all tags yielded by `tags` to this feature set.
     pub fn extend<It>(&mut self, tags: It)
     where
-        It: Iterator<Item = Tag>,
+        It: IntoIterator<Item = Tag>,
     {
         match self {
             FeatureSet::All => {}
@@ -989,6 +1017,89 @@ impl FeatureSet {
                 feature_set.extend(tags);
             }
         }
+    }
+
+    /// Remove `tag` from this feature set.
+    ///
+    /// Returns `true` if the tag was present and removed.
+    ///
+    /// Note: if this set represents all features ([`FeatureSet::is_all`] is `true`), individual
+    /// tags cannot be excluded and this has no effect (returning `false`). Call
+    /// [`FeatureSet::clear`] to clear the all-features state.
+    pub fn remove(&mut self, tag: Tag) -> bool {
+        match self {
+            Self::All => false,
+            Self::Set(feature_set) => feature_set.remove(&tag),
+        }
+    }
+
+    /// Remove all feature tags from this set, including clearing the all-features state.
+    pub fn clear(&mut self) {
+        match self {
+            Self::Set(set) => set.clear(),
+            Self::All => *self = Self::default(),
+        }
+    }
+
+    /// Adds all feature tags from `other` into `self`.
+    pub fn union(&mut self, other: &FeatureSet) {
+        match other {
+            Self::All => *self = Self::All,
+            Self::Set(set) => self.extend(set.iter().copied()),
+        }
+    }
+
+    /// Returns `true` if `tag` is included in this feature set.
+    pub fn contains(&self, tag: Tag) -> bool {
+        match self {
+            Self::All => true,
+            Self::Set(set) => set.contains(&tag),
+        }
+    }
+
+    /// Returns `true` if this set represents all feature tags.
+    pub fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    /// Returns `true` if this set contains no feature tags.
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Set(set) if set.is_empty())
+    }
+
+    /// Returns an iterator over the explicitly included feature tags, or `None` if this set
+    /// represents all feature tags.
+    pub fn iter(&self) -> Option<impl Iterator<Item = Tag> + '_> {
+        match self {
+            Self::All => None,
+            Self::Set(set) => Some(set.iter().copied()),
+        }
+    }
+
+    fn intersection(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::All, Self::All) => Self::All,
+            (Self::All, Self::Set(tags)) | (Self::Set(tags), Self::All) => Self::Set(tags.clone()),
+            (Self::Set(a), Self::Set(b)) => Self::Set(a.intersection(b).copied().collect()),
+        }
+    }
+}
+
+impl Extend<Tag> for FeatureSet {
+    fn extend<T: IntoIterator<Item = Tag>>(&mut self, iter: T) {
+        FeatureSet::extend(self, iter);
+    }
+}
+
+impl FromIterator<Tag> for FeatureSet {
+    fn from_iter<T: IntoIterator<Item = Tag>>(iter: T) -> Self {
+        Self::Set(iter.into_iter().collect())
+    }
+}
+
+impl<const N: usize> From<[Tag; N]> for FeatureSet {
+    fn from(tags: [Tag; N]) -> Self {
+        Self::from_iter(tags)
     }
 }
 
@@ -1038,7 +1149,7 @@ impl SubsetDefinition {
     pub fn codepoints(codepoints: IntSet<u32>) -> SubsetDefinition {
         SubsetDefinition {
             codepoints,
-            feature_tags: FeatureSet::Set(Default::default()),
+            feature_tags: Default::default(),
             design_space: Default::default(),
         }
     }
@@ -1047,18 +1158,14 @@ impl SubsetDefinition {
     pub fn all() -> SubsetDefinition {
         SubsetDefinition {
             codepoints: IntSet::all(),
-            feature_tags: FeatureSet::All,
+            feature_tags: FeatureSet::all(),
             design_space: DesignSpace::All,
         }
     }
 
     pub fn union(&mut self, other: &SubsetDefinition) {
         self.codepoints.union(&other.codepoints);
-
-        match &other.feature_tags {
-            FeatureSet::All => self.feature_tags = FeatureSet::All,
-            FeatureSet::Set(set) => self.feature_tags.extend(set.iter().copied()),
-        };
+        self.feature_tags.union(&other.feature_tags);
 
         match (&other.design_space, &mut self.design_space) {
             (_, DesignSpace::All) | (DesignSpace::All, _) => self.design_space = DesignSpace::All,
@@ -1071,25 +1178,14 @@ impl SubsetDefinition {
     }
 
     fn intersection(&self, other: &Self) -> Self {
-        let mut result: SubsetDefinition = self.clone();
+        let mut codepoints = self.codepoints.clone();
+        codepoints.intersect(&other.codepoints);
 
-        result.codepoints.intersect(&other.codepoints);
-
-        match (&self.feature_tags, &other.feature_tags) {
-            (FeatureSet::All, FeatureSet::Set(tags)) => {
-                result.feature_tags = FeatureSet::Set(tags.clone());
-            }
-            (FeatureSet::Set(a), FeatureSet::Set(b)) => {
-                result.feature_tags = FeatureSet::Set(a.intersection(b).copied().collect());
-            }
-            // In these cases result already has the correct intersection
-            (FeatureSet::All, FeatureSet::All) => {}
-            (FeatureSet::Set(_), FeatureSet::All) => {}
-        };
-
-        result.design_space = self.design_space_intersection(&other.design_space);
-
-        result
+        SubsetDefinition {
+            codepoints,
+            feature_tags: self.feature_tags.intersection(&other.feature_tags),
+            design_space: self.design_space_intersection(&other.design_space),
+        }
     }
 
     fn design_space_intersection(&self, other_design_space: &DesignSpace) -> DesignSpace {
@@ -1161,7 +1257,7 @@ impl Entry {
         }
 
         let features_intersects = match &self.subset_definition.feature_tags {
-            FeatureSet::All => subset_definition.feature_tags.len() > 0,
+            FeatureSet::All => !subset_definition.feature_tags.is_empty(),
             FeatureSet::Set(set) => match &subset_definition.feature_tags {
                 FeatureSet::All => true,
                 FeatureSet::Set(other) => {
@@ -1247,12 +1343,6 @@ mod tests {
     use read_fonts::types::Int24;
     use read_fonts::FontRef;
     use write_fonts::FontBuilder;
-
-    impl FeatureSet {
-        fn from<const N: usize>(tags: [Tag; N]) -> FeatureSet {
-            FeatureSet::Set(BTreeSet::<Tag>::from(tags))
-        }
-    }
 
     impl DesignSpace {
         fn from<const N: usize>(design_space: [(Tag, RangeSet<Fixed>); N]) -> DesignSpace {
@@ -2554,7 +2644,7 @@ mod tests {
         let bar = Tag::from_str("baar").unwrap();
         let baz = Tag::from_str("baaz").unwrap();
 
-        features.extend([foo, bar].into_iter());
+        features.extend([foo, bar]);
         features.insert(baz);
         features.insert(foo);
 
@@ -2562,11 +2652,58 @@ mod tests {
 
         let mut features: FeatureSet = FeatureSet::All;
 
-        features.extend([foo, bar].into_iter());
+        features.extend([foo, bar].iter().copied());
         features.insert(baz);
         features.insert(foo);
 
         assert_eq!(features, FeatureSet::All);
+    }
+
+    #[test]
+    fn feature_set_remove_on_all_is_noop() {
+        let liga = Tag::new(b"liga");
+        let mut features = FeatureSet::all();
+
+        assert!(!features.remove(liga));
+        assert!(features.is_all());
+        assert!(features.contains(liga));
+    }
+
+    #[test]
+    fn feature_set_clear_on_all_resets_to_empty() {
+        let mut features = FeatureSet::all();
+
+        features.clear();
+
+        assert!(!features.is_all());
+        assert!(features.is_empty());
+        assert!(!features.contains(Tag::new(b"liga")));
+    }
+
+    #[test]
+    fn feature_set_union_merges_two_sets() {
+        let liga = Tag::new(b"liga");
+        let smcp = Tag::new(b"smcp");
+        let kern = Tag::new(b"kern");
+        let mut features = FeatureSet::from([liga, smcp]);
+
+        features.union(&FeatureSet::from([kern, liga]));
+
+        assert_eq!(
+            features.iter().unwrap().collect::<Vec<_>>(),
+            vec![kern, liga, smcp]
+        );
+    }
+
+    #[test]
+    fn feature_set_union_with_all_becomes_all() {
+        let mut set = FeatureSet::from([Tag::new(b"liga")]);
+        set.union(&FeatureSet::all());
+        assert!(set.is_all());
+
+        let mut all = FeatureSet::all();
+        all.union(&FeatureSet::from([Tag::new(b"smcp")]));
+        assert!(all.is_all());
     }
 
     #[test]
