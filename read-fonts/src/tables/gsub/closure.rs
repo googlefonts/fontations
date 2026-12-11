@@ -50,7 +50,7 @@ mod ctx {
 
     use crate::{
         collections::{FastHashMap, IntSet},
-        tables::gsub::{SubstitutionLookup, SubstitutionLookupList},
+        tables::gsub::{SubstitutionLookup, SubstitutionLookupList, SubstitutionSubtables},
     };
 
     use super::GlyphClosure as _;
@@ -226,6 +226,21 @@ mod ctx {
             self.active_glyphs_stack.pop();
         }
 
+        /// Resolves `lookup`'s subtables, charging extension lookups for the
+        /// offset scan `SubstitutionLookup::subtables` performs. Returns `None`
+        /// once the budget is spent.
+        pub(super) fn lookup_subtables<'b>(
+            &mut self,
+            lookup: &SubstitutionLookup<'b>,
+        ) -> Result<Option<SubstitutionSubtables<'b>>, ReadError> {
+            if let SubstitutionLookup::Extension(ext) = lookup {
+                if !spend_budget(&mut self.budget, u64::from(ext.sub_table_count())) {
+                    return Ok(None);
+                }
+            }
+            lookup.subtables().map(Some)
+        }
+
         #[allow(clippy::too_many_arguments)]
         pub(super) fn recurse(
             &mut self,
@@ -250,7 +265,11 @@ mod ctx {
                 return Ok(());
             }
 
-            let subtables = lookup.subtables()?;
+            let Some(subtables) = self.lookup_subtables(lookup)? else {
+                self.nesting_level_left += 1;
+                self.pop_cur_done_glyphs();
+                return Ok(());
+            };
             if subtables.may_have_non_1to1()? {
                 seen_seq_indices.insert_range(seq_idx..=end_idx);
             }
@@ -621,7 +640,9 @@ impl GlyphClosure for SubstitutionLookup<'_> {
         if !ctx.should_visit_lookup(lookup_index) {
             return Ok(());
         }
-        let subtables = self.subtables()?;
+        let Some(subtables) = ctx.lookup_subtables(self)? else {
+            return Ok(());
+        };
         let outer = ctx.enter_lookup(lookup_index);
         let ret = subtables.closure_glyphs(ctx, lookup_list, lookup_index);
         ctx.leave_lookup(outer);
@@ -689,15 +710,18 @@ impl<'a, T: FontRead<'a, Args = ()> + GlyphClosure + 'a, Ext: ExtensionLookup<'a
         lookup_list: &SubstitutionLookupList,
         lookup_index: u16,
     ) -> Result<(), ReadError> {
-        for t in self.iter().filter_map(|table| match table {
-            Err(ReadError::NullOffset) => None,
-            other => Some(other),
-        }) {
+        for t in self.iter() {
             // Every visit of a subtable is charged, and the subtable charges
             // the records of its coverage table, which it walks at least once.
+            // A null subtable is charged before it is skipped: its offset was
+            // read, and so was the extension subtable if it is behind one.
             // ref: <https://github.com/harfbuzz/harfbuzz/blob/70df3ff27/src/hb-ot-layout-gsubgpos.hh#L73-L79>
             spend!(ctx, 1);
-            t?.closure_glyphs(ctx, lookup_list, lookup_index)?;
+            let t = match t {
+                Err(ReadError::NullOffset) => continue,
+                other => other,
+            }?;
+            t.closure_glyphs(ctx, lookup_list, lookup_index)?;
         }
         Ok(())
     }
@@ -2583,6 +2607,104 @@ mod tests {
             spent >= records as i64,
             "expected at least {records} ops charged, got {spent}"
         );
+    }
+
+    /// Null subtables and all-null extension lookups must be charged both when
+    /// visited directly and when reached recursively through a context lookup.
+    #[test]
+    fn closure_glyphs_charges_null_subtables() {
+        use crate::{limits::MAX_LAYOUT_CLOSURE_OPS, FontData, FontRead};
+
+        let count = 1000u16;
+        // Target lookup shapes:
+        // 1. Plain lookup (type 1) with `count` null subtable offsets.
+        let plain_nulls = BeBuffer::new()
+            .extend([1u16, 0, count])
+            .extend(std::iter::repeat_n(0u16, count as usize))
+            .to_vec();
+        // 2. Extension lookup (type 7) with `count` offsets to an
+        //    ExtensionSubstFormat1 whose extensionOffset is null.
+        let null_extensions = BeBuffer::new()
+            .extend([7u16, 0, count])
+            .extend(std::iter::repeat_n(6 + 2 * count, count as usize))
+            .extend([1u16, 1])
+            .push(0u32)
+            .to_vec();
+        // 3. Extension lookup (type 7) whose `count` subtable offsets are all
+        //    null (EmptyExtension path).
+        let all_null_extensions = BeBuffer::new()
+            .extend([7u16, 0, count])
+            .extend(std::iter::repeat_n(0u16, count as usize))
+            .to_vec();
+
+        // Lookup 0: SequenceContextFormat3 matching glyph 1 and recursing into lookup 1.
+        let context_lookup = BeBuffer::new()
+            .extend([5u16, 0, 1, 8])
+            // SequenceContextFormat3: 1 glyph, 1 record (seq=0, lookup=1), coverage at 12
+            .extend([3u16, 1, 1, 12, 0, 1])
+            // CoverageFormat1: glyph 1
+            .extend([1u16, 1, 1])
+            .to_vec();
+
+        for (label, target) in [
+            ("plain_nulls", &plain_nulls),
+            ("null_extensions", &null_extensions),
+            ("all_null_extensions", &all_null_extensions),
+        ] {
+            // LookupList with [context_lookup, target]
+            let off0 = 6u16;
+            let off1 = off0 + context_lookup.len() as u16;
+            let list_bytes = BeBuffer::new()
+                .extend([2u16, off0, off1])
+                .extend(context_lookup.iter().copied())
+                .extend(target.iter().copied())
+                .to_vec();
+            let list = SubstitutionLookupList::from(
+                crate::tables::layout::LookupList::read(FontData::new(&list_bytes)).unwrap(),
+            );
+
+            // Direct visit of target lookup (index 1)
+            let mut glyphs = IntSet::from([GlyphId::new(1)]);
+            let mut ctx = ClosureCtx::new(&mut glyphs, None, list_bytes.len());
+            list.lookups()
+                .get(1)
+                .unwrap()
+                .closure_glyphs(&mut ctx, &list, 1)
+                .unwrap();
+            let direct_cost = MAX_LAYOUT_CLOSURE_OPS - ctx.budget;
+            assert!(
+                direct_cost >= i64::from(count),
+                "{label}: expected direct cost >= {count}, got {direct_cost}"
+            );
+
+            // Recursive visit through context lookup (index 0 -> index 1)
+            let mut glyphs = IntSet::from([GlyphId::new(1)]);
+            let mut ctx = ClosureCtx::new(&mut glyphs, None, list_bytes.len());
+            list.lookups()
+                .get(0)
+                .unwrap()
+                .closure_glyphs(&mut ctx, &list, 0)
+                .unwrap();
+            let recursive_cost = MAX_LAYOUT_CLOSURE_OPS - ctx.budget;
+            assert!(
+                recursive_cost >= i64::from(count),
+                "{label}: expected recursive cost >= {count}, got {recursive_cost}"
+            );
+            assert!(ctx.active_glyphs_stack.is_empty());
+
+            // Exhausting budget during recursive visit marks budget exceeded
+            // and leaves the active-glyphs stack balanced.
+            let mut glyphs = IntSet::from([GlyphId::new(1)]);
+            let mut ctx = ClosureCtx::new(&mut glyphs, None, list_bytes.len());
+            ctx.budget = i64::from(count) - 1;
+            list.lookups()
+                .get(0)
+                .unwrap()
+                .closure_glyphs(&mut ctx, &list, 0)
+                .unwrap();
+            assert!(ctx.budget_exceeded(), "{label}: expected budget exceeded");
+            assert!(ctx.active_glyphs_stack.is_empty());
+        }
     }
 
     /// After a few classes, the glyphs of all classes are found in one pass,
