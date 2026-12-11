@@ -321,7 +321,7 @@ impl<'a> TableProvider<'a> for &'a Tables {
     fn loca(&self, is_long: impl Into<Option<bool>>) -> Result<tables::loca::Loca<'a>, ReadError> {
         let is_long = match is_long.into() {
             Some(val) => val,
-            None => self.head()?.index_to_loc_format() == 1,
+            None => self.head()?.index_to_loc_format() != 0,
         };
         self.load_table_with_args(self.loca_state(), is_long)
     }
@@ -343,7 +343,7 @@ impl<'a> TableProvider<'a> for &'a Tables {
             .ok_or(ReadError::TableIsMissing(Tag::new(b"LOCA")))?;
         let is_long = match is_long.into() {
             Some(val) => val,
-            None => self.head()?.index_to_loc_format() == 1,
+            None => self.head()?.index_to_loc_format() != 0,
         };
         self.load_table_with_args(Some(state), is_long)
     }
