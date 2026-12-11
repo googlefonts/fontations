@@ -467,7 +467,7 @@ impl<'a, 'b> EntryDecoder<'a, 'b> {
 
         // Design space
         if let Some(design_space_segments) = entry_data.design_space_segments() {
-            let mut ranges = HashMap::<Tag, RangeSet<Fixed>>::new();
+            let mut design_space = DesignSpace::empty();
 
             for dss in design_space_segments {
                 if dss.start() > dss.end() {
@@ -475,13 +475,10 @@ impl<'a, 'b> EntryDecoder<'a, 'b> {
                         "Design space segment start > end.",
                     ));
                 }
-                ranges
-                    .entry(dss.axis_tag())
-                    .or_default()
-                    .insert(dss.start()..=dss.end());
+                design_space.insert(dss.axis_tag(), dss.start()..=dss.end());
             }
 
-            entry.subset_definition.design_space = DesignSpace::Ranges(ranges);
+            entry.subset_definition.design_space = design_space;
         }
 
         // Entry ID
@@ -1481,12 +1478,6 @@ mod tests {
     use read_fonts::FontRef;
     use write_fonts::FontBuilder;
 
-    impl DesignSpace {
-        fn from<const N: usize>(design_space: [(Tag, RangeSet<Fixed>); N]) -> DesignSpace {
-            DesignSpace::Ranges(design_space.into_iter().collect())
-        }
-    }
-
     impl IntersectionInfo {
         pub(crate) fn new(codepoints: u64, features: usize, order: usize) -> Self {
             IntersectionInfo {
@@ -1579,7 +1570,7 @@ mod tests {
         test_design_space_intersection(
             font,
             codepoints,
-            FeatureSet::Set(BTreeSet::<Tag>::from(tags)),
+            FeatureSet::from(tags),
             Default::default(),
             expected_entries,
         )
@@ -1823,9 +1814,7 @@ mod tests {
             FeatureSet::from([Tag::new(b"rlig")]),
             DesignSpace::from([(
                 Tag::new(b"wdth"),
-                [Fixed::from_f64(0.7)..=Fixed::from_f64(0.8)]
-                    .into_iter()
-                    .collect(),
+                Fixed::from_f64(0.7)..=Fixed::from_f64(0.8),
             )]),
             [e2],
         );
@@ -1836,9 +1825,7 @@ mod tests {
             FeatureSet::from([Tag::new(b"smcp")]),
             DesignSpace::from([(
                 Tag::new(b"wdth"),
-                [Fixed::from_f64(0.7)..=Fixed::from_f64(0.8)]
-                    .into_iter()
-                    .collect(),
+                Fixed::from_f64(0.7)..=Fixed::from_f64(0.8),
             )]),
             [e1.clone()],
         );
@@ -1848,9 +1835,7 @@ mod tests {
             FeatureSet::from([Tag::new(b"smcp")]),
             DesignSpace::from([(
                 Tag::new(b"wdth"),
-                [Fixed::from_f64(0.2)..=Fixed::from_f64(0.3)]
-                    .into_iter()
-                    .collect(),
+                Fixed::from_f64(0.2)..=Fixed::from_f64(0.3),
             )]),
             [e3.clone()],
         );
@@ -1860,9 +1845,7 @@ mod tests {
             FeatureSet::from([Tag::new(b"smcp")]),
             DesignSpace::from([(
                 Tag::new(b"wdth"),
-                [Fixed::from_f64(0.2)..=Fixed::from_f64(0.3)]
-                    .into_iter()
-                    .collect(),
+                Fixed::from_f64(0.2)..=Fixed::from_f64(0.3),
             )]),
             [],
         );
@@ -1872,9 +1855,7 @@ mod tests {
             FeatureSet::from([Tag::new(b"smcp")]),
             DesignSpace::from([(
                 Tag::new(b"wdth"),
-                [Fixed::from_f64(1.2)..=Fixed::from_f64(1.3)]
-                    .into_iter()
-                    .collect(),
+                Fixed::from_f64(1.2)..=Fixed::from_f64(1.3),
             )]),
             [],
         );
@@ -1883,15 +1864,16 @@ mod tests {
             &font,
             [0x05],
             FeatureSet::from([Tag::new(b"smcp")]),
-            DesignSpace::from([(
-                Tag::new(b"wdth"),
-                [
+            DesignSpace::from([
+                (
+                    Tag::new(b"wdth"),
                     Fixed::from_f64(0.2)..=Fixed::from_f64(0.3),
+                ),
+                (
+                    Tag::new(b"wdth"),
                     Fixed::from_f64(0.7)..=Fixed::from_f64(0.8),
-                ]
-                .into_iter()
-                .collect(),
-            )]),
+                ),
+            ]),
             [e1.clone(), e3.clone()],
         );
         test_design_space_intersection(
@@ -1900,9 +1882,7 @@ mod tests {
             FeatureSet::from([Tag::new(b"smcp")]),
             DesignSpace::from([(
                 Tag::new(b"wdth"),
-                [Fixed::from_f64(2.2)..=Fixed::from_f64(2.3)]
-                    .into_iter()
-                    .collect(),
+                Fixed::from_f64(2.2)..=Fixed::from_f64(2.3),
             )]),
             [e3.clone()],
         );
@@ -1910,15 +1890,16 @@ mod tests {
             &font,
             [0x05],
             FeatureSet::from([Tag::new(b"smcp")]),
-            DesignSpace::from([(
-                Tag::new(b"wdth"),
-                [
+            DesignSpace::from([
+                (
+                    Tag::new(b"wdth"),
                     Fixed::from_f64(2.2)..=Fixed::from_f64(2.3),
+                ),
+                (
+                    Tag::new(b"wdth"),
                     Fixed::from_f64(1.2)..=Fixed::from_f64(1.3),
-                ]
-                .into_iter()
-                .collect(),
-            )]),
+                ),
+            ]),
             [e3],
         );
     }
@@ -1939,12 +1920,10 @@ mod tests {
         test_design_space_intersection(
             &font,
             [0x06],
-            FeatureSet::All,
+            FeatureSet::all(),
             DesignSpace::from([(
                 Tag::new(b"wdth"),
-                [Fixed::from_f64(0.7)..=Fixed::from_f64(2.2)]
-                    .into_iter()
-                    .collect(),
+                Fixed::from_f64(0.7)..=Fixed::from_f64(2.2),
             )]),
             [e1, e2, e3],
         );
@@ -1967,15 +1946,15 @@ mod tests {
             &font,
             [0x05],
             FeatureSet::from([Tag::new(b"smcp")]),
-            DesignSpace::All,
+            DesignSpace::all(),
             [e1.clone(), e3.clone()],
         );
 
         test_design_space_intersection(
             &font,
             [0x05],
-            FeatureSet::All,
-            DesignSpace::All,
+            FeatureSet::all(),
+            DesignSpace::all(),
             [e1, e2, e3],
         );
     }
@@ -2074,9 +2053,7 @@ mod tests {
                 FeatureSet::from([Tag::new(b"rlig"), Tag::new(b"liga"), Tag::new(b"smcp")]),
                 DesignSpace::from([(
                     Tag::new(b"wght"),
-                    [Fixed::from_i32(505)..=Fixed::from_i32(800)]
-                        .into_iter()
-                        .collect(),
+                    Fixed::from_i32(505)..=Fixed::from_i32(800),
                 )]),
             ))
             .unwrap();
@@ -2151,9 +2128,7 @@ mod tests {
             FeatureSet::from([Tag::new(b"rlig")]),
             DesignSpace::from([(
                 Tag::new(b"wght"),
-                [Fixed::from_i32(500)..=Fixed::from_i32(500)]
-                    .into_iter()
-                    .collect(),
+                Fixed::from_i32(500)..=Fixed::from_i32(500),
             )]),
             [e3.clone(), e6.clone(), e7.clone(), e8.clone()],
         );
@@ -2164,9 +2139,7 @@ mod tests {
             FeatureSet::from([Tag::new(b"rlig")]),
             DesignSpace::from([(
                 Tag::new(b"wght"),
-                [Fixed::from_i32(500)..=Fixed::from_i32(500)]
-                    .into_iter()
-                    .collect(),
+                Fixed::from_i32(500)..=Fixed::from_i32(500),
             )]),
             [e3, e5, e6, e7, e8],
         );
@@ -2196,15 +2169,13 @@ mod tests {
             &font,
             [0x05, 51],
             FeatureSet::from([Tag::new(b"liga"), Tag::new(b"rlig")]),
-            DesignSpace::from([(
-                Tag::new(b"wght"),
-                [
-                    Fixed::from_i32(75)..=Fixed::from_i32(75),
+            DesignSpace::from([
+                (Tag::new(b"wght"), Fixed::from_i32(75)..=Fixed::from_i32(75)),
+                (
+                    Tag::new(b"wght"),
                     Fixed::from_i32(500)..=Fixed::from_i32(500),
-                ]
-                .into_iter()
-                .collect(),
-            )]),
+                ),
+            ]),
             [e2, e3, e4, e5, e6, e7, e8],
         );
     }
@@ -2229,9 +2200,7 @@ mod tests {
                 FeatureSet::from([Tag::new(b"rlig"), Tag::new(b"liga")]),
                 DesignSpace::from([(
                     Tag::new(b"wght"),
-                    [Fixed::from_i32(75)..=Fixed::from_i32(300)]
-                        .into_iter()
-                        .collect(),
+                    Fixed::from_i32(75)..=Fixed::from_i32(300),
                 )]),
             ))
             .unwrap();
@@ -2668,18 +2637,15 @@ mod tests {
             DesignSpace::from([
                 (
                     Tag::new(b"aaaa"),
-                    [Fixed::from_i32(100)..=Fixed::from_i32(200)]
-                        .into_iter()
-                        .collect(),
+                    Fixed::from_i32(100)..=Fixed::from_i32(200),
                 ),
                 (
                     Tag::new(b"bbbb"),
-                    [
-                        Fixed::from_i32(300)..=Fixed::from_i32(600),
-                        Fixed::from_i32(700)..=Fixed::from_i32(900),
-                    ]
-                    .into_iter()
-                    .collect(),
+                    Fixed::from_i32(300)..=Fixed::from_i32(600),
+                ),
+                (
+                    Tag::new(b"bbbb"),
+                    Fixed::from_i32(700)..=Fixed::from_i32(900),
                 ),
             ]),
         );
@@ -2689,15 +2655,11 @@ mod tests {
             DesignSpace::from([
                 (
                     Tag::new(b"bbbb"),
-                    [Fixed::from_i32(100)..=Fixed::from_i32(200)]
-                        .into_iter()
-                        .collect(),
+                    Fixed::from_i32(100)..=Fixed::from_i32(200),
                 ),
                 (
                     Tag::new(b"cccc"),
-                    [Fixed::from_i32(300)..=Fixed::from_i32(600)]
-                        .into_iter()
-                        .collect(),
+                    Fixed::from_i32(300)..=Fixed::from_i32(600),
                 ),
             ]),
         );
@@ -2707,30 +2669,27 @@ mod tests {
             DesignSpace::from([
                 (
                     Tag::new(b"bbbb"),
-                    [Fixed::from_i32(500)..=Fixed::from_i32(800)]
-                        .into_iter()
-                        .collect(),
+                    Fixed::from_i32(500)..=Fixed::from_i32(800),
                 ),
                 (
                     Tag::new(b"cccc"),
-                    [Fixed::from_i32(300)..=Fixed::from_i32(600)]
-                        .into_iter()
-                        .collect(),
+                    Fixed::from_i32(300)..=Fixed::from_i32(600),
                 ),
             ]),
         );
         let s4 = SubsetDefinition::new(
             Default::default(),
             Default::default(),
-            DesignSpace::from([(
-                Tag::new(b"bbbb"),
-                [
+            DesignSpace::from([
+                (
+                    Tag::new(b"bbbb"),
                     Fixed::from_i32(500)..=Fixed::from_i32(600),
+                ),
+                (
+                    Tag::new(b"bbbb"),
                     Fixed::from_i32(700)..=Fixed::from_i32(800),
-                ]
-                .into_iter()
-                .collect(),
-            )]),
+                ),
+            ]),
         );
 
         let e1 = Entry {
@@ -2874,8 +2833,7 @@ mod tests {
         let fx = Fixed::from_i32;
 
         let mut a = DesignSpace::from_iter([(wght, fx(100)..=fx(300))]);
-        let b =
-            <DesignSpace as From<_>>::from([(wght, fx(250)..=fx(500)), (wdth, fx(50)..=fx(100))]);
+        let b = DesignSpace::from([(wght, fx(250)..=fx(500)), (wdth, fx(50)..=fx(100))]);
         a.union(&b);
 
         let mut entries: Vec<_> = a.iter().unwrap().collect();
