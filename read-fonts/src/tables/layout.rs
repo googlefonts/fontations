@@ -24,8 +24,8 @@ use crate::TableProvider;
 
 #[cfg(feature = "std")]
 pub(crate) use closure::{
-    charge_records, ContextFormat1, ContextFormat2, ContextFormat3, LayoutLookupList,
-    LookupClosure, LookupClosureCtx, SeqCache,
+    charge_records, coverage_intersects, ContextFormat1, ContextFormat2, ContextFormat3,
+    LayoutLookupList, LookupClosure, LookupClosureCtx, SeqCache,
 };
 
 #[cfg(feature = "std")]
@@ -341,10 +341,7 @@ impl<'a> CoverageTable<'a> {
         match self {
             Self::Format1(t) => t.intersects(glyphs),
             Self::Format2(t) => t.intersects(glyphs),
-            Self::Format3(t) => t
-                .glyph_array()
-                .iter()
-                .any(|g| glyphs.contains(GlyphId::from(g.get()))),
+            Self::Format3(t) => t.intersects(glyphs),
             Self::Format4(t) => t.intersects(glyphs),
         }
     }
@@ -355,14 +352,18 @@ impl<'a> CoverageTable<'a> {
         match self {
             Self::Format1(t) => t.intersect_set(glyphs),
             Self::Format2(t) => t.intersect_set(glyphs),
-            Self::Format3(t) => t
-                .glyph_array()
-                .iter()
-                .map(|g| GlyphId::from(g.get()))
-                .filter(|g| glyphs.contains(*g))
-                .collect(),
+            Self::Format3(t) => t.intersect_set(glyphs),
             Self::Format4(t) => t.intersect_set(glyphs),
         }
+    }
+
+    /// Worst-case number of records or binary-search steps walked by
+    /// [`Self::intersects`] on `glyphs`.
+    #[cfg(feature = "std")]
+    pub(crate) fn intersects_cost(&self, glyphs: &IntSet<GlyphId>) -> usize {
+        let records = self.record_count();
+        let by_glyph = glyphs.len().saturating_mul(u64::from(self.cost().max(1)));
+        usize::try_from(by_glyph).map_or(records, |n| records.min(n))
     }
 
     /// Return the number of glyphs in this table
@@ -414,8 +415,8 @@ impl CoverageFormat1<'_> {
     /// Returns if this table contains at least one glyph in the 'glyphs' set.
     #[cfg(feature = "std")]
     fn intersects(&self, glyphs: &IntSet<GlyphId>) -> bool {
-        let glyph_count = self.glyph_count() as u32;
-        if glyph_count > (glyphs.len() as u32) * self.cost() {
+        let glyph_count = self.glyph_array().len() as u64;
+        if glyph_count > glyphs.len().saturating_mul(self.cost() as u64) {
             glyphs.iter().any(|g| self.get(g).is_some())
         } else {
             self.glyph_array()
@@ -427,8 +428,8 @@ impl CoverageFormat1<'_> {
     /// Returns the intersection of this table and input 'glyphs' set.
     #[cfg(feature = "std")]
     fn intersect_set(&self, glyphs: &IntSet<GlyphId>) -> IntSet<GlyphId> {
-        let glyph_count = self.glyph_count() as u32;
-        if glyph_count > (glyphs.len() as u32) * self.cost() {
+        let glyph_count = self.glyph_array().len() as u64;
+        if glyph_count > glyphs.len().saturating_mul(self.cost() as u64) {
             glyphs
                 .iter()
                 .filter_map(|g| self.get(g).map(|_| g))
@@ -480,7 +481,7 @@ impl CoverageFormat2<'_> {
     /// Returns if this table contains at least one glyph in the 'glyphs' set.
     #[cfg(feature = "std")]
     fn intersects(&self, glyphs: &IntSet<GlyphId>) -> bool {
-        let range_count = self.range_count() as u64;
+        let range_count = self.range_records().len() as u64;
         if range_count > glyphs.len().saturating_mul(self.cost() as u64) {
             glyphs.iter().any(|g| self.get(g).is_some())
         } else {
@@ -507,7 +508,7 @@ impl CoverageFormat2<'_> {
         if glyphs.is_empty() {
             return IntSet::empty();
         }
-        let range_count = self.range_count() as u64;
+        let range_count = self.range_records().len() as u64;
         if range_count > glyphs.len().saturating_mul(self.cost() as u64) {
             glyphs
                 .iter()
@@ -577,6 +578,39 @@ impl CoverageFormat3<'_> {
             .ok()
             .map(|index| index as u32)
     }
+
+    /// Returns if this table contains at least one glyph in the 'glyphs' set.
+    #[cfg(feature = "std")]
+    fn intersects(&self, glyphs: &IntSet<GlyphId>) -> bool {
+        let glyph_count = self.glyph_array().len() as u64;
+        let cost = bit_storage(self.glyph_count().to_u32()) as u64;
+        if glyph_count > glyphs.len().saturating_mul(cost) {
+            glyphs.iter().any(|g| self.get(g).is_some())
+        } else {
+            self.glyph_array()
+                .iter()
+                .any(|g| glyphs.contains(GlyphId::from(g.get())))
+        }
+    }
+
+    /// Returns the intersection of this table and input 'glyphs' set.
+    #[cfg(feature = "std")]
+    fn intersect_set(&self, glyphs: &IntSet<GlyphId>) -> IntSet<GlyphId> {
+        let glyph_count = self.glyph_array().len() as u64;
+        let cost = bit_storage(self.glyph_count().to_u32()) as u64;
+        if glyph_count > glyphs.len().saturating_mul(cost) {
+            glyphs
+                .iter()
+                .filter_map(|g| self.get(g).map(|_| g))
+                .collect()
+        } else {
+            self.glyph_array()
+                .iter()
+                .map(|g| GlyphId::from(g.get()))
+                .filter(|g| glyphs.contains(*g))
+                .collect()
+        }
+    }
 }
 
 impl CoverageFormat4<'_> {
@@ -606,7 +640,7 @@ impl CoverageFormat4<'_> {
     /// Returns if this table contains at least one glyph in the 'glyphs' set.
     #[cfg(feature = "std")]
     fn intersects(&self, glyphs: &IntSet<GlyphId>) -> bool {
-        let range_count = self.range_count().to_u32() as u64;
+        let range_count = self.range_records().len() as u64;
         let cost = bit_storage(self.range_count().to_u32()) as u64;
         if range_count > glyphs.len().saturating_mul(cost) {
             glyphs.iter().any(|g| self.get(g).is_some())
@@ -634,7 +668,7 @@ impl CoverageFormat4<'_> {
         if glyphs.is_empty() {
             return IntSet::empty();
         }
-        let range_count = self.range_count().to_u32() as u64;
+        let range_count = self.range_records().len() as u64;
         let cost = bit_storage(self.range_count().to_u32()) as u64;
         if range_count > glyphs.len().saturating_mul(cost) {
             glyphs
@@ -2572,5 +2606,56 @@ mod tests {
             .push(1u16);
         let cd4 = ClassDef::read(FontData::new(&cd4)).unwrap();
         assert_eq!(cd4.intersected_class_glyphs(&glyphs, 1), high);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn coverage_format1_and_format3_handle_inverted_and_sparse_sets() {
+        use font_test_data::bebuffer::BeBuffer;
+
+        // CoverageFormat1 with IntSet::all() (inverted set, len == 2^32) must
+        // not truncate glyphs.len() to u32 and take the per-glyph branch.
+        let cov1 = BeBuffer::new().extend([1u16, 3, 5, 10, 20]);
+        let cov1 = CoverageTable::read(FontData::new(&cov1)).unwrap();
+        let all = IntSet::all();
+        assert!(cov1.intersects(&all));
+        assert_eq!(
+            cov1.intersect_set(&all)
+                .iter()
+                .map(GlyphId::to_u32)
+                .collect::<Vec<_>>(),
+            [5, 10, 20]
+        );
+
+        // Truncated coverage tables with large declared counts have 0 actual
+        // records and must not walk `glyphs` via the binary-search branch.
+        let trunc_cov1 = BeBuffer::new().extend([1u16, u16::MAX]);
+        let trunc_cov1 = CoverageTable::read(FontData::new(&trunc_cov1)).unwrap();
+        assert_eq!(trunc_cov1.intersects_cost(&all), 0);
+        assert!(!trunc_cov1.intersects(&all));
+        assert!(trunc_cov1.intersect_set(&all).is_empty());
+
+        let trunc_cov3 = BeBuffer::new().push(3u16).push(Uint24::new(0xFFFF));
+        let trunc_cov3 = CoverageTable::read(FontData::new(&trunc_cov3)).unwrap();
+        assert_eq!(trunc_cov3.intersects_cost(&all), 0);
+        assert!(!trunc_cov3.intersects(&all));
+        assert!(trunc_cov3.intersect_set(&all).is_empty());
+
+        // CoverageFormat3 with sparse (binary-search branch) and dense sets.
+        let mut cov3_buf = BeBuffer::new().push(3u16).push(Uint24::new(200));
+        for i in 0..200u32 {
+            cov3_buf = cov3_buf.push(GlyphId24::new(70_000 + i * 2));
+        }
+        let cov3 = CoverageTable::read(FontData::new(&cov3_buf)).unwrap();
+        let sparse_hit = IntSet::from([GlyphId::new(70_100)]);
+        let sparse_miss = IntSet::from([GlyphId::new(70_101)]);
+        assert!(cov3.intersects(&sparse_hit));
+        assert!(!cov3.intersects(&sparse_miss));
+        assert_eq!(cov3.intersect_set(&sparse_hit), sparse_hit);
+        assert!(cov3.intersect_set(&sparse_miss).is_empty());
+
+        let dense: IntSet<GlyphId> = (70_000..70_400).map(GlyphId::new).collect();
+        assert!(cov3.intersects(&dense));
+        assert_eq!(cov3.intersect_set(&dense).len(), 200);
     }
 }

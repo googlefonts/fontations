@@ -41,7 +41,7 @@ use crate::tables::layout::{
 };
 
 #[cfg(feature = "std")]
-use crate::tables::layout::charge_records;
+use crate::tables::layout::{charge_records, coverage_intersects};
 
 // we put ClosureCtx in its own module to enforce visibility rules;
 // specifically we don't want cur_glyphs to be reachable directly
@@ -191,6 +191,10 @@ mod ctx {
 
         pub(super) fn lookup_limit_exceed(&self) -> bool {
             self.lookup_count > MAX_LOOKUP_VISIT_COUNT || self.budget_exceeded()
+        }
+
+        pub(super) fn can_recurse(&self) -> bool {
+            self.nesting_level_left > 0
         }
 
         pub(super) fn budget_exceeded(&self) -> bool {
@@ -1228,6 +1232,9 @@ impl GlyphClosure for ContextFormat1<'_> {
                 seen_sequence_indices.clear();
 
                 for lookup_record in rule.lookup_records() {
+                    if ctx.lookup_limit_exceed() || !ctx.can_recurse() {
+                        break;
+                    }
                     let lookup_index = lookup_record.lookup_list_index();
                     let lookup = match lookups.get(lookup_index as usize) {
                         Err(ReadError::NullOffset) | Err(ReadError::InvalidCollectionIndex(_)) => {
@@ -1337,13 +1344,14 @@ impl GlyphClosure for ContextFormat2<'_> {
         };
 
         spend!(ctx, coverage.record_count());
-        if !coverage.intersects(ctx.parent_active_glyphs()) {
+        if self.rule_set_count() == 0 || !coverage.intersects(ctx.parent_active_glyphs()) {
             return Ok(());
         }
         // The rule sets are walked once, and so is the class definition to find
         // the classes of the covered glyphs.
         spend!(ctx, self.rule_set_count() + input_class_def.record_count());
         let cov_active_glyphs = coverage.intersect_set(ctx.parent_active_glyphs());
+        spend!(ctx, cov_active_glyphs.num_pages() as u64 * 64);
         let backtrack_class_def = self.backtrack_class_def().transpose()?;
         let lookahead_class_def = self.lookahead_class_def().transpose()?;
 
@@ -1408,6 +1416,9 @@ impl GlyphClosure for ContextFormat2<'_> {
 
                 seen_sequence_indices.clear();
                 for lookup_record in lookup_records {
+                    if ctx.lookup_limit_exceed() || !ctx.can_recurse() {
+                        break;
+                    }
                     let lookup_index = lookup_record.lookup_list_index();
                     let lookup = match lookups.get(lookup_index as usize) {
                         Err(ReadError::NullOffset) | Err(ReadError::InvalidCollectionIndex(_)) => {
@@ -1426,10 +1437,15 @@ impl GlyphClosure for ContextFormat2<'_> {
                         };
                         active_glyphs
                     } else if sequence_idx == 0 {
-                        first_class_glyphs.get(&input_class_def, ctx.parent_active_glyphs(), i)
+                        let glyphs =
+                            first_class_glyphs.get(&input_class_def, ctx.parent_active_glyphs(), i);
+                        spend!(ctx, glyphs.num_pages() as u64 * 64);
+                        glyphs
                     } else {
                         let c = input_seq[sequence_idx as usize - 1].get();
-                        class_glyphs.get(&input_class_def, ctx.glyphs(), u32::from(c))
+                        let glyphs = class_glyphs.get(&input_class_def, ctx.glyphs(), u32::from(c));
+                        spend!(ctx, glyphs.num_pages() as u64 * 64);
+                        glyphs
                     };
 
                     ctx.recurse(
@@ -1461,23 +1477,21 @@ impl GlyphClosure for ContextFormat3<'_> {
         _lookup_index: u16,
     ) -> Result<(), ReadError> {
         // The coverages are charged as they are looked at, which is all of
-        // them only if the subtable intersects the glyphs. The first one is
-        // then walked again for the glyphs that start a match, and each
-        // lookup record is walked once.
+        // them only if the subtable intersects the glyphs. Each lookup record
+        // is walked once, and any coverage intersected for a record is charged
+        // along with the pages copied into its active glyph set.
         if !ctx.intersects(self)? {
             return Ok(());
         }
-        spend!(
-            ctx,
-            self.coverage(0)
-                .map_or(0, |coverage| 2 * coverage.record_count())
-                + self.lookup_records().len()
-        );
+        spend!(ctx, self.lookup_records().len());
 
         let mut seen_sequence_indices = IntSet::new();
         let input_count = self.input_count();
         let lookups = lookup_list.lookups();
         for record in self.lookup_records() {
+            if ctx.lookup_limit_exceed() || !ctx.can_recurse() {
+                break;
+            }
             let lookup_index = record.lookup_list_index();
             let lookup = match lookups.get(lookup_index as usize) {
                 Err(ReadError::NullOffset) | Err(ReadError::InvalidCollectionIndex(_)) => continue,
@@ -1496,10 +1510,20 @@ impl GlyphClosure for ContextFormat3<'_> {
                 active_glyphs
             } else if seq_idx == 0 {
                 let cov = self.coverage(0)?;
-                cov.intersect_set(ctx.parent_active_glyphs())
+                let glyphs = cov.intersect_set(ctx.parent_active_glyphs());
+                spend!(
+                    ctx,
+                    cov.record_count() as u64 + glyphs.num_pages() as u64 * 64
+                );
+                glyphs
             } else {
                 let cov = self.coverage(seq_idx as usize)?;
-                cov.intersect_set(ctx.glyphs())
+                let glyphs = cov.intersect_set(ctx.glyphs());
+                spend!(
+                    ctx,
+                    cov.record_count() as u64 + glyphs.num_pages() as u64 * 64
+                );
+                glyphs
             };
 
             ctx.recurse(
@@ -1678,12 +1702,12 @@ impl Intersect for SingleSubstFormat1<'_> {
     fn intersects(
         &self,
         glyph_set: &IntSet<GlyphId>,
-        _ops_left: &mut usize,
+        ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
         if self.coverage_offset().is_null() {
             return Ok(false);
         }
-        Ok(self.coverage()?.intersects(glyph_set))
+        coverage_intersects(&self.coverage()?, glyph_set, ops_left)
     }
 }
 
@@ -1691,12 +1715,12 @@ impl Intersect for SingleSubstFormat2<'_> {
     fn intersects(
         &self,
         glyph_set: &IntSet<GlyphId>,
-        _ops_left: &mut usize,
+        ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
         if self.coverage_offset().is_null() {
             return Ok(false);
         }
-        Ok(self.coverage()?.intersects(glyph_set))
+        coverage_intersects(&self.coverage()?, glyph_set, ops_left)
     }
 }
 
@@ -1704,12 +1728,12 @@ impl Intersect for MultipleSubstFormat1<'_> {
     fn intersects(
         &self,
         glyph_set: &IntSet<GlyphId>,
-        _ops_left: &mut usize,
+        ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
         if self.coverage_offset().is_null() {
             return Ok(false);
         }
-        Ok(self.coverage()?.intersects(glyph_set))
+        coverage_intersects(&self.coverage()?, glyph_set, ops_left)
     }
 }
 
@@ -1717,12 +1741,12 @@ impl Intersect for AlternateSubstFormat1<'_> {
     fn intersects(
         &self,
         glyph_set: &IntSet<GlyphId>,
-        _ops_left: &mut usize,
+        ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
         if self.coverage_offset().is_null() {
             return Ok(false);
         }
-        Ok(self.coverage()?.intersects(glyph_set))
+        coverage_intersects(&self.coverage()?, glyph_set, ops_left)
     }
 }
 
@@ -1737,7 +1761,7 @@ impl Intersect for LigatureSubstFormat1<'_> {
         }
         let coverage = self.coverage()?;
         let lig_sets = self.ligature_sets();
-        charge_records(ops_left, lig_sets.len())?;
+        charge_records(ops_left, coverage.record_count() + lig_sets.len())?;
         for lig_set in coverage
             .iter()
             .zip(lig_sets.iter_as_nullable())
@@ -1796,7 +1820,7 @@ impl Intersect for ReverseChainSingleSubstFormat1<'_> {
         if self.coverage_offset().is_null() {
             return Ok(false);
         }
-        if !self.coverage()?.intersects(glyph_set) {
+        if !coverage_intersects(&self.coverage()?, glyph_set, ops_left)? {
             return Ok(false);
         }
         for coverage in self
@@ -1807,8 +1831,7 @@ impl Intersect for ReverseChainSingleSubstFormat1<'_> {
             let Some(coverage) = coverage.transpose()? else {
                 return Ok(false);
             };
-            charge_records(ops_left, 1 + coverage.record_count())?;
-            if !coverage.intersects(glyph_set) {
+            if !coverage_intersects(&coverage, glyph_set, ops_left)? {
                 return Ok(false);
             }
         }
@@ -2705,6 +2728,95 @@ mod tests {
             assert!(ctx.budget_exceeded(), "{label}: expected budget exceeded");
             assert!(ctx.active_glyphs_stack.is_empty());
         }
+    }
+
+    /// Without a covered glyph in the glyph set, each visit of a shared
+    /// subtable walks its coverage table to the end. The lookup closure charges
+    /// that walk and stops once it exceeds `max_ops`.
+    #[test]
+    fn closure_lookups_coverage_budget() {
+        use crate::{FontData, FontRead};
+
+        let closure = |subtables: u16| {
+            let data = gsub_with_shared_subtable(subtables, 1000);
+            let gsub = Gsub::read(FontData::new(&data)).unwrap();
+            let glyphs: IntSet<GlyphId> = (2000..3000).map(GlyphId::new).collect();
+            let mut lookups = IntSet::from([0u16]);
+            gsub.closure_lookups(&glyphs, &mut lookups)
+                .map(|()| lookups)
+        };
+
+        // 50 visits of 1000 records are within 64 times the table length,
+        // and the non-intersecting lookup is dropped.
+        assert_eq!(closure(50), Ok(IntSet::empty()));
+        // 400 visits exceed `max_ops`.
+        assert_eq!(closure(400), Err(MAX_OPS_EXCEEDED));
+    }
+
+    /// GSUB glyph closure charges an unmatched first coverage in
+    /// ContextFormat3, and charges the bitpages copied by ContextFormat2's
+    /// coverage intersection.
+    #[test]
+    fn closure_glyphs_charges_unmatched_context3_and_active_glyph_copies() {
+        use crate::{limits::MAX_LAYOUT_CLOSURE_OPS, FontData, FontRead};
+
+        // 1. SequenceContextFormat3 with an unmatched 500-range first coverage
+        let ranges = 500u16;
+        let mut sc3 = BeBuffer::new()
+            .extend([1u16, 4])
+            .extend([5u16, 0, 1, 8])
+            .extend([3u16, 1, 0, 8])
+            .extend([2u16, ranges]);
+        for i in 0..ranges {
+            sc3 = sc3.extend([2000 + i, 2000 + i, i]);
+        }
+        let sc3_bytes = sc3.to_vec();
+        let list = SubstitutionLookupList::from(
+            crate::tables::layout::LookupList::read(FontData::new(&sc3_bytes)).unwrap(),
+        );
+        let mut glyphs: IntSet<GlyphId> = (0..1000).map(GlyphId::new).collect();
+        let mut ctx = ClosureCtx::new(&mut glyphs, None, sc3_bytes.len());
+        list.lookups()
+            .get(0)
+            .unwrap()
+            .closure_glyphs(&mut ctx, &list, 0)
+            .unwrap();
+        let spent = MAX_LAYOUT_CLOSURE_OPS - ctx.budget;
+        assert!(
+            spent >= i64::from(ranges),
+            "expected at least {ranges} ops charged for unmatched ContextFormat3, got {spent}"
+        );
+
+        // 2. SequenceContextFormat2 with 1 range covering 8192 glyphs (16 pages)
+        //    and 1 null rule set must charge the copied pages, not just 1 record.
+        let sc2_bytes = BeBuffer::new()
+            .extend([1u16, 4])
+            .extend([5u16, 0, 1, 8])
+            // SequenceContextFormat2: coverage at 10, classDef at 20, 1 null rule set
+            .extend([2u16, 10, 20, 1, 0])
+            // CoverageFormat2: 1 range 0..=8191
+            .extend([2u16, 1, 0, 8191, 0])
+            // ClassDefFormat1: empty
+            .extend([1u16, 0, 0])
+            .to_vec();
+        let list = SubstitutionLookupList::from(
+            crate::tables::layout::LookupList::read(FontData::new(&sc2_bytes)).unwrap(),
+        );
+        let mut glyphs = IntSet::empty();
+        glyphs.insert_range(GlyphId::new(0)..=GlyphId::new(8191));
+        let pages = glyphs.num_pages() as i64;
+        let mut ctx = ClosureCtx::new(&mut glyphs, None, sc2_bytes.len());
+        list.lookups()
+            .get(0)
+            .unwrap()
+            .closure_glyphs(&mut ctx, &list, 0)
+            .unwrap();
+        let spent = MAX_LAYOUT_CLOSURE_OPS - ctx.budget;
+        assert!(
+            spent >= pages * 64,
+            "expected at least {} ops charged for {pages} pages, got {spent}",
+            pages * 64
+        );
     }
 
     /// After a few classes, the glyphs of all classes are found in one pass,

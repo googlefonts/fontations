@@ -15,12 +15,12 @@ macro_rules! intersect_coverage {
             fn intersects(
                 &self,
                 glyphs: &IntSet<GlyphId>,
-                _ops_left: &mut usize,
+                ops_left: &mut usize,
             ) -> Result<bool, ReadError> {
                 if self.coverage_offset().is_null() {
                     return Ok(false);
                 }
-                Ok(self.coverage()?.intersects(glyphs))
+                coverage_intersects(&self.coverage()?, glyphs, ops_left)
             }
         }
     };
@@ -35,12 +35,13 @@ macro_rules! intersect_mark_coverages {
             fn intersects(
                 &self,
                 glyphs: &IntSet<GlyphId>,
-                _ops_left: &mut usize,
+                ops_left: &mut usize,
             ) -> Result<bool, ReadError> {
                 if self.$first_offset().is_null() || self.$second_offset().is_null() {
                     return Ok(false);
                 }
-                Ok(self.$first()?.intersects(glyphs) && self.$second()?.intersects(glyphs))
+                Ok(coverage_intersects(&self.$first()?, glyphs, ops_left)?
+                    && coverage_intersects(&self.$second()?, glyphs, ops_left)?)
             }
         }
     };
@@ -114,7 +115,7 @@ impl Intersect for PairPosFormat4<'_> {
         {
             return Ok(false);
         }
-        Ok(self.coverage()?.intersects(glyphs)
+        Ok(coverage_intersects(&self.coverage()?, glyphs, ops_left)?
             && self.class_def2()?.intersects(glyphs, ops_left)?)
     }
 }

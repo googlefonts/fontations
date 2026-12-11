@@ -685,8 +685,8 @@ mod test {
 
         // in a table whose walks may read more, 127 lookups of 127 subtables are within
         // the subtable limit, 128 of 128 are not
-        assert!(subsets(127, 2300));
-        assert!(!subsets(128, 2300));
+        assert!(subsets(127, 2800));
+        assert!(!subsets(128, 2800));
     }
 
     // Any number of script records can lead to one Script, and any number of its records

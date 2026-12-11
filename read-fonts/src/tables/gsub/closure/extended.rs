@@ -96,12 +96,12 @@ macro_rules! intersects_coverage {
             fn intersects(
                 &self,
                 glyphs: &IntSet<GlyphId>,
-                _ops_left: &mut usize,
+                ops_left: &mut usize,
             ) -> Result<bool, ReadError> {
                 if self.coverage_offset().is_null() {
                     return Ok(false);
                 }
-                Ok(self.coverage()?.intersects(glyphs))
+                coverage_intersects(&self.coverage()?, glyphs, ops_left)
             }
         }
     )*};
@@ -334,7 +334,9 @@ impl Intersect for ReverseChainSingleSubstFormat2<'_> {
         glyphs: &IntSet<GlyphId>,
         ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
-        if self.coverage_offset().is_null() || !self.coverage()?.intersects(glyphs) {
+        if self.coverage_offset().is_null()
+            || !coverage_intersects(&self.coverage()?, glyphs, ops_left)?
+        {
             return Ok(false);
         }
         for coverage in self
@@ -345,8 +347,7 @@ impl Intersect for ReverseChainSingleSubstFormat2<'_> {
             let Some(coverage) = coverage.transpose()? else {
                 return Ok(false);
             };
-            charge_records(ops_left, 1 + coverage.record_count())?;
-            if !coverage.intersects(glyphs) {
+            if !coverage_intersects(&coverage, glyphs, ops_left)? {
                 return Ok(false);
             }
         }
