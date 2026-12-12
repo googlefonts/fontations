@@ -171,15 +171,21 @@ impl<'a> SubstitutionLookup<'a> {
                 offsets, data,
             ))),
             7 => {
-                // look through subtable offsets to try and find a lookup type.
-                // this is robust in the case where the first subtable offset is
-                // malformed, but a later one is okay.
-                let Some(lookup_type) = offsets.iter().find_map(|off| {
-                    off.get()
-                        .resolve::<ExtensionSubstFormat1<()>>(data)
-                        .ok()
-                        .map(|ext| ext.extension_lookup_type())
-                }) else {
+                // Per the OpenType spec, all Extension subtables in a lookup
+                // must share the same extensionLookupType.
+                let mut lookup_type = None;
+                for off in offsets {
+                    let Ok(ext) = off.get().resolve::<ExtensionSubstFormat1<()>>(data) else {
+                        continue;
+                    };
+                    let ext_type = ext.extension_lookup_type();
+                    if *lookup_type.get_or_insert(ext_type) != ext_type {
+                        return Err(ReadError::MalformedData(
+                            "Extension lookup subtables must have the same extensionLookupType",
+                        ));
+                    }
+                }
+                let Some(lookup_type) = lookup_type else {
                     return Ok(SubstitutionSubtables::EmptyExtension);
                 };
 

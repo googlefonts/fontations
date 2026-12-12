@@ -93,7 +93,7 @@ use read_fonts::{
         vorg::Vorg,
         vvar::Vvar,
     },
-    types::{GlyphId, NameId, Tag},
+    types::{GlyphId, NameId, Tag, Uint24},
     FontRef, ReadError, TableProvider, TopLevelTable,
 };
 use serialize::{SerializeErrorFlags, Serializer};
@@ -379,8 +379,9 @@ pub struct Plan {
     layout_features: IntSet<Tag>,
     /// The tables with a walk that ran out of its [`layout::OpsBudget`], which
     /// fail to subset: layout tables, COLR, and cmap and DMAP for their UVS
-    /// tables. Also GDEF, COLR and BASE when their variation store has a
-    /// subtable that can't be read, glyf when the retained glyphs exceed
+    /// tables. Also GSUB/GPOS when lookup closure encounters malformed lookup
+    /// data, GDEF, COLR and BASE when their variation store has a subtable
+    /// that can't be read, glyf when the retained glyphs exceed
     /// [`MAX_GLYF_BYTES_FACTOR`], and CFF when seac closure exceeds its byte
     /// or charstring operation budget.
     layout_ops_exceeded: IntSet<Tag>,
@@ -568,6 +569,7 @@ impl Plan {
             name_languages,
             &FastHashMap::default(),
         )
+        .unwrap_or_default()
     }
 
     /// Like [`Plan::new`], but retained glyphs in `glyph_map` get the requested new glyph ids.
@@ -576,7 +578,9 @@ impl Plan {
     /// glyph id, and glyph 0 always stays glyph 0. Old glyph ids in `glyph_map` aren't added to
     /// the retained glyphs; include them in `input_gids` for that.
     ///
-    /// Fails if two glyphs are mapped to the same new glyph id, or if `flags` contains
+    /// Fails if two glyphs are mapped to the same new glyph id, which includes mapping another
+    /// glyph to glyph 0, if a new glyph id or the resulting glyph count is too high to fit in
+    /// the subset's `maxp` (or `MAXP`) table, or if `flags` contains
     /// [`SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS`] while `glyph_map` isn't empty.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_glyph_map(
@@ -597,11 +601,26 @@ impl Plan {
             if new_gids.len() != glyph_map.len() as u64 {
                 return Err(SubsetError::NonUniqueGlyphMap);
             }
+            // Glyph 0 always stays glyph 0, so no other glyph can take its place.
+            if new_gids.contains(GlyphId::NOTDEF)
+                && glyph_map.get(&GlyphId::NOTDEF) != Some(&GlyphId::NOTDEF)
+            {
+                return Err(SubsetError::NonUniqueGlyphMap);
+            }
+            // The subset has one glyph more than its highest new glyph id, and tables are
+            // sized by that count: it has to fit in the maxp table that will be written.
+            let max_num_glyphs = max_output_glyphs(font, drop_tables);
+            if new_gids
+                .last()
+                .is_some_and(|max_gid| max_gid.to_u32() >= max_num_glyphs)
+            {
+                return Err(SubsetError::GlyphMapOutOfRange);
+            }
             if flags.contains(SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS) {
                 return Err(SubsetError::GlyphMapWithRetainGids);
             }
         }
-        Ok(Self::new_impl(
+        Self::new_impl(
             input_gids,
             input_unicodes,
             font,
@@ -612,7 +631,7 @@ impl Plan {
             name_ids,
             name_languages,
             glyph_map,
-        ))
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -627,7 +646,7 @@ impl Plan {
         name_ids: &IntSet<NameId>,
         name_languages: &IntSet<u16>,
         requested_glyph_map: &FastHashMap<GlyphId, GlyphId>,
-    ) -> Self {
+    ) -> Result<Self, SubsetError> {
         let mut this = Plan {
             glyphs_requested: input_gids.clone(),
             font_num_glyphs: get_font_num_glyphs(font),
@@ -647,7 +666,10 @@ impl Plan {
 
         this.populate_unicodes_to_retain(input_gids, input_unicodes, font);
         this.populate_gids_to_retain(font);
-        this.create_old_gid_to_new_gid_map(requested_glyph_map);
+        this.create_old_gid_to_new_gid_map(
+            requested_glyph_map,
+            max_output_glyphs(font, drop_tables),
+        )?;
 
         // ref: <https://github.com/harfbuzz/harfbuzz/blob/a69b43c1f/src/hb-subset-plan.cc#L750>
         if this.subset_flags.contains(
@@ -670,7 +692,7 @@ impl Plan {
             true
         });
         this.collect_base_var_indices(font);
-        this
+        Ok(this)
     }
 
     fn populate_unicodes_to_retain(
@@ -812,8 +834,19 @@ impl Plan {
             self.closure_cmap_glyphs(&dmap.as_cmap(), Dmap::TAG);
         }
 
-        // Preserve MATH-to-GSUB dependencies before layout closure.
+        // HarfBuzz doesn't read a MATH table that its sanitizer rejects for what
+        // its offsets share.
+        let mut close_over_math = false;
         if !self.drop_tables.contains(Math::TAG) {
+            if let Ok(math) = font.math() {
+                let mut budget = layout::OpsBudget::new(math.offset_data());
+                close_over_math = layout::count_math_ops(&math, &mut budget);
+                budget.record(Math::TAG, self);
+            }
+        }
+
+        // Preserve MATH-to-GSUB dependencies before layout closure.
+        if close_over_math {
             math::closure(font, &mut self.glyphset_gsub);
             remove_invalid_gids(&mut self.glyphset_gsub, self.font_num_glyphs);
         }
@@ -824,7 +857,7 @@ impl Plan {
         // GSUB outputs may have MATH metrics and constructions of their own.
         // These new variants are rendering glyphs; do not feed them into GSUB.
         self.glyphset_mathed = self.glyphset_gsub.clone();
-        if !self.drop_tables.contains(Math::TAG) {
+        if close_over_math {
             math::closure(font, &mut self.glyphset_mathed);
             remove_invalid_gids(&mut self.glyphset_mathed, self.font_num_glyphs);
         }
@@ -892,18 +925,20 @@ impl Plan {
         }
     }
 
-    // ref: <https://github.com/harfbuzz/harfbuzz/blob/a69b43c1f/src/hb-subset-plan.cc#L552>
+    // ref: <https://github.com/harfbuzz/harfbuzz/blob/4c4ae9700/src/hb-subset-plan.cc#L592>
     fn create_old_gid_to_new_gid_map(
         &mut self,
         requested_glyph_map: &FastHashMap<GlyphId, GlyphId>,
-    ) {
+        max_num_glyphs: u32,
+    ) -> Result<(), SubsetError> {
         let pop = self.glyphset.len();
         self.glyph_map.reserve(pop as usize);
         self.reverse_glyph_map.reserve(pop as usize);
         self.new_to_old_gid_list.reserve(pop as usize);
 
         if !requested_glyph_map.is_empty() {
-            let mut max_glyph = 0;
+            let mut max_glyph = 0u32;
+            let mut remaining = Vec::new();
             for old_gid in self.glyphset.iter() {
                 if old_gid == GlyphId::NOTDEF {
                     self.new_to_old_gid_list
@@ -913,18 +948,23 @@ impl Plan {
                 if let Some(new_gid) = requested_glyph_map.get(&old_gid) {
                     max_glyph = max_glyph.max(new_gid.to_u32());
                     self.new_to_old_gid_list.push((*new_gid, old_gid));
+                } else {
+                    remaining.push(old_gid);
                 }
+            }
+            if max_glyph >= max_num_glyphs
+                || remaining.len() > (max_num_glyphs - (max_glyph + 1)) as usize
+            {
+                return Err(SubsetError::GlyphMapOutOfRange);
             }
             self.new_to_old_gid_list.sort_unstable();
 
             // Anything that wasn't mapped by the requested mapping should
             // be placed after the requested mapping.
-            for old_gid in self.glyphset.iter() {
-                if old_gid != GlyphId::NOTDEF && !requested_glyph_map.contains_key(&old_gid) {
-                    max_glyph += 1;
-                    self.new_to_old_gid_list
-                        .push((GlyphId::new(max_glyph), old_gid));
-                }
+            for old_gid in remaining {
+                max_glyph += 1;
+                self.new_to_old_gid_list
+                    .push((GlyphId::new(max_glyph), old_gid));
             }
             self.num_output_glyphs = max_glyph as usize + 1;
         } else if !self
@@ -942,7 +982,7 @@ impl Plan {
             self.new_to_old_gid_list
                 .extend(self.glyphset.iter().map(|x| (x, x)));
             let Some(max_glyph) = self.glyphset.last() else {
-                return;
+                return Ok(());
             };
             self.num_output_glyphs = max_glyph.to_u32() as usize + 1;
         }
@@ -950,6 +990,7 @@ impl Plan {
             .extend(self.new_to_old_gid_list.iter().map(|x| (x.1, x.0)));
         self.reverse_glyph_map
             .extend(self.new_to_old_gid_list.iter().map(|x| (x.0, x.1)));
+        Ok(())
     }
 
     fn create_glyph_map_gsub(&mut self) {
@@ -1156,7 +1197,7 @@ impl Plan {
                 budget.record(Gsub::TAG, self);
             }
         }
-        if !self.drop_tables.contains(Math::TAG) {
+        if !self.drop_tables.contains(Math::TAG) && !self.layout_ops_exceeded.contains(Math::TAG) {
             if let Ok(math) = font.math() {
                 math.collect_variation_indices(&mut CollectVariationIndicesContext::new(
                     self,
@@ -1510,8 +1551,19 @@ pub enum SubsetError {
     #[error("The provided custom glyph mapping is not unique")]
     NonUniqueGlyphMap,
 
+    #[error("The provided custom glyph mapping has a new glyph id that is out of range")]
+    GlyphMapOutOfRange,
+
     #[error("SUBSET_FLAGS_RETAIN_GIDS cannot be set if a custom glyph mapping has been provided")]
     GlyphMapWithRetainGids,
+}
+
+fn max_output_glyphs(font: &FontRef, drop_tables: &IntSet<Tag>) -> u32 {
+    if font.data_for_tag(MaxpExtended::TAG).is_some() && !drop_tables.contains(MaxpExtended::TAG) {
+        Uint24::MAX.to_u32()
+    } else {
+        u16::MAX as u32
+    }
 }
 
 pub trait NameIdClosure {
@@ -2613,6 +2665,28 @@ mod test {
             new_plan(&[37, 39], SubsetFlags::default(), &[(37, 1), (39, 1)]),
             Err(SubsetError::NonUniqueGlyphMap)
         ));
+        // Glyph 0 is taken, also when the map doesn't say so.
+        assert!(matches!(
+            new_plan(&[37], SubsetFlags::default(), &[(37, 0)]),
+            Err(SubsetError::NonUniqueGlyphMap)
+        ));
+        assert!(new_plan(&[37], SubsetFlags::default(), &[(0, 0), (37, 1)]).is_ok());
+        // The highest new glyph id the maxp table of the subset has room for is 0xFFFE.
+        let plan = new_plan(&[37], SubsetFlags::default(), &[(37, 0xFFFE)]).unwrap();
+        assert_eq!(plan.num_output_glyphs, 0xFFFF);
+        // Unmapped retained glyphs placed after 0xFFFE would overflow maxp.
+        assert!(matches!(
+            new_plan(&[37, 39], SubsetFlags::default(), &[(37, 0xFFFE)]),
+            Err(SubsetError::GlyphMapOutOfRange)
+        ));
+        let plan = new_plan(&[37, 39], SubsetFlags::default(), &[(37, 0xFFFD)]).unwrap();
+        assert_eq!(plan.num_output_glyphs, 0xFFFF);
+        for new_gid in [0xFFFF, 0x10000, u32::MAX - 1, u32::MAX] {
+            assert!(matches!(
+                new_plan(&[37, 39], SubsetFlags::default(), &[(37, new_gid)]),
+                Err(SubsetError::GlyphMapOutOfRange)
+            ));
+        }
         assert!(matches!(
             new_plan(&[37], SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS, &[(37, 1)]),
             Err(SubsetError::GlyphMapWithRetainGids)

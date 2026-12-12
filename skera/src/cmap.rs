@@ -1279,14 +1279,18 @@ fn copy_default_uvs(
     s: &mut Serializer,
     plan: &Plan,
 ) -> Result<u32, SerializeErrorFlags> {
+    let org_unicode_ranges = default_uvs.ranges();
+    let org_num_range = org_unicode_ranges.len();
+    if org_num_range as u64 != default_uvs.num_unicode_value_ranges() as u64 {
+        return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
+    }
+
     let snap = s.snapshot();
     // numUnicodeValueRanges, initialized to 0
     let len_pos = s.embed(0_u32)?;
 
     let init_len = s.length();
-    let org_num_range = default_uvs.num_unicode_value_ranges() as usize;
     let num_bits = 32 - (org_num_range as u32).leading_zeros() as usize;
-    let org_unicode_ranges = default_uvs.ranges();
     if org_num_range > plan.unicodes.len() as usize * num_bits {
         let mut start = INVALID_UNICODE_CHAR;
         let mut end = INVALID_UNICODE_CHAR;
@@ -1337,7 +1341,7 @@ fn copy_default_uvs(
         // adjacent source ranges join up. This matches the split that the other
         // branch above already performs via `end - start == 255`.
         let mut count = 0_u8;
-        for unicode_range in default_uvs.ranges() {
+        for unicode_range in org_unicode_ranges {
             let mut cur_entry = unicode_range.start_unicode_value().to_u32().wrapping_sub(1);
             let end = cur_entry.wrapping_add(unicode_range.additional_count() as u32 + 2);
 

@@ -9,7 +9,19 @@ use read_fonts::{
     types::{BigEndian, Version16Dot16},
     FontRef, MinByteRange, TopLevelTable,
 };
+use std::{
+    collections::{hash_map::Entry, HashMap},
+    sync::LazyLock,
+};
 use write_fonts::FontBuilder;
+
+static DEFAULT_NAME_IDX_MAP: LazyLock<FastHashMap<&'static [u8], u16>> = LazyLock::new(|| {
+    DEFAULT_GLYPH_NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.as_bytes(), i as u16))
+        .collect()
+});
 
 // reference: subset() for post in harfbuzz
 // https://github.com/harfbuzz/harfbuzz/blob/a070f9ebbe88dc71b248af9731dd49ec93f4e6e6/src/hb-ot-post-table.hh#L96
@@ -77,23 +89,15 @@ fn subset_post_v2tail(
         )
     };
 
-    let default_name_idx_map: FastHashMap<&[u8], u16> = if string_data_byte_range.is_empty() {
-        FastHashMap::default()
-    } else {
-        DEFAULT_GLYPH_NAMES
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.as_bytes(), i as u16))
-            .collect()
-    };
-
     let mut new_name_idx = 258_u16;
     // at most one entry per retained glyph; reserve up front to avoid rehashing
     let num_glyphs = plan.new_to_old_gid_list.len();
     let mut old_to_new_idx_map =
         FastHashMap::with_capacity_and_hasher(num_glyphs, foldhash::fast::FixedState::default());
-    let mut name_bytes_to_new_idx_map =
-        FastHashMap::with_capacity_and_hasher(num_glyphs, foldhash::fast::FixedState::default());
+    // The names are bytes from the font and FastHashMap's seed is fixed, so a font could pick
+    // names that all hash alike and make every lookup compare against all the earlier names.
+    // This map is never iterated, so it can have a random seed without changing the output.
+    let mut name_bytes_to_new_idx_map: HashMap<&[u8], u16> = HashMap::with_capacity(num_glyphs);
 
     for (new_gid, old_gid) in plan
         .new_to_old_gid_list
@@ -106,41 +110,45 @@ fn subset_post_v2tail(
             .get();
 
         let idx_pos = idx_start + new_gid * 2;
-        if old_name_idx < 258 {
-            s.copy_assign(idx_pos, old_name_idx);
-        } else if let Some(idx) = old_to_new_idx_map.get(&old_name_idx) {
-            s.copy_assign(idx_pos, *idx);
+        let idx = if old_name_idx < 258 {
+            old_name_idx
         } else {
-            let Some(string_data) = string_data else {
-                return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
-            };
+            match old_to_new_idx_map.entry(old_name_idx) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(old_entry) => {
+                    let Some(string_data) = string_data else {
+                        return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
+                    };
 
-            let name_bytes = find_glyph_name(old_name_idx as usize, string_data, &index_to_offset)
-                .ok_or_else(|| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR))?;
+                    let name_bytes =
+                        find_glyph_name(old_name_idx as usize, string_data, &index_to_offset)
+                            .ok_or_else(|| {
+                                s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR)
+                            })?;
 
-            if let Some(idx) = name_bytes_to_new_idx_map.get(name_bytes) {
-                s.copy_assign(idx_pos, *idx);
-                old_to_new_idx_map.insert(old_name_idx, *idx);
-            } else {
-                let name_str = name_bytes
-                    .get(1..)
-                    .ok_or_else(|| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR))?;
-                // check if duplicate with DEFAULT names first
-                if let Some(default_idx) = default_name_idx_map.get(name_str) {
-                    s.copy_assign(idx_pos, *default_idx);
-                    name_bytes_to_new_idx_map.insert(name_bytes, *default_idx);
-                    old_to_new_idx_map.insert(old_name_idx, *default_idx);
-                } else {
-                    s.copy_assign(idx_pos, new_name_idx);
-                    name_bytes_to_new_idx_map.insert(name_bytes, new_name_idx);
-                    old_to_new_idx_map.insert(old_name_idx, new_name_idx);
-                    new_name_idx += 1;
-
-                    // copy name bytes
-                    s.embed_bytes(name_bytes)?;
+                    let idx = match name_bytes_to_new_idx_map.entry(name_bytes) {
+                        Entry::Occupied(entry) => *entry.get(),
+                        Entry::Vacant(name_entry) => {
+                            let name_str = name_bytes.get(1..).ok_or_else(|| {
+                                s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR)
+                            })?;
+                            // check if duplicate with DEFAULT names first
+                            if let Some(&default_idx) = DEFAULT_NAME_IDX_MAP.get(name_str) {
+                                *name_entry.insert(default_idx)
+                            } else {
+                                let idx = *name_entry.insert(new_name_idx);
+                                new_name_idx += 1;
+                                // copy name bytes
+                                s.embed_bytes(name_bytes)?;
+                                idx
+                            }
+                        }
+                    };
+                    *old_entry.insert(idx)
                 }
             }
-        }
+        };
+        s.copy_assign(idx_pos, idx);
     }
     Ok(())
 }
@@ -182,4 +190,54 @@ fn index_to_offset(
     }
 
     index_to_offset
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::subset_font;
+    use font_test_data::bebuffer::BeBuffer;
+    use read_fonts::{tables::maxp::Maxp, TableProvider};
+
+    // names are Pascal strings
+    fn post_v2(name_indices: &[u16], names: &[Vec<u8>]) -> BeBuffer {
+        BeBuffer::new()
+            .push(Version16Dot16::VERSION_2_0)
+            .extend([0_u32; 7])
+            .push(name_indices.len() as u16)
+            .extend(name_indices.iter().copied())
+            .extend(names.iter().flatten().copied())
+    }
+
+    // FixedState hashes a key of 8 to 16 bytes to the same value whenever the key's last 8
+    // bytes are this foldhash seed. Looking such names up in a FastHashMap compares each of
+    // them with all the earlier ones, which takes billions of steps in a debug build.
+    #[test]
+    fn glyph_names_with_colliding_hashes_are_deduplicated() {
+        const NUM_NAMES: u16 = 30000;
+        const SEED: u64 = 0x3f84d5b5b5470917;
+        let names: Vec<Vec<u8>> = (0..NUM_NAMES)
+            .map(|i| [&[10][..], &i.to_be_bytes(), &SEED.to_le_bytes()].concat())
+            .collect();
+        // every name is stored twice, and each glyph refers to a copy of its own
+        let mut name_indices: Vec<u16> = (258..258 + 2 * NUM_NAMES).collect();
+        let post = post_v2(&name_indices, &[&names[..], &names[..]].concat());
+        let maxp = BeBuffer::new()
+            .push(Version16Dot16::VERSION_0_5)
+            .push(2 * NUM_NAMES);
+        let mut builder = FontBuilder::new();
+        builder.add_raw(Post::TAG, post.data());
+        builder.add_raw(Maxp::TAG, maxp.data());
+        let font_data = builder.build();
+        let font = FontRef::new(&font_data).unwrap();
+        let plan = Plan::keep_everything(&font);
+
+        let output = subset_font(&font, &plan).unwrap();
+        let output = FontRef::new(&output).unwrap();
+        let post = output.post().unwrap();
+        // one copy of each name is left, shared by the two glyphs that had it
+        name_indices.copy_within(..NUM_NAMES as usize, NUM_NAMES as usize);
+        let expected = post_v2(&name_indices, &names);
+        assert_eq!(post.offset_data().as_bytes(), expected.data());
+    }
 }

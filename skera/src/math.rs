@@ -5,6 +5,8 @@
 //! serialization instead of being replaced with null.
 //! Child subsetting errors propagate because they also set the serializer error;
 //! only unmappable variation devices return an empty result with a null offset.
+//! A table whose offsets share more than HarfBuzz's sanitizer may read is not
+//! walked at all and fails to subset; see `layout::count_math_ops`.
 use crate::{
     layout::variation_index,
     offset::{SerializeSerialize, SerializeSubset},
@@ -87,7 +89,7 @@ fn check_len(
     Ok(())
 }
 
-fn kern_corners<'a>(
+pub(crate) fn kern_corners<'a>(
     record: &MathKernInfoRecord,
     data: FontData<'a>,
 ) -> [Option<Result<MathKern<'a>, ReadError>>; 4] {
@@ -629,6 +631,10 @@ impl Subset for Math<'_> {
 }
 
 fn subset_math(math: &Math, plan: &Plan, s: &mut Serializer) -> Result<(), SerializeErrorFlags> {
+    // HarfBuzz fails to subset a table that its sanitizer rejects.
+    if plan.layout_ops_exceeded.contains(Math::TAG) {
+        return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
+    }
     if math.version().major != 1 {
         return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
     }
@@ -710,6 +716,66 @@ mod tests {
             };
             assert_eq!(indices.iter().collect::<Vec<_>>(), expected);
         }
+    }
+
+    // HarfBuzz's sanitizer counts a subtable once for every offset that leads to it, and
+    // rejects a table that makes it read more than its budget. Such a table must not be
+    // walked once per offset by the closure or the subsetter either.
+    #[test]
+    fn math_over_ops_budget_fails_to_subset() {
+        use crate::{subset_font, SubsetFlags};
+        use font_test_data::bebuffer::BeBuffer;
+
+        // Glyph 1 is covered `count` times, and each of its vertical construction offsets
+        // leads to the one MathGlyphConstruction, which has 100 variants of glyph 2.
+        let subset = |count: u16| {
+            let math = BeBuffer::new()
+                .extend([1u16, 0, 0, 0, 10])
+                .extend([0u16, 414 + 2 * count, 0, count, 0])
+                .extend(std::iter::repeat_n(10 + 2 * count, usize::from(count)))
+                .extend([0u16, 100])
+                .extend(std::iter::repeat_n([2u16, 100], 100).flatten())
+                .extend([1u16, count])
+                .extend(std::iter::repeat_n(1u16, usize::from(count)));
+            let maxp = BeBuffer::new().extend([0u16, 0x5000, 3]);
+
+            let mut builder = FontBuilder::new();
+            builder.add_raw(Math::TAG, math.to_vec());
+            builder.add_raw(read_fonts::tables::maxp::Maxp::TAG, maxp.to_vec());
+            let data = builder.build();
+            let font = FontRef::new(&data).unwrap();
+            let plan = Plan::new(
+                &IntSet::from([GlyphId::new(1)]),
+                &IntSet::empty(),
+                &font,
+                SubsetFlags::default(),
+                &IntSet::empty(),
+                &IntSet::all(),
+                &IntSet::all(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+            );
+            (
+                plan.layout_ops_exceeded.contains(Math::TAG),
+                plan.glyphset_mathed.contains(GlyphId::new(2)),
+                subset_font(&font, &plan),
+            )
+        };
+
+        // 50 reads of the 404 byte construction are within 64 times the 628 bytes of the table
+        let (ops_exceeded, closed_over, output) = subset(50);
+        assert!(!ops_exceeded);
+        assert!(closed_over);
+        assert!(output.is_ok());
+
+        // but 300 reads are not within 64 times 1628 bytes
+        let (ops_exceeded, closed_over, output) = subset(300);
+        assert!(ops_exceeded);
+        assert!(!closed_over);
+        assert!(matches!(
+            output,
+            Err(SubsetError::SubsetTableError(tag)) if tag == Math::TAG
+        ));
     }
 
     #[test]
