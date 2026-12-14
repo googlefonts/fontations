@@ -207,8 +207,8 @@ impl<'a> Engine<'a> {
             RUTG => self.op_rutg()?,
             RDTG => self.op_rdtg()?,
             SANGW => self.op_sangw()?,
-            // Unsupported instruction, do nothing
-            AA => {}
+            // Adjust Angle is obsolete but still consumes one operand.
+            AA => self.op_pop()?,
             FLIPPT => self.op_flippt()?,
             FLIPRGON => self.op_fliprgon()?,
             FLIPRGOFF => self.op_fliprgoff()?,
@@ -240,5 +240,21 @@ impl<'a> Engine<'a> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{MockEngine, Program, ProgramState};
+
+    #[test]
+    fn adjust_angle_consumes_one_operand() {
+        let mut mock = MockEngine::new();
+        let mut engine = mock.engine();
+        // PUSHB[2] 42 7, AA, DEPTH
+        let code = [0xB1, 42, 7, 0x7F, 0x24];
+        engine.program = ProgramState::new(&[], &[], &code, Program::Glyph);
+        engine.run().unwrap();
+        assert_eq!(engine.value_stack.values(), &[42, 1]);
     }
 }
