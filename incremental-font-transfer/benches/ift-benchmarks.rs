@@ -3,6 +3,7 @@
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
 use font_types::{Fixed, Tag};
 use incremental_font_transfer::patch_group::{PatchGroup, UrlStatus};
+use incremental_font_transfer::patch_intersection_checker::PatchIntersectionChecker;
 use incremental_font_transfer::patchmap::{
     DesignSpace, FeatureSet, PatchMap, PatchUrl, SubsetDefinition,
 };
@@ -241,6 +242,14 @@ fn bench_patch_map_new(c: &mut Criterion) {
                 b.iter(|| PatchMap::new(font).unwrap());
             },
         );
+
+        c.bench_with_input(
+            BenchmarkId::new("patch-intersection-checker/new", entry.name),
+            &base_font,
+            |b, font| {
+                b.iter(|| PatchIntersectionChecker::new(font).unwrap());
+            },
+        );
     }
 }
 
@@ -266,6 +275,21 @@ fn bench_has_intersecting_patches_false(c: &mut Criterion) {
                 b.iter(|| map.has_intersecting_patches(subset));
             },
         );
+
+        let satisfied_checker =
+            PatchIntersectionChecker::new(&FontRef::new(&satisfied_bytes).unwrap()).unwrap();
+        assert!(!satisfied_checker.has_intersecting_patches(&initial_subset));
+
+        c.bench_with_input(
+            BenchmarkId::new(
+                "patch-intersection-checker/has-intersecting/false",
+                entry.name,
+            ),
+            &(&satisfied_checker, &initial_subset),
+            |b, &(checker, subset)| {
+                b.iter(|| checker.has_intersecting_patches(subset));
+            },
+        );
     }
 }
 
@@ -289,6 +313,21 @@ fn bench_has_intersecting_patches_true(c: &mut Criterion) {
             &(&satisfied_map, &incremental_subset),
             |b, &(map, subset)| {
                 b.iter(|| map.has_intersecting_patches(subset));
+            },
+        );
+
+        let satisfied_checker =
+            PatchIntersectionChecker::new(&FontRef::new(&satisfied_bytes).unwrap()).unwrap();
+        assert!(satisfied_checker.has_intersecting_patches(&incremental_subset));
+
+        c.bench_with_input(
+            BenchmarkId::new(
+                "patch-intersection-checker/has-intersecting/true",
+                entry.name,
+            ),
+            &(&satisfied_checker, &incremental_subset),
+            |b, &(checker, subset)| {
+                b.iter(|| checker.has_intersecting_patches(subset));
             },
         );
     }
