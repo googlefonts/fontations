@@ -309,9 +309,9 @@ impl<'a> Charmap<'a> {
     /// Iterates over character codes and glyph IDs in the selected encoding.
     ///
     /// The `encoding` must come from this font's [`encodings`](Self::encodings).
-    /// Codes are returned as stored in the encoding; Mac Roman conversion and
-    /// symbol fallback are only used by the Unicode methods. Mappings to glyph
-    /// 0 are omitted.
+    /// Codes are returned as stored in the encoding. Mac Roman conversion and
+    /// symbol fallback are only used by the Unicode methods. Codes above
+    /// U+10FFFF and mappings to glyph 0 are omitted.
     pub fn codes(&self, encoding: Encoding) -> impl Iterator<Item = (u32, GlyphId)> + 'a {
         let this = *self;
         let type1 = match this.font.kind() {
@@ -353,7 +353,8 @@ impl<'a> Charmap<'a> {
             tables.codes(
                 encoding,
                 CmapIterLimits {
-                    max_char: u32::MAX,
+                    // Bound format 13 ranges before filtering out glyph 0.
+                    max_char: char::MAX as u32,
                     glyph_count: this.font.num_glyphs(),
                 },
             )
@@ -1445,6 +1446,10 @@ mod tests {
         let mut cmap = vec![0, 0, 0, 1, 0, platform, 0, encoding, 0, 0, 0, 12];
         cmap.extend_from_slice(&[0, 0, 1, 6, 0, 0]);
         cmap.extend_from_slice(&glyphs);
+        font_with_cmap(cmap)
+    }
+
+    fn font_with_cmap(cmap: Vec<u8>) -> Font {
         let source: Arc<dyn Fn(Tag) -> Option<Blob> + Send + Sync> = Arc::new(move |tag| {
             if tag == Tag::new(b"cmap") {
                 return Some(Blob::from(cmap.clone()));
@@ -1454,6 +1459,24 @@ mod tests {
                 .map(|data| Blob::from(data.as_bytes().to_vec()))
         });
         Font::new(source, 0).unwrap()
+    }
+
+    #[test]
+    fn codes_limits_format13_to_unicode_max() {
+        // One format 13 group mapping U+10FFFF through u32::MAX to glyph 1.
+        let mut cmap = vec![
+            0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 12, // Unicode, full repertoire
+            0, 13, 0, 0, 0, 0, 0, 28, 0, 0, 0, 0, 0, 0, 0, 1, // format 13 header
+        ];
+        cmap.extend_from_slice(&(char::MAX as u32).to_be_bytes());
+        cmap.extend_from_slice(&u32::MAX.to_be_bytes());
+        cmap.extend_from_slice(&1u32.to_be_bytes());
+        let font = font_with_cmap(cmap);
+        let charmap = font.charmap();
+        let encoding = charmap.encodings().next().unwrap();
+        let mut codes = charmap.codes(encoding);
+        assert_eq!(codes.next(), Some((char::MAX as u32, GlyphId::new(1))));
+        assert_eq!(codes.next(), None);
     }
 
     #[test]
