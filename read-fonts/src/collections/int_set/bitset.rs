@@ -257,6 +257,8 @@ impl U32Set {
             Err(info_index) => info_index,
         };
 
+        let mut removed = 0u64;
+        let mut emptied = false;
         loop {
             let Some(info) = self.page_map.get(info_index) else {
                 break;
@@ -267,18 +269,54 @@ impl U32Set {
 
             if info.major_value > end_major {
                 break;
-            } else if info.major_value == start_major {
+            }
+            let prev_len = page.len();
+            if info.major_value == start_major {
                 page.remove_range(start, Self::major_end(start_major).min(end));
+                removed += (prev_len - page.len()) as u64;
+                emptied |= page.is_empty();
+                if start_major == end_major {
+                    break;
+                }
             } else if info.major_value == end_major {
                 page.remove_range(Self::major_start(end_major), end);
+                removed += (prev_len - page.len()) as u64;
+                emptied |= page.is_empty();
                 break;
             } else {
                 page.clear();
+                removed += prev_len as u64;
+                emptied = true;
             }
             info_index += 1;
         }
 
-        self.recompute_length();
+        self.length -= removed;
+        if emptied {
+            self.remove_empty_pages();
+        }
+    }
+
+    /// Removes the pages that have no members, along with their `page_map` entries.
+    ///
+    /// Empty pages are copied by set operations and are stepped over one at a time by
+    /// [`Self::iter_from`] and [`Self::next_after`], so pages emptied by removing a range
+    /// are dropped, like harfbuzz's `hb_bit_set_t::del_range()` does with `del_pages()`.
+    fn remove_empty_pages(&mut self) {
+        let pages = &self.pages;
+        self.page_map.retain(|info| {
+            pages
+                .get(info.index as usize)
+                .is_some_and(|page| !page.is_empty())
+        });
+
+        let new_len = self.page_map.len();
+        if new_len == 0 {
+            self.pages.clear();
+        } else if new_len < self.pages.len() {
+            self.compact(new_len);
+            self.resize(new_len);
+        }
     }
 
     /// Returns true if val is a member of this set.
@@ -1408,7 +1446,7 @@ mod test {
         assert_eq!(bitset.next_after(u32::MAX), None);
 
         // Pages emptied by removal are skipped.
-        bitset.remove_range(512..=3001);
+        bitset.remove_all([512, 1250, 1300, 3001]);
         assert_eq!(bitset.next_after(64), Some(511));
         assert_eq!(bitset.next_after(511), Some(u32::MAX));
     }
@@ -1498,7 +1536,7 @@ mod test {
         assert_eq!(bitset.next_absent_after(2500), Some(2501));
 
         // Pages emptied by removal hold no members.
-        bitset.remove_range(1000..=2500);
+        bitset.remove_all(1000..=2500);
         assert_eq!(bitset.next_absent_after(999), Some(1000));
 
         // Every value up to u32::MAX is a member.
@@ -1679,6 +1717,53 @@ mod test {
         assert!(set.contains(0));
         set.remove_range(0..=10);
         assert!(!set.contains(0));
+    }
+
+    #[test]
+    fn remove_range_drops_emptied_pages() {
+        // One page per value, as in a set of glyph ids that are spaced a page apart.
+        let values = || (0..100).map(|i| 7 + i * PAGE_BITS);
+        let mut bitset = U32Set::empty();
+        bitset.extend(values());
+        assert_eq!(bitset.num_pages(), 100);
+
+        // The first page keeps a member, the second is emptied by a partial removal, the
+        // last one keeps a member and the pages in between are cleared.
+        let last = 7 + 99 * PAGE_BITS;
+        bitset.remove_range(PAGE_BITS + 1..=last - 1);
+        assert_eq!(bitset.num_pages(), 2);
+        assert_eq!(bitset.len(), 2);
+        assert_eq!(bitset.iter().collect::<Vec<u32>>(), vec![7, last]);
+        assert_eq!(bitset.next_after(7), Some(last));
+        assert!(bitset.contains(last));
+        assert!(!bitset.contains(7 + PAGE_BITS));
+
+        // The dropped pages can be populated again.
+        bitset.insert(7 + 50 * PAGE_BITS);
+        assert_eq!(bitset.num_pages(), 3);
+        assert_eq!(
+            bitset.iter().collect::<Vec<u32>>(),
+            vec![7, 7 + 50 * PAGE_BITS, last]
+        );
+
+        // An open-ended removal, like trimming glyph ids that are not in a font,
+        // leaves nothing behind for a union to copy.
+        let mut bitset = U32Set::empty();
+        bitset.extend(values());
+        bitset.remove_range(1000..=u32::MAX);
+        assert_eq!(bitset.num_pages(), 2);
+        assert_eq!(bitset.len(), 2);
+        assert_eq!(bitset.iter().collect::<Vec<u32>>(), vec![7, 519]);
+
+        let mut union = U32Set::from_iter([3]);
+        union.union(&bitset);
+        assert_eq!(union.num_pages(), 2);
+        assert_eq!(union.iter().collect::<Vec<u32>>(), vec![3, 7, 519]);
+
+        bitset.remove_range(0..=u32::MAX);
+        assert_eq!(bitset.num_pages(), 0);
+        assert_eq!(bitset.len(), 0);
+        assert!(bitset.is_empty());
     }
 
     #[test]
