@@ -1166,6 +1166,31 @@ mod tests {
     }
 
     #[test]
+    fn mdap_with_perpendicular_vectors() {
+        use crate::outline::glyf::hint::cleartype::ClearType;
+
+        for mode in [ClearType::Classic, ClearType::Enhanced] {
+            let mut mock = MockEngine::new();
+            let mut engine = mock.engine();
+            engine.graphics.cleartype.mode = mode;
+            engine.graphics.reset();
+            engine.graphics.zp0 = ZonePointer::Glyph;
+            engine.op_svtca(4).unwrap(); // SFVTCA[y], projection still along x
+            engine.set_point_f26dot6(1, 1, (132, 64));
+            engine.value_stack.push(1).unwrap();
+            engine.op_mdap(1).unwrap();
+            let zone = engine.graphics.zp0();
+            let classic = mode == ClearType::Classic;
+            assert_eq!(
+                zone.point(1).unwrap().y.to_bits(),
+                if classic { 60 } else { 64 }
+            );
+            assert_eq!(zone.is_touched(1, CoordAxis::Y).unwrap(), classic);
+            assert!(!zone.is_touched(1, CoordAxis::X).unwrap());
+        }
+    }
+
+    #[test]
     fn mdap() {
         let mut mock = MockEngine::new();
         let mut engine = mock.engine();

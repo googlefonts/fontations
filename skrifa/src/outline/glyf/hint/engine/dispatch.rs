@@ -38,7 +38,7 @@ impl<'a> Engine<'a> {
                 // Set backward compatibility mode. A font that needs its
                 // instructions for correct contours runs without it, as
                 // FreeType runs one.
-                if self.cleartype.is_hint_reliant {
+                if self.graphics.cleartype.is_hint_reliant {
                     self.graphics.backward_compatibility = false;
                 } else if self.graphics.target.preserve_linear_metrics() {
                     self.graphics.backward_compatibility = true;

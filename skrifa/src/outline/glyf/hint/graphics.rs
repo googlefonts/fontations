@@ -1,6 +1,8 @@
 //! Graphics state for the TrueType interpreter.
 
 use super::{
+    cleartype::ClearTypeState,
+    projection::MoveVector,
     round::RoundState,
     zone::{Zone, ZonePointer},
     F26Dot6, Point, Target,
@@ -46,8 +48,9 @@ pub struct GraphicsState<'a> {
     pub freedom_vector: Point<i32>,
     /// Current axis for point movement.
     pub freedom_axis: CoordAxis,
-    /// Dot product of freedom and projection vectors.
-    pub fdotp: i32,
+    /// Movement derived from the freedom and projection vectors.
+    pub move_vector: MoveVector,
+    pub cleartype: ClearTypeState,
     /// Determines the manner in which values are rounded.
     ///
     /// See <https://developer.apple.com/fonts/TrueType-Reference-Manual/RM04/Chap4.html#round%20state>
@@ -134,12 +137,14 @@ impl GraphicsState<'_> {
             retained,
             zones,
             is_composite,
+            cleartype,
             ..
         } = core::mem::take(self);
         *self = GraphicsState {
             retained,
             zones,
             is_composite,
+            cleartype,
             ..Default::default()
         };
         self.update_projection_state();
@@ -173,7 +178,8 @@ impl Default for GraphicsState<'_> {
             dual_proj_axis: CoordAxis::Both,
             freedom_vector: vector,
             freedom_axis: CoordAxis::Both,
-            fdotp: 0x4000,
+            move_vector: MoveVector::classic(vector, 0x4000),
+            cleartype: ClearTypeState::default(),
             round_state: RoundState::default(),
             rp0: 0,
             rp1: 0,

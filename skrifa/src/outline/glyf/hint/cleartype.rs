@@ -81,7 +81,8 @@ pub enum ClearType {
     Classic,
     /// A version 1 `gasp` table selects symmetric smoothing and grid fitting
     /// per size, and glyphs that opt out of backward compatibility keep
-    /// fractional horizontal positions.
+    /// fractional horizontal positions. Direct moves use FreeType 2.14's
+    /// move vector, suppressing movement and touches near perpendicularity.
     Enhanced,
 }
 

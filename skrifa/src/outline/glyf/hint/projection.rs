@@ -1,28 +1,80 @@
 //! Point projection.
 
-use super::graphics::{CoordAxis, GraphicsState};
+use super::{
+    cleartype::ClearType,
+    graphics::{CoordAxis, GraphicsState},
+    math,
+};
 use raw::types::{F26Dot6, Point};
+
+const ONE: i32 = 0x4000;
+const NEARLY_PARALLEL: i32 = 0x3FFE;
+const MIN_DOT: i32 = 0x400;
+
+/// Classic keeps the 2.14 freedom vector and divides at each move.
+/// Enhanced precomputes the 16.16 multiplier for each axis.
+#[derive(Copy, Clone, Debug)]
+pub struct MoveVector {
+    pub components: Point<i32>,
+    divisor: Option<i32>,
+}
+
+impl MoveVector {
+    pub fn classic(freedom: Point<i32>, dot: i32) -> Self {
+        Self {
+            components: freedom,
+            divisor: Some(if dot.abs() < MIN_DOT { ONE } else { dot }),
+        }
+    }
+
+    // Compute_Funcs in FreeType 2.14.3:
+    // <https://github.com/freetype/freetype/blob/VER-2-14-3/src/truetype/ttinterp.c#L2107-L2145>
+    fn enhanced(freedom: Point<i32>, dot: i32) -> Self {
+        let components = if dot >= NEARLY_PARALLEL {
+            freedom.map(|v| v * 4)
+        } else if dot.abs() < MIN_DOT {
+            Point::new(0, 0)
+        } else {
+            freedom.map(|v| v * 0x10000 / dot)
+        };
+        Self {
+            components,
+            divisor: None,
+        }
+    }
+
+    #[inline]
+    pub fn scale(self, distance: F26Dot6, component: i32) -> F26Dot6 {
+        F26Dot6::from_bits(match self.divisor {
+            Some(dot) => math::mul_div(distance.to_bits(), component, dot),
+            None => math::mul(distance.to_bits(), component),
+        })
+    }
+}
 
 impl GraphicsState<'_> {
     /// Updates cached state that is derived from projection vectors.
     pub fn update_projection_state(&mut self) {
-        // 1.0 in 2.14 fixed point.
-        const ONE: i32 = 0x4000;
-        // Based on Compute_Funcs() at
-        // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L2482>.
-        // FreeType uses function pointers to select between various "modes"
-        // but we use the CoordAxis type instead.
-        if self.freedom_vector.x == ONE {
-            self.fdotp = self.proj_vector.x;
-        } else if self.freedom_vector.y == ONE {
-            self.fdotp = self.proj_vector.y;
-        } else {
-            let px = self.proj_vector.x;
-            let py = self.proj_vector.y;
-            let fx = self.freedom_vector.x;
-            let fy = self.freedom_vector.y;
-            self.fdotp = (px * fx + py * fy) >> 14;
-        }
+        let fv = self.freedom_vector;
+        let pv = self.proj_vector;
+        let (movement, aligned) = match self.cleartype.mode {
+            ClearType::Classic => {
+                // Preserve the original axis shortcuts and truncation.
+                let dot = if fv.x == ONE {
+                    pv.x
+                } else if fv.y == ONE {
+                    pv.y
+                } else {
+                    (pv.x * fv.x + pv.y * fv.y) >> 14
+                };
+                (MoveVector::classic(fv, dot), dot == ONE)
+            }
+            ClearType::Enhanced => {
+                let dot = (pv.x * fv.x + pv.y * fv.y + 0x2000) >> 14;
+                (MoveVector::enhanced(fv, dot), dot >= NEARLY_PARALLEL)
+            }
+        };
+        self.move_vector = movement;
         self.proj_axis = CoordAxis::Both;
         if self.proj_vector.x == ONE {
             self.proj_axis = CoordAxis::X;
@@ -36,17 +88,12 @@ impl GraphicsState<'_> {
             self.dual_proj_axis = CoordAxis::Y;
         }
         self.freedom_axis = CoordAxis::Both;
-        if self.fdotp == ONE {
+        if aligned {
             if self.freedom_vector.x == ONE {
                 self.freedom_axis = CoordAxis::X;
             } else if self.freedom_vector.y == ONE {
                 self.freedom_axis = CoordAxis::Y;
             }
-        }
-        // At small sizes, fdotp can become too small resulting in overflows
-        // and spikes.
-        if self.fdotp.abs() < 0x400 {
-            self.fdotp = ONE;
         }
     }
 
@@ -127,6 +174,32 @@ fn dot14(ax: i32, ay: i32, bx: i32, by: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{super::math, CoordAxis, F26Dot6, GraphicsState, Point};
+
+    #[test]
+    fn enhanced_precomputes_the_move_vector() {
+        let mut state = GraphicsState {
+            freedom_vector: Point::new(11585, 11585),
+            proj_vector: Point::new(14654, 7327),
+            ..Default::default()
+        };
+        state.cleartype.mode = super::ClearType::Enhanced;
+        state.update_projection_state();
+        // The rounded dot product is 15543. Truncating the multiplier
+        // before scaling gives 320, while a single mul_div gives 321.
+        let movement = state.move_vector;
+        assert_eq!(movement.components, Point::new(48847, 48847));
+        let distance = F26Dot6::from_bits(430);
+        assert_eq!(
+            movement.scale(distance, movement.components.x).to_bits(),
+            320
+        );
+
+        state.freedom_vector = Point::new(0x4000, 0);
+        state.proj_vector = Point::new(0x3FFE, 256);
+        state.update_projection_state();
+        assert_eq!(state.freedom_axis, CoordAxis::X);
+        assert_eq!(state.move_vector.components, Point::new(0x10000, 0));
+    }
 
     #[test]
     fn project_one_axis() {

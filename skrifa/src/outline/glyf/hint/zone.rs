@@ -391,20 +391,19 @@ impl GraphicsState<'_> {
         point_ix: usize,
         distance: F26Dot6,
     ) -> Result<(), HintErrorKind> {
-        let fv = self.freedom_vector;
-        let fdotp = self.fdotp;
+        let movement = self.move_vector;
         let axis = self.freedom_axis;
         let point = self.zone_mut(zone).original_mut(point_ix)?;
         match axis {
             CoordAxis::X => point.x += distance,
             CoordAxis::Y => point.y += distance,
             CoordAxis::Both => {
-                let distance = distance.to_bits();
-                if fv.x != 0 {
-                    point.x += F26Dot6::from_bits(math::mul_div(distance, fv.x, fdotp));
+                let v = movement.components;
+                if v.x != 0 {
+                    point.x += movement.scale(distance, v.x);
                 }
-                if fv.y != 0 {
-                    point.y += F26Dot6::from_bits(math::mul_div(distance, fv.y, fdotp));
+                if v.y != 0 {
+                    point.y += movement.scale(distance, v.y);
                 }
             }
         }
@@ -445,23 +444,23 @@ impl GraphicsState<'_> {
                 zone.touch(point_ix, CoordAxis::Y)?;
             }
             CoordAxis::Both => {
-                // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L1669>
-                let fv = self.freedom_vector;
-                let distance = distance.to_bits();
+                // Direct_Move tests the vector components for touches even
+                // when the distance rounds to zero.
+                let movement = self.move_vector;
+                let v = movement.components;
                 // A move measured along a horizontal projection vector is
                 // made even in backward compatibility mode. Comic Sans MS
                 // depends on it.
                 let horizontal = self.proj_vector.y == 0;
-                if fv.x != 0 {
+                if v.x != 0 {
                     if !back_compat || horizontal {
-                        point.x += F26Dot6::from_bits(math::mul_div(distance, fv.x, self.fdotp));
+                        point.x += movement.scale(distance, v.x);
                     }
                     zone.touch(point_ix, CoordAxis::X)?;
                 }
-                if fv.y != 0 {
+                if v.y != 0 {
                     if !back_compat_and_did_iup || horizontal {
-                        zone.point_mut(point_ix)?.y +=
-                            F26Dot6::from_bits(math::mul_div(distance, fv.y, self.fdotp));
+                        zone.point_mut(point_ix)?.y += movement.scale(distance, v.y);
                     }
                     zone.touch(point_ix, CoordAxis::Y)?;
                 }
@@ -522,9 +521,9 @@ impl GraphicsState<'_> {
         let point = zone_data.point(point_ix)?;
         let original_point = zone_data.original(point_ix)?;
         let distance = self.project(point, original_point);
-        let fv = self.freedom_vector;
-        let dx = F26Dot6::from_bits(math::mul_div(distance.to_bits(), fv.x, self.fdotp));
-        let dy = F26Dot6::from_bits(math::mul_div(distance.to_bits(), fv.y, self.fdotp));
+        let movement = self.move_vector;
+        let dx = movement.scale(distance, movement.components.x);
+        let dy = movement.scale(distance, movement.components.y);
         Ok(PointDisplacement {
             zone,
             point_ix,
@@ -790,6 +789,48 @@ mod tests {
         gs.move_zp2_point(point_ix, dx, dy, false).unwrap();
         let point = gs.zones[1].point(point_ix).unwrap();
         assert_eq!(point, orig_point + Point::new(dx, dy));
+    }
+
+    #[test]
+    fn enhanced_move_threshold() {
+        use super::super::cleartype::ClearType;
+
+        let mut mock = MockGraphicsState::new();
+        let mut gs = mock.graphics_state(1, 0);
+        gs.cleartype.mode = ClearType::Enhanced;
+        gs.backward_compatibility = false;
+        for (dot, dx) in [(-0x400, -16), (-0x3ff, 0), (0, 0), (0x3ff, 0), (0x400, 16)] {
+            gs.proj_vector = Point::new(dot, 0x3fe0);
+            gs.update_projection_state();
+            let before = gs.zones[1].point(0).unwrap();
+            let original = gs.zones[1].original(0).unwrap();
+            gs.zones[1].untouch(0, CoordAxis::Both).unwrap();
+            gs.move_point(ZonePointer::Glyph, 0, F26Dot6::from_bits(1))
+                .unwrap();
+            gs.move_original(ZonePointer::Glyph, 0, F26Dot6::from_bits(1))
+                .unwrap();
+            let zone = &gs.zones[1];
+            assert_eq!((zone.point(0).unwrap().x - before.x).to_bits(), dx);
+            assert_eq!((zone.original(0).unwrap().x - original.x).to_bits(), dx);
+            assert_eq!(zone.is_touched(0, CoordAxis::X).unwrap(), dx != 0);
+        }
+    }
+
+    #[test]
+    fn enhanced_shift_still_touches_along_freedom_vector() {
+        use super::super::cleartype::ClearType;
+
+        let mut mock = MockGraphicsState::new();
+        let mut gs = mock.graphics_state(1, 1);
+        gs.cleartype.mode = ClearType::Enhanced;
+        gs.proj_vector = math::normalize14(-1, 1);
+        gs.update_projection_state();
+        gs.zp2 = ZonePointer::Glyph;
+        let shift = gs.point_displacement(1).unwrap();
+        assert_eq!((shift.dx, shift.dy), (F26Dot6::ZERO, F26Dot6::ZERO));
+        gs.move_zp2_point(1, shift.dx, shift.dy, true).unwrap();
+        assert!(gs.zones[1].is_touched(1, CoordAxis::X).unwrap());
+        assert!(gs.zones[1].is_touched(1, CoordAxis::Y).unwrap());
     }
 
     #[test]
