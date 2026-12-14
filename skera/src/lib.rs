@@ -35,6 +35,9 @@ mod sbix;
 pub mod serialize;
 mod stat;
 mod unicode_closure;
+// Shared instancing foundation; consumers follow in separate changes.
+#[allow(dead_code)]
+mod variation_optimizer;
 mod variations;
 mod vmtx;
 mod vorg;
