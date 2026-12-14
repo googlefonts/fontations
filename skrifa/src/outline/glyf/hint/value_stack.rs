@@ -101,6 +101,21 @@ impl<'a> ValueStack<'a> {
         }
     }
 
+    /// Consume all point arguments before checking any references. A bad
+    /// reference can skip an instruction without leaving its points behind.
+    pub fn pop_loop_points(
+        &mut self,
+        count: u32,
+    ) -> Result<impl Iterator<Item = usize> + '_, HintErrorKind> {
+        let end = self.len;
+        if let Some(start) = end.checked_sub(count as usize) {
+            self.len = start;
+        } else if self.is_pedantic {
+            return Err(ValueStackUnderflow);
+        }
+        Ok(self.values[self.len..end].iter().rev().map(|&p| p as usize))
+    }
+
     /// Convenience method for instructions that expect values in 26.6 format.
     pub fn pop_f26dot6(&mut self) -> Result<F26Dot6, HintErrorKind> {
         Ok(F26Dot6::from_bits(self.pop()?))

@@ -59,6 +59,9 @@ impl Engine<'_> {
         let value = self.value_stack.pop_f26dot6()?;
         let p = self.value_stack.pop_usize()?;
         let gs = &mut self.graphics;
+        if !gs.is_pedantic && !gs.in_bounds([(gs.zp2, p)]) {
+            return Ok(());
+        }
         let projection = gs.project(gs.zp2().point(p)?, Default::default());
         gs.move_point(gs.zp2, p, value.wrapping_sub(projection))?;
         if gs.zp2.is_twilight() {
@@ -195,6 +198,17 @@ mod tests {
         engine.value_stack.push(1).unwrap();
         engine.op_gc(1).unwrap();
         assert_eq!(engine.value_stack.pop().unwrap(), 176);
+    }
+
+    #[test]
+    fn scfs_invalid_point() {
+        use super::super::HintErrorKind;
+        use raw::tables::glyf::bytecode::Opcode;
+        MockEngine::check_invalid_references(&[(
+            Opcode::SCFS,
+            &[32, 64],
+            HintErrorKind::InvalidPointIndex(32),
+        )]);
     }
 
     #[test]

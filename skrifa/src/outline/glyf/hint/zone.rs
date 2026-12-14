@@ -507,12 +507,20 @@ impl GraphicsState<'_> {
         Ok(())
     }
 
+    /// A bad reference point skips the entire shift in non-pedantic mode.
+    pub(crate) fn shift_displacement(
+        &self,
+        opcode: u8,
+    ) -> Result<Option<PointDisplacement>, HintErrorKind> {
+        match self.point_displacement(opcode) {
+            Err(InvalidPointIndex(_)) if !self.is_pedantic => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
     /// Computes the adjustment made to a point along the current freedom vector.
     /// See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L5126>
-    pub(crate) fn point_displacement(
-        &mut self,
-        opcode: u8,
-    ) -> Result<PointDisplacement, HintErrorKind> {
+    fn point_displacement(&self, opcode: u8) -> Result<PointDisplacement, HintErrorKind> {
         let (zone, point_ix) = if (opcode & 1) != 0 {
             (self.zp0, self.rp1)
         } else {
