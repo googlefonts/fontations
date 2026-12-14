@@ -77,11 +77,7 @@ impl<'a, 'b> SubsetTable<'a> for ArrayOfOffsets<'b, Strike<'b>, Offset32> {
                     s.pop_discard();
                     s.revert_snapshot(snap);
                 }
-                Err(err) => {
-                    s.pop_discard();
-                    s.revert_snapshot(snap);
-                    return Err(err);
-                }
+                Err(err) => return Err(err),
             }
         }
 
