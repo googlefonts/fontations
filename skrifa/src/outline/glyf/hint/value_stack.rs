@@ -184,17 +184,28 @@ impl<'a> ValueStack<'a> {
         self.push(b)
     }
 
+    /// Pop a one-based depth for CINDEX or MINDEX and resolve it against
+    /// the remaining stack. In non-pedantic mode each instruction handles
+    /// an invalid index differently.
+    fn pop_index(&mut self) -> Result<Option<usize>, HintErrorKind> {
+        let k = self.pop()?;
+        if k > 0 && k as usize <= self.len {
+            Ok(Some(self.len - k as usize))
+        } else if self.is_pedantic {
+            Err(HintErrorKind::InvalidStackValue(k))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Copy the indexed element to the top of the stack.
     ///
     /// Implements the CINDEX[] instruction.
     ///
     /// See <https://learn.microsoft.com/en-us/typography/opentype/spec/tt_instructions#copy-the-indexed-element-to-the-top-of-the-stack>
     pub fn copy_index(&mut self) -> Result<(), HintErrorKind> {
-        let top_ix = self.len.checked_sub(1).ok_or(ValueStackUnderflow)?;
-        let index = *self.values.get(top_ix).ok_or(ValueStackUnderflow)? as usize;
-        let element_ix = top_ix.checked_sub(index).ok_or(ValueStackUnderflow)?;
-        self.values[top_ix] = self.values[element_ix];
-        Ok(())
+        let value = self.pop_index()?.map_or(0, |ix| self.values[ix]);
+        self.push(value)
     }
 
     /// Moves the indexed element to the top of the stack.
@@ -203,15 +214,9 @@ impl<'a> ValueStack<'a> {
     ///
     /// See <https://learn.microsoft.com/en-us/typography/opentype/spec/tt_instructions#move-the-indexed-element-to-the-top-of-the-stack>
     pub fn move_index(&mut self) -> Result<(), HintErrorKind> {
-        let top_ix = self.len.checked_sub(1).ok_or(ValueStackUnderflow)?;
-        let index = *self.values.get(top_ix).ok_or(ValueStackUnderflow)? as usize;
-        let element_ix = top_ix.checked_sub(index).ok_or(ValueStackUnderflow)?;
-        let new_top_ix = top_ix.checked_sub(1).ok_or(ValueStackUnderflow)?;
-        let value = self.values[element_ix];
-        self.values
-            .copy_within(element_ix + 1..self.len, element_ix);
-        self.values[new_top_ix] = value;
-        self.len -= 1;
+        if let Some(ix) = self.pop_index()? {
+            self.values[ix..self.len].rotate_left(1);
+        }
         Ok(())
     }
 
@@ -330,6 +335,41 @@ mod tests {
     }
 
     #[test]
+    fn invalid_stack_indices() {
+        for k in [i32::MIN, -1, 0, 3, i32::MAX] {
+            for pedantic in [false, true] {
+                let mut copy = make_stack!(&mut [11, 22, k]);
+                let mut mov = make_stack!(&mut [11, 22, k]);
+                copy.is_pedantic = pedantic;
+                mov.is_pedantic = pedantic;
+                if pedantic {
+                    let error = Err(HintErrorKind::InvalidStackValue(k));
+                    assert_eq!(copy.copy_index(), error);
+                    assert_eq!(mov.move_index(), error);
+                    assert_eq!(copy.values(), &[11, 22]);
+                } else {
+                    copy.copy_index().unwrap();
+                    mov.move_index().unwrap();
+                    assert_eq!(copy.values(), &[11, 22, 0]);
+                }
+                assert_eq!(mov.values(), &[11, 22]);
+            }
+        }
+    }
+
+    #[test]
+    fn stack_index_endpoints() {
+        for k in [1, 2] {
+            let mut copy = make_stack!(&mut [11, 22, k]);
+            let mut mov = make_stack!(&mut [11, 22, k]);
+            copy.copy_index().unwrap();
+            mov.move_index().unwrap();
+            assert_eq!(copy.values(), &[11, 22, if k == 1 { 22 } else { 11 }]);
+            assert_eq!(mov.values(), if k == 1 { &[11, 22] } else { &[22, 11] });
+        }
+    }
+
+    #[test]
     fn roll() {
         let mut stack = make_stack!(&mut [1, 2, 3]);
         stack.roll().unwrap();
@@ -366,8 +406,11 @@ mod tests {
     #[test]
     fn move_index_avoid_overflow() {
         let mut stack = make_stack!(&mut [0]);
-        // Don't panic
-        let _ = stack.move_index();
+        assert_eq!(stack.move_index(), Err(HintErrorKind::InvalidStackValue(0)));
+        stack.is_pedantic = false;
+        stack.push(0).unwrap();
+        stack.move_index().unwrap();
+        assert!(stack.is_empty());
     }
 
     #[test]
