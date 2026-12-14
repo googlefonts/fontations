@@ -20,8 +20,8 @@ use crate::{
 /// <https://adobe-type-tools.github.io/font-tech-notes/pdfs/5177.Type2.pdf#page=33>
 pub const NESTING_DEPTH_LIMIT: u32 = 10;
 
-/// Maximum number of operations that can be processed during charstring
-/// evaluation.
+/// Work budget shared by a charstring and its subroutines. Each number or
+/// operator costs one unit, plus variable work for rolls, masks and blends.
 ///
 /// HarfBuzz limits this to 200,000
 /// (<https://github.com/harfbuzz/harfbuzz/blob/a6357ca3f7e73165ba8b201b65f1130059e34255/src/hb-limits.hh#L108>)
@@ -30,6 +30,11 @@ pub const NESTING_DEPTH_LIMIT: u32 = 10;
 ///
 /// FreeType only limits depth, not number of operations.
 const MAX_OPERATIONS: u32 = 1_000_000;
+
+fn charge(remaining: &mut u32, cost: u32) -> Result<(), Error> {
+    *remaining = remaining.checked_sub(cost).ok_or(Error::LimitExceeded)?;
+    Ok(())
+}
 
 /// Size of the transient array that `put` and `get` address.
 ///
@@ -359,8 +364,7 @@ struct Evaluator<'a> {
     stack: Stack,
     stack_ix: usize,
     in_seac: bool,
-    /// Number of operators or numbers processed so far
-    ops_done: u32,
+    ops_remaining: u32,
     /// The transient array that `put` and `get` address.
     storage: [Fixed; STORAGE_SIZE],
     /// The `BuildCharArray` of a multiple master font, sized on first use.
@@ -392,7 +396,7 @@ impl<'a> Evaluator<'a> {
             wx: Fixed::ZERO,
             stack_ix: 0,
             in_seac: false,
-            ops_done: 0,
+            ops_remaining: MAX_OPERATIONS,
             storage: [Fixed::ZERO; STORAGE_SIZE],
             build_char: smallvec::SmallVec::new(),
         }
@@ -422,10 +426,7 @@ impl<'a> Evaluator<'a> {
         let mut cursor = crate::FontData::new(charstring_data).cursor();
         let mut seen_endchar = false;
         while cursor.remaining_bytes() != 0 {
-            self.ops_done += 1;
-            if self.ops_done > MAX_OPERATIONS {
-                return Err(Error::LimitExceeded);
-            }
+            charge(&mut self.ops_remaining, 1)?;
             let b0 = cursor.read::<u8>()?;
             match b0 {
                 // See "3.2 Charstring Number Encoding" <https://adobe-type-tools.github.io/font-tech-notes/pdfs/5177.Type2.pdf#page=12>
@@ -525,7 +526,12 @@ impl<'a> Evaluator<'a> {
             Blend => {
                 if !self.is_type1 {
                     let blend_state = self.blend_state.as_ref().ok_or(Error::MissingResource)?;
-                    self.stack.apply_blend(blend_state)?;
+                    // Even a blend with no target values visits every region.
+                    self.stack
+                        .apply_blend_with_charge(blend_state, |operands| {
+                            let cost = blend_state.scalar_cost()?.saturating_add(operands as u32);
+                            charge(&mut self.ops_remaining, cost)
+                        })?;
                 }
             }
             // Return from the current subroutine
@@ -606,6 +612,10 @@ impl<'a> Evaluator<'a> {
                     i += 2;
                 }
                 self.stem_count += len / 2;
+                // Rebuilding a hint map can take quadratic work in the
+                // number of stems, including the implicit vstems above.
+                let stems = self.stem_count as u32;
+                charge(&mut self.ops_remaining, stems.saturating_mul(stems))?;
                 let count = self.stem_count.div_ceil(8);
                 let mask = cursor.read_array::<u8>(count)?;
                 if operator == HintMask {
@@ -952,6 +962,9 @@ impl<'a> Evaluator<'a> {
             Roll => {
                 let shift = self.stack.pop_i32()?;
                 let count = self.stack.pop_i32()?;
+                if count >= 2 && count as usize <= self.stack.len() {
+                    charge(&mut self.ops_remaining, count as u32)?;
+                }
                 self.stack.roll(count, shift)?;
             }
             Put => {
@@ -2356,6 +2369,59 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::LimitExceeded));
+    }
+
+    #[test]
+    fn variable_work_counts_toward_operation_limit() {
+        let check = |program: &[u8], budget| {
+            let mut sink = NullSink;
+            let mut eval = Evaluator::new(&NullContext(CharstringKind::Type2), None, &mut sink);
+            eval.ops_remaining = budget;
+            eval.evaluate(program)
+        };
+        // Four values, count, shift, roll and hlineto, plus four rotated values.
+        let roll = [140, 141, 142, 143, 143, 140, 12, 30, 6];
+        check(&roll, 12).unwrap();
+        assert!(matches!(check(&roll, 11), Err(Error::LimitExceeded)));
+
+        for mask in [19, 20] {
+            // Two implicit stems persist across both masks. Each mask
+            // costs four extra units even when the stack is empty.
+            let program = [140, 140, 140, 140, mask, 0xc0, mask, 0xc0];
+            check(&program, 14).unwrap();
+            assert!(matches!(check(&program, 13), Err(Error::LimitExceeded)));
+        }
+    }
+
+    #[test]
+    fn blend_charges_operands_and_regions_independently() {
+        let check = |regions: u16, program: &[u8], budget| {
+            // One variation data subtable referencing a single one-axis
+            // region zero or more times.
+            let mut data = vec![
+                0, 1, 0, 0, 0, 12, 0, 1, 0, 0, 0, 22, // store
+                0, 1, 0, 1, 0, 0, 0, 0, 0, 0, // region list
+                0, 0, 0, 0, // item count and word delta count
+            ];
+            data.extend_from_slice(&regions.to_be_bytes());
+            data.resize(data.len() + regions as usize * 2, 0);
+            let store = ItemVariationStore::read(FontData::new(&data)).unwrap();
+            let blend = BlendState::new(store, &[], 0).unwrap();
+            let mut sink = NullSink;
+            let mut eval =
+                Evaluator::new(&NullContext(CharstringKind::Type2), Some(blend), &mut sink);
+            eval.ops_remaining = budget;
+            eval.evaluate(program)
+        };
+        // Two targets and no regions. The first stack value is unrelated.
+        let program = [139, 140, 141, 141, 16, 6]; // blend, hlineto
+        check(0, &program, 8).unwrap();
+        assert!(matches!(check(0, &program, 7), Err(Error::LimitExceeded)));
+        // Zero targets still require visiting every region.
+        let program = [139, 16];
+        check(0, &program, 2).unwrap();
+        assert!(matches!(check(32, &program, 33), Err(Error::LimitExceeded)));
+        check(32, &program, 66).unwrap();
     }
 
     #[test]

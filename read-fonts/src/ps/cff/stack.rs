@@ -236,8 +236,16 @@ impl Stack {
     /// Apply the `blend` operator.
     ///
     /// See <https://learn.microsoft.com/en-us/typography/opentype/spec/cff2charstr#syntax-for-font-variations-support-operators>
-    #[inline(never)]
     pub fn apply_blend(&mut self, blend_state: &BlendState) -> Result<(), Error> {
+        self.apply_blend_with_charge(blend_state, |_| Ok(()))
+    }
+
+    #[inline(never)]
+    pub(crate) fn apply_blend_with_charge(
+        &mut self,
+        blend_state: &BlendState,
+        charge: impl FnOnce(usize) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         // When the blend operator is invoked, the stack will contain a set
         // of target values, followed by sets of deltas for those values for
         // each variation region, followed by the count of target values.
@@ -264,6 +272,7 @@ impl Stack {
         if self.len() < operand_count {
             return Err(Error::InvalidOperation);
         }
+        charge(operand_count)?;
         // The stack may contain more elements than necessary, so keep track of
         // our active range.
         let start = self.len() - operand_count;
