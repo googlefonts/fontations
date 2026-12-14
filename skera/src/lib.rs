@@ -30,6 +30,9 @@ mod os2;
 mod parsing_util;
 mod post;
 mod priority_queue;
+// Shared instancing foundation; consumers follow in separate changes.
+#[allow(dead_code)]
+mod rebase;
 mod repack;
 mod sbix;
 pub mod serialize;
