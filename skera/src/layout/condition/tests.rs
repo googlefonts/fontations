@@ -95,7 +95,7 @@ fn conditions_preserve_all_formats_and_remap_variable_values() {
         &output,
         crate::MAX_NESTING_LEVEL,
         &mut remaining,
-        &mut indices,
+        &mut CollectVariationIndicesContext::new(&plan, &mut indices),
     )
     .unwrap();
     assert_eq!(indices.iter().collect::<Vec<_>>(), [0x70008]);
@@ -224,7 +224,7 @@ fn condition_serialization_rejects_truncation_and_bounds_tree_work() {
         &table,
         crate::MAX_NESTING_LEVEL,
         &mut remaining,
-        &mut indices
+        &mut CollectVariationIndicesContext::new(&plan, &mut indices),
     )
     .is_err());
     assert!(indices.contains(0x10002));
@@ -258,12 +258,13 @@ fn feature_variations_collect_conditional_only_and_earlier_barrier_indices() {
     let table = FeatureVariations::read(FontData::new(&bytes)).unwrap();
     let features = [(0, 0)].into_iter().collect();
     let lookups = [(7, 0)].into_iter().collect();
+    let plan = Plan::default();
     let mut indices = IntSet::empty();
     collect_feature_variation_condition_indices(
         &table,
         &features,
         &lookups,
-        &mut indices,
+        &mut CollectVariationIndicesContext::new(&plan, &mut indices),
         &mut OpsBudget::new(table.offset_data()),
     );
     assert_eq!(indices.iter().collect::<Vec<_>>(), [0x10002]);
@@ -272,7 +273,7 @@ fn feature_variations_collect_conditional_only_and_earlier_barrier_indices() {
         &table,
         &features,
         &FastHashMap::default(),
-        &mut indices,
+        &mut CollectVariationIndicesContext::new(&plan, &mut indices),
         &mut OpsBudget::new(table.offset_data()),
     );
     assert!(indices.is_empty());
@@ -306,7 +307,7 @@ fn feature_variations_collect_conditional_only_and_earlier_barrier_indices() {
         &table,
         &features,
         &lookups,
-        &mut indices,
+        &mut CollectVariationIndicesContext::new(&plan, &mut indices),
         &mut OpsBudget::new(table.offset_data()),
     );
     assert_eq!(indices.iter().collect::<Vec<_>>(), [0x10002]);
@@ -356,14 +357,14 @@ fn feature_variations_conditions_share_one_budget() {
         let table = FeatureVariations::read(FontData::new(bytes)).unwrap();
         let mut indices = IntSet::empty();
         let mut budget = OpsBudget::new(table_data);
+        let mut plan = Plan::default();
         collect_feature_variation_condition_indices(
             &table,
             &features,
             &lookups,
-            &mut indices,
+            &mut CollectVariationIndicesContext::new(&plan, &mut indices),
             &mut budget,
         );
-        let mut plan = Plan::default();
         budget.record(Gsub::TAG, &mut plan);
         let exceeded = plan.layout_ops_exceeded.contains(Gsub::TAG);
         (indices.iter().collect::<Vec<_>>(), exceeded)
@@ -401,4 +402,48 @@ fn feature_variations_conditions_share_one_budget() {
     let data = FontData::new(&gsub);
     assert_eq!(collect(&bytes, data), (vec![0x10001, 0x20002], false));
     assert_eq!(subset(&bytes, data), Ok(()));
+}
+
+#[test]
+fn feature_variations_batch_descending_wide_condition_indices() {
+    let count = CollectVariationIndicesContext::MAX_DIRECT_PAGES + 16;
+    let total_conditions = count + 1;
+    let first_condition = 2 + 4 * total_conditions as u32;
+    let mut buf = BeBuffer::new()
+        .extend([1u16, 0])
+        .extend([1u32, 34, 16])
+        .extend([1u16, 0, 1, 0])
+        .push(12u32)
+        .extend([0u16, 1, 7])
+        .push(total_conditions as u16);
+    for i in 0..total_conditions as u32 {
+        buf = buf.push(first_condition + 8 * i);
+    }
+    let mut bytes = buf.to_vec();
+    for i in (0..count as u32).rev() {
+        bytes.extend(variable(1, (i << 9) | 1));
+    }
+    bytes.extend(variable(1, NO_VARIATION_INDEX));
+
+    let table = FeatureVariations::read(FontData::new(&bytes)).unwrap();
+    let features = [(0, 0)].into_iter().collect();
+    let lookups = FastHashMap::default();
+    let plan = Plan::default();
+    let mut indices = IntSet::from([0x0001_0005u32]);
+    let mut ctx = CollectVariationIndicesContext::new(&plan, &mut indices);
+    collect_feature_variation_condition_indices(
+        &table,
+        &features,
+        &lookups,
+        &mut ctx,
+        &mut OpsBudget::new(table.offset_data()),
+    );
+    assert!(!ctx.pending.is_empty());
+    drop(ctx);
+
+    assert_eq!(indices.len(), count as u64 + 1);
+    assert!(indices.contains(1));
+    assert!(indices.contains(0x0001_0005));
+    assert!(indices.contains(((count as u32 - 1) << 9) | 1));
+    assert!(!indices.contains(NO_VARIATION_INDEX));
 }

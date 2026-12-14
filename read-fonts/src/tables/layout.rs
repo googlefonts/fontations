@@ -604,9 +604,18 @@ impl CoverageFormat3<'_> {
                 .filter_map(|g| self.get(g).map(|_| g))
                 .collect()
         } else {
+            let mut prev = None;
             self.glyph_array()
                 .iter()
                 .map(|g| GlyphId::from(g.get()))
+                .take_while(|&g| {
+                    // Per the OpenType spec, glyph_array is sorted in strictly
+                    // ascending order; stop on broken/unsorted data to keep
+                    // IntSet inserts ascending (matching CoverageFormat2/4).
+                    let ordered = prev.is_none_or(|p| g > p);
+                    prev = Some(g);
+                    ordered
+                })
                 .filter(|g| glyphs.contains(*g))
                 .collect()
         }
@@ -1061,40 +1070,44 @@ impl ClassDefFormat3<'_> {
 
     #[cfg(feature = "std")]
     fn intersect_classes(&self, glyphs: &IntSet<GlyphId>) -> IntSet<u32> {
-        let mut out = IntSet::empty();
         if glyphs.is_empty() {
-            return out;
+            return IntSet::empty();
         }
         let start_glyph = self.start_glyph_id().to_u32();
         let class_values = self.class_value_array();
         if class_values.is_empty() {
+            let mut out = IntSet::empty();
             out.insert(0);
             return out;
         }
+        let mut classes = Vec::new();
         let end_glyph = start_glyph
             .saturating_add(class_values.len() as u32 - 1)
             .min(Uint24::MAX.to_u32());
         if glyphs.first().unwrap().to_u32() < start_glyph
             || glyphs.last().unwrap().to_u32() > end_glyph
         {
-            out.insert(0);
+            classes.push(0);
         }
         let range_len = (end_glyph - start_glyph + 1) as usize;
         if (range_len as u64) <= glyphs.len() {
             for (i, class) in class_values.iter().take(range_len).enumerate() {
                 if glyphs.contains(GlyphId::new(start_glyph + i as u32)) {
-                    out.insert(class.get().to_u32());
+                    classes.push(class.get().to_u32());
                 }
             }
         } else {
             for g in glyphs.range(GlyphId::new(start_glyph)..=GlyphId::new(end_glyph)) {
                 let idx = (g.to_u32() - start_glyph) as usize;
                 if let Some(class) = class_values.get(idx) {
-                    out.insert(class.get().to_u32());
+                    classes.push(class.get().to_u32());
                 }
             }
         }
-        out
+        // Format 3 class values are 24-bit and stored in glyph order; sorting
+        // before building the IntSet avoids quadratic page-map shifts.
+        classes.sort_unstable();
+        classes.into_iter().collect()
     }
 
     #[cfg(feature = "std")]
@@ -2657,5 +2670,39 @@ mod tests {
         let dense: IntSet<GlyphId> = (70_000..70_400).map(GlyphId::new).collect();
         assert!(cov3.intersects(&dense));
         assert_eq!(cov3.intersect_set(&dense).len(), 200);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn wide_classdef3_sorts_classes_and_coverage3_stops_at_unsorted() {
+        use font_test_data::bebuffer::BeBuffer;
+
+        // Format 3 ClassDef: glyphs 1..=3 with descending 24-bit classes across pages.
+        let bytes = [0, 3, 0, 0, 1, 0, 0, 3, 2, 0, 0, 1, 0, 0, 0, 0, 5];
+        let class = ClassDef::read(FontData::new(&bytes)).unwrap();
+        let set: IntSet<GlyphId> = [1, 2, 3, 4].map(GlyphId::new).into_iter().collect();
+        assert_eq!(
+            class.intersect_classes(&set).iter().collect::<Vec<_>>(),
+            [0, 5, 0x10000, 0x20000]
+        );
+
+        // Format 3 Coverage with unsorted 24-bit glyph IDs on the full-scan branch
+        // stops at the first out-of-order glyph (matching Format 2 and Format 4).
+        let cov3 = BeBuffer::new()
+            .push(3u16)
+            .push(Uint24::new(4))
+            .extend([0, 0x20000, 0x10000, 5].map(GlyphId24::new));
+        let cov3 = CoverageTable::read(FontData::new(&cov3)).unwrap();
+        let wide_set: IntSet<GlyphId> = [0, 5, 10, 0x10000, 0x20000, 0x30000]
+            .map(GlyphId::new)
+            .into_iter()
+            .collect();
+        assert_eq!(
+            cov3.intersect_set(&wide_set)
+                .iter()
+                .map(GlyphId::to_u32)
+                .collect::<Vec<_>>(),
+            [0, 0x20000]
+        );
     }
 }

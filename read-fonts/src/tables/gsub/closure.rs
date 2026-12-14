@@ -92,14 +92,131 @@ mod ctx {
         *budget >= 0
     }
 
+    /// Pending substitution outputs collected during one closure pass.
+    ///
+    /// Glyph ids at or past `num_glyphs` are dropped on insert so they never
+    /// allocate pages in the set. When the font may contain glyphs beyond 16
+    /// bits (`num_glyphs` is `None` or `> 65536`), outputs are buffered and
+    /// merged in sorted batches so wide glyph ids in font order cannot trigger
+    /// quadratic page-map shifts in [`IntSet`]. Standard 16-bit fonts insert
+    /// directly into `set` (at most 128 pages).
+    pub(super) struct OutputGlyphs {
+        set: IntSet<GlyphId>,
+        // Stored as raw `u32` so sorting reuses `slice::sort_unstable::<u32>`.
+        pending: Vec<u32>,
+        num_glyphs: Option<u32>,
+    }
+
+    impl OutputGlyphs {
+        const MIN_BATCH_LEN: usize = 1 << 16;
+
+        fn new(num_glyphs: Option<u32>) -> Self {
+            Self {
+                set: IntSet::empty(),
+                pending: Vec::new(),
+                num_glyphs,
+            }
+        }
+
+        #[inline]
+        fn use_direct(&self) -> bool {
+            self.num_glyphs.is_some_and(|n| n <= 65_536)
+        }
+
+        fn flush_threshold(&self) -> usize {
+            Self::MIN_BATCH_LEN
+                .max(self.set.num_pages().saturating_mul(4))
+                .min(1 << 20)
+        }
+
+        /// Flushes any buffered outputs into `self.set`. Returns the page-scan
+        /// cost (64 per 64-byte page) when merging into a non-empty `self.set`
+        /// so callers forcing early flushes can charge it against the closure
+        /// budget.
+        fn flush_pending(&mut self) -> u64 {
+            if self.pending.is_empty() {
+                return 0;
+            }
+            self.pending.sort_unstable();
+            if self.set.is_empty() {
+                self.set.extend(self.pending.drain(..).map(GlyphId::new));
+                0
+            } else {
+                let batch: IntSet<GlyphId> = self.pending.drain(..).map(GlyphId::new).collect();
+                self.set.union(&batch);
+                self.set.num_pages() as u64 * 64
+            }
+        }
+
+        #[inline]
+        pub(super) fn insert(&mut self, gid: GlyphId) {
+            let raw = gid.to_u32();
+            if self.num_glyphs.is_some_and(|n| raw >= n) {
+                return;
+            }
+            if self.use_direct() {
+                self.set.insert(gid);
+            } else {
+                self.push_pending(raw);
+            }
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn push_pending(&mut self, raw: u32) {
+            self.pending.push(raw);
+            if self.pending.len() >= self.flush_threshold() {
+                self.flush_pending();
+            }
+        }
+
+        pub(super) fn extend(&mut self, iter: impl IntoIterator<Item = GlyphId>) {
+            let iter = iter.into_iter();
+            if let Some(n) = self.num_glyphs {
+                if n <= 65_536 {
+                    self.set.extend(iter.filter(|g| g.to_u32() < n));
+                    return;
+                }
+            }
+            self.extend_pending(iter);
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn extend_pending(&mut self, iter: impl Iterator<Item = GlyphId>) {
+            let num_glyphs = self.num_glyphs;
+            for gid in iter {
+                let raw = gid.to_u32();
+                if num_glyphs.is_some_and(|n| raw >= n) {
+                    continue;
+                }
+                self.pending.push(raw);
+                if self.pending.len() >= self.flush_threshold() {
+                    self.flush_pending();
+                }
+            }
+        }
+
+        fn is_empty(&self) -> bool {
+            self.set.is_empty() && self.pending.is_empty()
+        }
+
+        pub(super) fn as_set(&mut self) -> &IntSet<GlyphId> {
+            self.flush_pending();
+            &self.set
+        }
+
+        fn clear(&mut self) {
+            self.set.clear();
+            self.pending.clear();
+        }
+    }
+
     pub(super) struct ClosureCtx<'a> {
         /// the current closure glyphs. This is updated as we go.
         pub(super) glyphs: &'a mut IntSet<GlyphId>,
         pub(super) active_glyphs_stack: Vec<IntSet<GlyphId>>,
-        pub(super) output: IntSet<GlyphId>,
-        /// If set, glyph ids at or past this are not in the font and are dropped
-        /// from the output when it is flushed.
-        num_glyphs: Option<u32>,
+        pub(super) output: OutputGlyphs,
         lookup_count: u16,
         nesting_level_left: usize,
         done_lookups_glyphs: FastHashMap<u16, DoneLookup>,
@@ -136,8 +253,7 @@ mod ctx {
             Self {
                 glyphs,
                 active_glyphs_stack: Vec::new(),
-                output: IntSet::empty(),
-                num_glyphs,
+                output: OutputGlyphs::new(num_glyphs),
                 lookup_count: 0,
                 nesting_level_left: MAX_RECURSION_DEPTH,
                 done_lookups_glyphs: Default::default(),
@@ -330,12 +446,17 @@ mod ctx {
                 if self.output.is_empty() || cur_active_glyphs.is_subset(self.glyphs) {
                     return true;
                 }
+                let flush_cost = self.output.flush_pending();
+                if flush_cost > 0 && !spend_budget(&mut self.budget, flush_cost) {
+                    return true;
+                }
+                let output = self.output.as_set();
                 let mut extra = if !cur_active_glyphs.is_inverted()
-                    && cur_active_glyphs.num_pages() < self.output.num_pages()
+                    && cur_active_glyphs.num_pages() < output.num_pages()
                 {
                     cur_active_glyphs.clone()
                 } else {
-                    let mut extra = self.output.clone();
+                    let mut extra = output.clone();
                     extra.intersect(cur_active_glyphs);
                     extra
                 };
@@ -387,16 +508,6 @@ mod ctx {
             self.output.insert(gid);
         }
 
-        // Drop output glyphs that are not in the font before they join the
-        // closure, so that they can't make other lookups reachable.
-        // ref: <https://github.com/harfbuzz/harfbuzz/blob/a69b43c1fd86f43d66f6d84e087d79a5b1e0cf04/src/hb-ot-layout-gsubgpos.hh#L190-L197>
-        fn trim_output(&mut self) {
-            if let Some(num_glyphs) = self.num_glyphs {
-                self.output
-                    .remove_range(GlyphId::new(num_glyphs)..=GlyphId::new(u32::MAX));
-            }
-        }
-
         /// The active glyphs of a lookup record that revisits a sequence index
         /// of a rule: the glyphs of the closure and its pending outputs, so
         /// that the record sees what the records before it substituted. None
@@ -408,19 +519,22 @@ mod ctx {
         /// copies, as in HarfBuzz.
         /// ref: <https://github.com/harfbuzz/harfbuzz/blob/86b216cc9/src/hb-ot-layout-gsubgpos.hh#L2533-L2549>
         pub(super) fn active_glyphs_with_output(&mut self) -> Option<IntSet<GlyphId>> {
-            let cost = self.glyphs.len().saturating_add(2 * self.output.len());
+            let flush_cost = self.output.flush_pending();
+            let output = self.output.as_set();
+            let cost = flush_cost
+                .saturating_add(self.glyphs.len())
+                .saturating_add(2 * output.len());
             if !spend_budget(&mut self.budget, cost) {
                 return None;
             }
-            self.trim_output();
             let mut active_glyphs = self.glyphs.clone();
-            active_glyphs.union(&self.output);
+            active_glyphs.union(output);
             Some(active_glyphs)
         }
 
         pub(super) fn flush(&mut self) {
-            self.trim_output();
-            self.glyphs.union(&self.output);
+            let output = self.output.as_set();
+            self.glyphs.union(output);
             self.output.clear();
             self.active_glyphs_stack.clear();
         }
@@ -434,16 +548,80 @@ mod ctx {
             let mut glyphs = [GlyphId::new(1)].into_iter().collect();
             let mut ctx = ClosureCtx::new(&mut glyphs, Some(22), usize::MAX);
             ctx.output.extend([GlyphId::new(2), GlyphId::new(30)]);
-            ctx.trim_output();
-            // Out-of-font glyph 30 is filtered; the global set is left untouched.
+            // Out-of-font glyph 30 is filtered on insert; the global set is left untouched.
             assert_eq!(
-                ctx.output.iter().map(GlyphId::to_u32).collect::<Vec<_>>(),
+                ctx.output
+                    .as_set()
+                    .iter()
+                    .map(GlyphId::to_u32)
+                    .collect::<Vec<_>>(),
                 [2]
             );
             assert_eq!(
                 ctx.glyphs().iter().map(GlyphId::to_u32).collect::<Vec<_>>(),
                 [1]
             );
+        }
+
+        #[test]
+        fn output_glyphs_filters_out_of_font_and_merges_descending_batches() {
+            let mut out = OutputGlyphs::new(Some(100));
+            // Out-of-font wide glyphs are dropped immediately without allocating pages.
+            for page in (1..=1000u32).rev() {
+                out.insert(GlyphId::new(page * 512));
+            }
+            assert!(out.is_empty());
+            assert_eq!(out.as_set().num_pages(), 0);
+
+            // Descending in-font wide glyphs across multiple flush boundaries merge cleanly.
+            let mut wide = OutputGlyphs::new(None);
+            let total = OutputGlyphs::MIN_BATCH_LEN + 100;
+            wide.extend((0..total as u32).rev().map(|i| GlyphId::new(i * 4)));
+            let set = wide.as_set();
+            assert_eq!(set.len(), total as u64);
+            assert_eq!(set.first(), Some(GlyphId::new(0)));
+            assert_eq!(set.last(), Some(GlyphId::new((total as u32 - 1) * 4)));
+        }
+
+        #[test]
+        fn early_output_flush_charges_page_scan_cost() {
+            let mut glyphs = IntSet::from([GlyphId::new(1)]);
+            let mut ctx = ClosureCtx::new(&mut glyphs, None, usize::MAX);
+            assert!(!ctx.is_lookup_done(0));
+
+            for page in 1..=4u32 {
+                ctx.add(GlyphId::new(page * 512));
+            }
+            assert_eq!(ctx.output.flush_pending(), 0);
+            assert_eq!(ctx.output.flush_pending(), 0);
+
+            // active_glyphs_with_output charges flush_cost (64 per page) plus copy/union cost.
+            ctx.add(GlyphId::new(5 * 512));
+            let before = ctx.budget;
+            let active = ctx.active_glyphs_with_output().unwrap();
+            assert_eq!(active.len(), 6);
+            assert_eq!(before - ctx.budget, 5 * 64 + 1 + 2 * 5);
+
+            ctx.add(GlyphId::new(6 * 512));
+            ctx.budget = 100;
+            assert!(ctx.active_glyphs_with_output().is_none());
+            assert!(ctx.budget_exceeded());
+
+            // is_lookup_done charges flush_cost (64 per page) on forced early flush.
+            ctx.budget = MAX_LAYOUT_CLOSURE_OPS;
+            ctx.add(GlyphId::new(7 * 512));
+            ctx.push_cur_active_glyphs(IntSet::from([GlyphId::new(7 * 512)]));
+            let before = ctx.budget;
+            assert!(!ctx.is_lookup_done(0));
+            assert_eq!(before - ctx.budget, 7 * 64);
+            ctx.pop_cur_done_glyphs();
+
+            ctx.budget = 100;
+            ctx.add(GlyphId::new(8 * 512));
+            ctx.push_cur_active_glyphs(IntSet::from([GlyphId::new(8 * 512)]));
+            assert!(ctx.is_lookup_done(0));
+            assert!(ctx.budget_exceeded());
+            ctx.pop_cur_done_glyphs();
         }
     }
 }

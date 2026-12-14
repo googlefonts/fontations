@@ -595,7 +595,9 @@ impl<T> IntSet<T> {
     /// Returns the number of pages this set stores, which is what its size in
     /// memory depends on.
     #[cfg(feature = "std")]
-    pub(crate) fn num_pages(&self) -> usize {
+    #[doc(hidden)]
+    #[inline]
+    pub fn num_pages(&self) -> usize {
         match &self.0 {
             Membership::Inclusive(s) | Membership::Exclusive(s) => s.num_pages(),
         }

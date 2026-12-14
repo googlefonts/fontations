@@ -22,7 +22,6 @@ impl<'a> SubsetTable<'a> for ClassDef<'a> {
         }
         let glyph_set = &plan.glyphset_gsub;
         let population = self.population();
-        let mut retained_classes = IntSet::empty();
         let mut pairs = Vec::with_capacity((glyph_set.len() as usize).min(population));
         let mut retain = |gid, class| {
             if class == 0
@@ -33,7 +32,6 @@ impl<'a> SubsetTable<'a> for ClassDef<'a> {
                 return;
             }
             if let Some(mapped) = map_gsub_glyph(&plan.glyph_map_gsub, gid) {
-                retained_classes.insert(class);
                 pairs.push((mapped.to_u32(), class));
             }
         };
@@ -98,15 +96,20 @@ impl<'a> SubsetTable<'a> for ClassDef<'a> {
         } else {
             glyph_set.len() as usize <= pairs.len()
         };
+        // The classes are in glyph order and can be 24 bits wide; sorting
+        // avoids quadratic page-map shifts in `IntSet`.
+        let mut retained_classes: Vec<_> = pairs.iter().map(|&(_, class)| class).collect();
+        retained_classes.sort_unstable();
+        retained_classes.dedup();
         // one entry per retained class, plus class 0
         let mut class_map = ClassMap::with_capacity_and_hasher(
-            retained_classes.len() as usize + 1,
+            retained_classes.len() + 1,
             foldhash::fast::FixedState::default(),
         );
         if !use_class_zero {
             class_map.insert(0, 0);
         }
-        for (next_class, class) in (u32::from(!use_class_zero)..).zip(retained_classes.iter()) {
+        for (next_class, class) in (u32::from(!use_class_zero)..).zip(retained_classes) {
             Uint24::checked_new(next_class)
                 .ok_or_else(|| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW))?;
             class_map.insert(class, next_class);
@@ -727,5 +730,29 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err, SerializeErrorFlags::SERIALIZE_ERROR_OTHER);
+    }
+
+    #[test]
+    fn extended_classdef_subsetting_remaps_descending_wide_classes() {
+        let input = BeBuffer::new()
+            .push(3u16)
+            .push(GlyphId24::new(1))
+            .push(Uint24::new(4))
+            .extend([0x30000, 0x20000, 0x10000, 5].map(Uint24::new))
+            .to_vec();
+        let plan = plan(&[(1, 1), (2, 2), (3, 3), (4, 4)]);
+        let (bytes, class_map) = subset(&input, &plan, &args()).unwrap();
+        let class_map = class_map.unwrap();
+        // Remapped classes preserve ascending order of original class values.
+        assert_eq!(class_map.get(&0), Some(&0));
+        assert_eq!(class_map.get(&5), Some(&1));
+        assert_eq!(class_map.get(&0x10000), Some(&2));
+        assert_eq!(class_map.get(&0x20000), Some(&3));
+        assert_eq!(class_map.get(&0x30000), Some(&4));
+        let table = ClassDef::read(FontData::new(&bytes)).unwrap();
+        assert_eq!(table.get(GlyphId::new(1)), 4);
+        assert_eq!(table.get(GlyphId::new(2)), 3);
+        assert_eq!(table.get(GlyphId::new(3)), 2);
+        assert_eq!(table.get(GlyphId::new(4)), 1);
     }
 }

@@ -443,6 +443,7 @@ impl U32Set {
     }
 
     #[cfg(any(feature = "std", test))]
+    #[inline]
     pub(crate) fn num_pages(&self) -> usize {
         self.pages.len()
     }
