@@ -11,6 +11,7 @@ use super::{
     },
     math, Engine, F26Dot6, HintErrorKind, OpResult,
 };
+use crate::outline::glyf::PHANTOM_POINT_COUNT;
 
 /// Scales the control value cut-in for the horizontal axis of native
 /// ClearType.
@@ -199,14 +200,10 @@ impl Engine<'_> {
         let point_disp = gs.point_displacement(opcode)?;
         let end = if gs.zp2.is_twilight() {
             gs.zp2().points.len()
-        } else if !gs.zp2().contours.is_empty() {
-            *gs.zp2()
-                .contours
-                .last()
-                .ok_or(HintErrorKind::InvalidContourIndex(0))? as usize
-                + 1
         } else {
-            0
+            // SHZ skips the trailing phantom points even when the
+            // contour endpoints are missing or inconsistent.
+            gs.zp2().points.len().saturating_sub(PHANTOM_POINT_COUNT)
         };
         for i in 0..end {
             if point_disp.zone != gs.zp2 || i != point_disp.point_ix {
@@ -1118,6 +1115,56 @@ mod tests {
             points,
             &[Point::new(4, 2), Point::new(132, -256), Point::new(4, 2),]
         );
+    }
+
+    #[test]
+    fn shz_ignores_contour_ends_and_preserves_phantoms() {
+        let cases: &[(usize, &[u16])] =
+            &[(7, &[]), (7, &[0]), (7, &[u16::MAX]), (4, &[0]), (3, &[0])];
+        for &(len, contours) in cases {
+            let mut points = [Point::default(); 7];
+            let mut mock = MockEngine::new();
+            let mut engine = mock.engine();
+            let gs = &mut engine.graphics;
+            gs.backward_compatibility = false;
+            gs.zp1 = ZonePointer::Twilight;
+            gs.zp1_mut().point_mut(0).unwrap().x = F26Dot6::ONE;
+            gs.zp2 = ZonePointer::Glyph;
+            gs.zp2_mut().points = &mut points[..len];
+            gs.zp2_mut().contours = contours;
+            engine.value_stack.push(1).unwrap();
+            engine.op_shz(0).unwrap();
+            for (i, point) in engine.graphics.zp2().points.iter().enumerate() {
+                let expected = if i + 4 < len {
+                    F26Dot6::ONE
+                } else {
+                    F26Dot6::ZERO
+                };
+                assert_eq!(
+                    point.x, expected,
+                    "point {i} of {len}, contours {contours:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shz_shifts_the_entire_twilight_zone() {
+        let mut mock = MockEngine::new();
+        let mut engine = mock.engine();
+        let gs = &mut engine.graphics;
+        gs.backward_compatibility = false;
+        gs.zp0 = ZonePointer::Glyph;
+        gs.zp0_mut().point_mut(0).unwrap().x = F26Dot6::ONE;
+        gs.zp2 = ZonePointer::Twilight;
+        engine.value_stack.push(0).unwrap();
+        engine.op_shz(1).unwrap();
+        assert!(engine
+            .graphics
+            .zp2()
+            .points
+            .iter()
+            .all(|p| p.x == F26Dot6::ONE));
     }
 
     #[test]
