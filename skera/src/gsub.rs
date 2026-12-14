@@ -10,7 +10,7 @@ use crate::FastHashMap;
 use crate::{
     collect_features_with_retained_subs, collect_layout_name_ids, collect_variable_feature_indices,
     find_duplicate_features,
-    layout::{OpsBudget, OpsWalk},
+    layout::{subset_extension_subtables, OpsBudget, OpsWalk},
     offset::SerializeSubset,
     prune_features, remap_feature_indices, remap_indices,
     serialize::{SerializeErrorFlags, Serializer},
@@ -302,7 +302,9 @@ impl<'a> SubsetTable<'a> for SubstitutionLookup<'_> {
             SubstitutionLookup::ChainContextual(inner) => {
                 inner.subtables().subset(plan, s, args)?
             }
-            SubstitutionLookup::Extension(inner) => inner.subtables().subset(plan, s, args)?,
+            SubstitutionLookup::Extension(inner) => {
+                subset_extension_subtables(&inner.subtables(), plan, s, args)?
+            }
             SubstitutionLookup::Reverse(inner) => inner.subtables().subset(plan, s, args)?,
         };
         s.copy_assign(lookup_count_pos, lookup_count);
@@ -809,6 +811,90 @@ mod test {
         assert!(subset(1).is_ok());
         assert!(matches!(
             subset(2),
+            Err(SubsetError::SubsetTableError(tag)) if tag == Gsub::TAG
+        ));
+    }
+
+    // Even when closure stops at MAX_LOOKUP_VISIT_COUNT (and glyph closure is
+    // disabled) before reaching a mixed Extension lookup,
+    // SubstitutionLookup::subset still rejects it.
+    #[test]
+    fn test_gsub_mixed_extension_lookup_past_visit_limit_fails_to_subset() {
+        use read_fonts::limits::MAX_LOOKUP_VISIT_COUNT;
+
+        let run = |second_type: u16| {
+            let empty_count = MAX_LOOKUP_VISIT_COUNT as usize + 1;
+            let lookup_count = (empty_count + 1) as u16;
+            let lookup_list_off = (46 + 8 + 4 + lookup_count as usize * 2) as u32;
+            let empty_lookup_off = (2 + lookup_count as usize * 4) as u32;
+            let ext_lookup_off = empty_lookup_off + 6;
+
+            let mut buf = BeBuffer::new()
+                // GSUB v1.2 header (26 bytes): legacy ScriptList/FeatureList, wide LookupList2.
+                .extend([1u16, 2, 26, 46, 0])
+                .extend([0u32, 0, 0, lookup_list_off])
+                // ScriptList at 26 (20 bytes)
+                .push(1u16)
+                .push(Tag::new(b"DFLT"))
+                .extend([8u16, 4, 0, 0, 0xFFFF, 1, 0])
+                // FeatureList at 46: 1 feature referencing all lookup_count lookups
+                .push(1u16)
+                .push(Tag::new(b"liga"))
+                .extend([8u16, 0, lookup_count]);
+            for i in 0..lookup_count {
+                buf = buf.push(i);
+            }
+            // LookupList2: empty_count offsets to empty lookup + 1 offset to Extension lookup
+            buf = buf.push(lookup_count);
+            for _ in 0..empty_count {
+                buf = buf.push(empty_lookup_off);
+            }
+            buf = buf
+                .push(ext_lookup_off)
+                // Empty SingleSubst lookup (6 bytes)
+                .extend([1u16, 0, 0])
+                // ExtensionSubst lookup with 2 subtables
+                .extend([7u16, 0, 2, 10, 18])
+                .extend([1u16, 1])
+                .push(16u32)
+                .extend([1u16, second_type])
+                .push(20u32)
+                .extend([1u16, 6, 1])
+                .extend([1u16, 1, 1]);
+
+            if second_type == 1 {
+                buf = buf.extend([1u16, 6, 1]).extend([1u16, 1, 2]);
+            } else {
+                buf = buf
+                    .extend([1u16, 8, 1, 14])
+                    .extend([1u16, 1, 2])
+                    .extend([2u16, 1, 2]);
+            }
+
+            let mut builder = FontBuilder::new();
+            builder.add_raw(Gsub::TAG, buf.to_vec());
+            let data = builder.build();
+            let font = FontRef::new(&data).unwrap();
+            let mut plan = Plan {
+                subset_flags: SubsetFlags::SUBSET_FLAGS_NO_LAYOUT_CLOSURE,
+                layout_scripts: IntSet::all(),
+                layout_features: IntSet::all(),
+                glyphset_gsub: IntSet::from([GlyphId::new(1), GlyphId::new(2)]),
+                glyph_map_gsub: vec![GlyphId::new(0), GlyphId::new(1), GlyphId::new(2)],
+                ..Default::default()
+            };
+            font.gsub()
+                .unwrap()
+                .closure_glyphs_lookups_features(&mut plan);
+            assert!(!plan.layout_ops_exceeded.contains(Gsub::TAG));
+            assert!(plan.gsub_lookups.contains_key(&(empty_count as u16)));
+
+            subset_font(&font, &plan)
+        };
+
+        assert!(run(1).is_ok());
+        assert!(matches!(
+            run(2),
             Err(SubsetError::SubsetTableError(tag)) if tag == Gsub::TAG
         ));
     }

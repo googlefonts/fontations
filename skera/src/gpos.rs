@@ -14,7 +14,7 @@ use crate::FastHashMap;
 use crate::{
     collect_features_with_retained_subs, collect_layout_name_ids, collect_variable_feature_indices,
     find_duplicate_features,
-    layout::{CountOps, OpsBudget, OpsWalk},
+    layout::{subset_extension_subtables, CountOps, OpsBudget, OpsWalk},
     offset::SerializeSubset,
     prune_features, remap_feature_indices, remap_indices,
     serialize::{SerializeErrorFlags, SerializeResultEmpty, Serializer},
@@ -284,7 +284,9 @@ impl<'a> SubsetTable<'a> for PositionLookup<'_> {
             PositionLookup::MarkToMark(inner) => inner.subtables().subset(plan, s, args)?,
             PositionLookup::Contextual(inner) => inner.subtables().subset(plan, s, args)?,
             PositionLookup::ChainContextual(inner) => inner.subtables().subset(plan, s, args)?,
-            PositionLookup::Extension(inner) => inner.subtables().subset(plan, s, args)?,
+            PositionLookup::Extension(inner) => {
+                subset_extension_subtables(&inner.subtables(), plan, s, args)?
+            }
         };
         s.copy_assign(lookup_count_pos, lookup_count);
 
@@ -651,6 +653,95 @@ mod test {
         ));
         assert!(matches!(
             subset(2, 5),
+            Err(SubsetError::SubsetTableError(tag)) if tag == Gpos::TAG
+        ));
+    }
+
+    // Even when closure_lookups stops at MAX_LOOKUP_VISIT_COUNT before reaching
+    // a mixed Extension lookup, PositionLookup::subset still rejects it.
+    #[test]
+    fn test_gpos_mixed_extension_lookup_past_visit_limit_fails_to_subset() {
+        use crate::subset_font;
+        use font_test_data::bebuffer::BeBuffer;
+        use read_fonts::{limits::MAX_LOOKUP_VISIT_COUNT, types::GlyphId};
+
+        let run = |first_type: u16| {
+            let empty_count = MAX_LOOKUP_VISIT_COUNT as usize + 1;
+            let lookup_count = (empty_count + 1) as u16;
+            let lookup_list_off = (46 + 8 + 4 + lookup_count as usize * 2) as u32;
+            let empty_lookup_off = (2 + lookup_count as usize * 4) as u32;
+            let ext_lookup_off = empty_lookup_off + 6;
+            let sub1_off = if first_type == 1 { 22u32 } else { 32u32 };
+
+            let mut buf = BeBuffer::new()
+                // GPOS v1.2 header (26 bytes): legacy ScriptList/FeatureList, wide LookupList2.
+                .extend([1u16, 2, 26, 46, 0])
+                .extend([0u32, 0, 0, lookup_list_off])
+                // ScriptList at 26 (20 bytes)
+                .push(1u16)
+                .push(Tag::new(b"DFLT"))
+                .extend([8u16, 4, 0, 0, 0xFFFF, 1, 0])
+                // FeatureList at 46: 1 feature referencing all lookup_count lookups
+                .push(1u16)
+                .push(Tag::new(b"kern"))
+                .extend([8u16, 0, lookup_count]);
+            for i in 0..lookup_count {
+                buf = buf.push(i);
+            }
+            // LookupList2: empty_count offsets to empty lookup + 1 offset to Extension lookup
+            buf = buf.push(lookup_count);
+            for _ in 0..empty_count {
+                buf = buf.push(empty_lookup_off);
+            }
+            buf = buf
+                .push(ext_lookup_off)
+                // Empty SinglePos lookup (6 bytes)
+                .extend([1u16, 0, 0])
+                // ExtensionPos lookup with 2 subtables
+                .extend([9u16, 0, 2, 10, 18])
+                .extend([1u16, first_type])
+                .push(16u32)
+                .extend([1u16, 1])
+                .push(sub1_off);
+
+            if first_type == 1 {
+                buf = buf.extend([1u16, 8, 4, 10]).extend([1u16, 1, 1]);
+            } else {
+                buf = buf
+                    .extend([1u16, 12, 4, 0, 1, 18])
+                    .extend([1u16, 1, 1])
+                    .extend([1u16, 2, 10]);
+            }
+            let buf = buf.extend([1u16, 8, 4, 20]).extend([1u16, 1, 2]);
+
+            let roboto = include_bytes!("../test-data/fonts/Roboto-Regular.ttf");
+            let mut builder = FontBuilder::new();
+            builder.add_raw(Gpos::TAG, buf.to_vec());
+            builder.copy_missing_tables(FontRef::new(roboto).unwrap());
+            let data = builder.build();
+            let font = FontRef::new(&data).unwrap();
+            let plan = Plan::new(
+                &IntSet::from([GlyphId::new(1), GlyphId::new(2)]),
+                &IntSet::empty(),
+                &font,
+                crate::SubsetFlags::default(),
+                &IntSet::empty(),
+                &IntSet::all(),
+                &IntSet::all(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+            );
+            // Closure hit MAX_LOOKUP_VISIT_COUNT before visiting the Extension lookup,
+            // so it stayed active in gpos_lookups without failing closure.
+            assert!(!plan.layout_ops_exceeded.contains(Gpos::TAG));
+            assert!(plan.gpos_lookups.contains_key(&(empty_count as u16)));
+
+            subset_font(&font, &plan)
+        };
+
+        assert!(run(1).is_ok());
+        assert!(matches!(
+            run(2),
             Err(SubsetError::SubsetTableError(tag)) if tag == Gpos::TAG
         ));
     }
