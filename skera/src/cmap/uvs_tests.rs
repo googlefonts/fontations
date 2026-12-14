@@ -113,6 +113,37 @@ fn uvs_subset_rejects_glyph_and_array_overflow() {
     }
 }
 
+/// A default UVS table whose declared range count doesn't fit its data fails
+/// serialization immediately (matching `copy_non_default_uvs` and HarfBuzz's
+/// `DefaultUVS::sanitize`) without walking every retained codepoint.
+#[test]
+fn uvs_subset_default_uvs_with_overstated_range_count() {
+    const NUM_RECORDS: u32 = 256;
+    for format in [14u16, 15] {
+        // Each selector record points at a default UVS table of its own, which
+        // holds only a numUnicodeValueRanges header with no following records.
+        let tables = 10 + 11 * NUM_RECORDS;
+        let mut data = format.to_be_bytes().to_vec();
+        data.extend_from_slice(&(tables + 4 * NUM_RECORDS).to_be_bytes());
+        data.extend_from_slice(&NUM_RECORDS.to_be_bytes());
+        for i in 0..NUM_RECORDS {
+            data.extend_from_slice(&(0xe0100 + i).to_be_bytes()[1..]);
+            data.extend_from_slice(&(tables + 4 * i).to_be_bytes());
+            data.extend_from_slice(&0u32.to_be_bytes());
+        }
+        for _ in 0..NUM_RECORDS {
+            data.extend_from_slice(&u32::MAX.to_be_bytes());
+        }
+        let source = CmapSubtable::read(FontData::new(&data)).unwrap();
+        let mut plan = Plan::default();
+        plan.unicodes.insert_range(0..=0x10ffff);
+        assert_eq!(
+            serialize_variant(&source, &plan),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR)
+        );
+    }
+}
+
 /// Repeats the single variation selector record of `data` (built by `format14` or
 /// `format15`) `num_records` times, with increasing selectors and all records naming
 /// the same default and non-default UVS tables.

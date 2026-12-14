@@ -119,9 +119,12 @@ pub(crate) struct Object {
 }
 
 impl Object {
+    // Frees the link storage rather than clearing it, as HarfBuzz's object_t::fini() does:
+    // the next object to take this pool slot may be packed and kept until the table is
+    // finished, and would hold on to room that was sized for an unrelated object.
     fn reset(&mut self) {
-        self.real_links.clear();
-        self.virtual_links.clear();
+        self.real_links = Vec::new();
+        self.virtual_links = Vec::new();
     }
 
     fn add_virtual_link(&mut self, obj_idx: ObjIdx) {
@@ -1982,5 +1985,45 @@ mod test {
         // another push to check that obj_idx=1 is released in previous revert_snapshot
         assert_eq!(s.push(), Ok(()));
         assert_eq!(s.current, Some(1));
+    }
+
+    // An object is released when it duplicates a packed one or is discarded. The object
+    // that takes its pool slot next must not inherit the room its links took up.
+    #[test]
+    fn test_released_object_frees_links() {
+        let mut s = Serializer::new(200).unwrap();
+        assert_eq!(s.push(), Ok(()));
+        assert_eq!(s.embed(1_u16), Ok(0));
+        assert_eq!(s.pop_pack(true), Some(0));
+
+        // the second of two identical objects with links is a duplicate and is released
+        for pool_idx in [1, 2] {
+            assert_eq!(s.push(), Ok(()));
+            assert_eq!(s.current, Some(pool_idx));
+            for _ in 0..32 {
+                let pos = s.embed(0_u16).unwrap();
+                assert_eq!(
+                    s.add_link(pos..pos + 2, 0, OffsetWhence::Head, 0, false),
+                    Ok(())
+                );
+            }
+            assert_eq!(s.pop_pack(true), Some(1));
+        }
+
+        // so is a discarded object, here with virtual links
+        assert_eq!(s.push(), Ok(()));
+        assert_eq!(s.current, Some(2));
+        assert_eq!(s.add_virtual_link(0), Ok(()));
+        s.pop_discard();
+
+        // an object without links gets the released slot and is packed
+        assert_eq!(s.push(), Ok(()));
+        assert_eq!(s.current, Some(2));
+        assert_eq!(s.embed(2_u16), Ok(0));
+        assert_eq!(s.pop_pack(true), Some(2));
+
+        let obj = s.object_pool.get_obj(2).unwrap();
+        assert_eq!(obj.real_links.capacity(), 0);
+        assert_eq!(obj.virtual_links.capacity(), 0);
     }
 }

@@ -86,3 +86,34 @@ fn major_version_2_reads_original_lists() {
     assert_eq!(gsub.feature_list().unwrap().feature_count(), 0);
     assert_eq!(gsub.lookup_list().unwrap().lookup_count(), 0);
 }
+
+#[test]
+fn mixed_extension_lookup_types_are_rejected() {
+    use font_test_data::bebuffer::BeBuffer;
+
+    let make_lookup = |first_type: u16, second_type: u16| {
+        BeBuffer::new()
+            // Lookup: type=7 (ExtensionSubst), flag=0, subTableCount=2, offsets=[10, 18]
+            .extend([7u16, 0, 2, 10, 18])
+            // ext0: format=1, extensionLookupType=first_type, offset=16
+            .extend([1u16, first_type])
+            .push(16u32)
+            // ext1: format=1, extensionLookupType=second_type, offset=8
+            .extend([1u16, second_type])
+            .push(8u32)
+    };
+
+    let uniform = make_lookup(1, 1);
+    let lookup = SubstitutionLookup::read(FontData::new(uniform.data())).unwrap();
+    assert!(matches!(
+        lookup.subtables(),
+        Ok(SubstitutionSubtables::Single(_))
+    ));
+
+    let mixed = make_lookup(1, 2);
+    let lookup = SubstitutionLookup::read(FontData::new(mixed.data())).unwrap();
+    assert!(matches!(
+        lookup.subtables(),
+        Err(ReadError::MalformedData(_))
+    ));
+}

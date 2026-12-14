@@ -5,6 +5,7 @@ use crate::{
     serialize::{Link, LinkWidth, ObjIdx},
 };
 use read_fonts::types::{FixedSize, Offset16, Scalar};
+use std::collections::hash_map::Entry;
 
 pub(super) struct DataBytes<'a> {
     bytes: &'a mut [u8],
@@ -155,21 +156,24 @@ impl Graph {
         lookup_type: u16,
         idx_map: &mut FastHashMap<ObjIdx, ObjIdx>,
     ) -> Result<ObjIdx, RepackError> {
-        let ext_idx = if let Some(idx) = idx_map.get(&subtable_idx) {
-            let subtable_v = self
-                .mut_vertex(subtable_idx)
-                .ok_or(RepackError::GraphErrorInvalidObjIndex)?;
-            subtable_v.remove_parent(lookup_idx, 1, false);
-            *idx
-        } else {
-            let idx = self.create_extension_subtable(subtable_idx, lookup_type)?;
-            idx_map.insert(subtable_idx, idx);
+        let ext_idx = match idx_map.entry(subtable_idx) {
+            Entry::Occupied(entry) => {
+                let subtable_v = self
+                    .mut_vertex(subtable_idx)
+                    .ok_or(RepackError::GraphErrorInvalidObjIndex)?;
+                subtable_v.remove_parent(lookup_idx, 1, false);
+                *entry.get()
+            }
+            Entry::Vacant(entry) => {
+                let idx = self.create_extension_subtable(subtable_idx, lookup_type)?;
+                entry.insert(idx);
 
-            let subtable_v = self
-                .mut_vertex(subtable_idx)
-                .ok_or(RepackError::GraphErrorInvalidObjIndex)?;
-            subtable_v.remap_parent(lookup_idx, idx);
-            idx
+                let subtable_v = self
+                    .mut_vertex(subtable_idx)
+                    .ok_or(RepackError::GraphErrorInvalidObjIndex)?;
+                subtable_v.remap_parent(lookup_idx, idx);
+                idx
+            }
         };
 
         for l in self.vertices[lookup_idx as usize].real_links.iter_mut() {

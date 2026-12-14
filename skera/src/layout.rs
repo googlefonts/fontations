@@ -7,7 +7,7 @@ use condition::condition_ops_budget;
 mod count_ops;
 mod extended;
 pub(crate) mod header;
-pub(crate) use count_ops::{count_gdef_ops, CountOps};
+pub(crate) use count_ops::{count_gdef_ops, count_math_ops, CountOps};
 #[cfg(test)]
 mod lookup_list_tests;
 mod lookup_variations;
@@ -2036,6 +2036,87 @@ impl<'a> SubsetTable<'a> for FeatureTableSubstitutionRecord {
     }
 }
 
+/// Subsets the subtables of a lookup. When `UNIFORM_VARIANT` is true (for
+/// Extension lookups), all non-null subtables must share the same enum variant
+/// (i.e. `extensionLookupType`).
+fn subset_lookup_subtables<'a, T, const UNIFORM_VARIANT: bool>(
+    subtables: &ArrayOfOffsets<'a, T, Offset16>,
+    plan: &Plan,
+    s: &mut Serializer,
+    args: T::ArgsForSubset,
+) -> Result<u16, SerializeErrorFlags>
+where
+    T: SubsetTable<
+            'a,
+            ArgsForSubset = (&'a SubsetState, &'a FontRef<'a>, &'a FastHashMap<u16, u16>),
+        > + Intersect
+        + CountOps
+        + FontRead<'a, Args = ()>
+        + 'a,
+{
+    // Any number of offsets can lead to one subtable, and to each of the tables
+    // below it, so the subtables are counted as they are visited, and what will
+    // be read of a subtable is counted before it is subset. HarfBuzz's sanitizer
+    // counts both for all the lookups of the table before it subsets any.
+    // ref: <https://github.com/harfbuzz/harfbuzz/blob/136b04439/src/hb-ot-layout-common.hh#L1418-L1452>
+    if !s.layout_walk().visit_subtables(subtables.len()) {
+        return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
+    }
+    let mut count = 0_u16;
+    let mut expected_variant = None;
+    for sub in subtables.iter().filter_map(|table| match table {
+        Err(ReadError::NullOffset) => None,
+        other => Some(other),
+    }) {
+        let sub = sub.map_err(|_| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR))?;
+        if UNIFORM_VARIANT {
+            let variant = mem::discriminant(&sub);
+            if *expected_variant.get_or_insert(variant) != variant {
+                return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
+            }
+        }
+        if !s
+            .layout_walk()
+            .intersects(&sub, &plan.glyphset_gsub)
+            .map_err(|_| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR))?
+        {
+            continue;
+        }
+        if !sub.count_ops(s.layout_walk(), &plan.glyphset_gsub) {
+            return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
+        }
+        let snap = s.snapshot();
+        let offset_pos = s.embed(0_u16)?;
+        match Offset16::serialize_subset(&sub, s, plan, args, offset_pos) {
+            Ok(_) => count += 1,
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY) => s.revert_snapshot(snap),
+            Err(e) => {
+                s.revert_snapshot(snap);
+                return Err(e);
+            }
+        }
+    }
+    Ok(count)
+}
+
+pub(crate) fn subset_extension_subtables<'a, T>(
+    subtables: &ArrayOfOffsets<'a, T, Offset16>,
+    plan: &Plan,
+    s: &mut Serializer,
+    args: T::ArgsForSubset,
+) -> Result<u16, SerializeErrorFlags>
+where
+    T: SubsetTable<
+            'a,
+            ArgsForSubset = (&'a SubsetState, &'a FontRef<'a>, &'a FastHashMap<u16, u16>),
+        > + Intersect
+        + CountOps
+        + FontRead<'a, Args = ()>
+        + 'a,
+{
+    subset_lookup_subtables::<T, true>(subtables, plan, s, args)
+}
+
 impl<'a, T> SubsetTable<'a> for ArrayOfOffsets<'a, T, Offset16>
 where
     T: SubsetTable<
@@ -2054,43 +2135,7 @@ where
         s: &mut Serializer,
         args: Self::ArgsForSubset,
     ) -> Result<Self::Output, SerializeErrorFlags> {
-        // Any number of offsets can lead to one subtable, and to each of the tables
-        // below it, so the subtables are counted as they are visited, and what will
-        // be read of a subtable is counted before it is subset. HarfBuzz's sanitizer
-        // counts both for all the lookups of the table before it subsets any.
-        // ref: <https://github.com/harfbuzz/harfbuzz/blob/136b04439/src/hb-ot-layout-common.hh#L1418-L1452>
-        if !s.layout_walk().visit_subtables(self.len()) {
-            return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
-        }
-        let mut count = 0_u16;
-        for sub in self.iter().filter_map(|table| match table {
-            Err(ReadError::NullOffset) => None,
-            other => Some(other),
-        }) {
-            let sub =
-                sub.map_err(|_| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR))?;
-            if !s
-                .layout_walk()
-                .intersects(&sub, &plan.glyphset_gsub)
-                .map_err(|_| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR))?
-            {
-                continue;
-            }
-            if !sub.count_ops(s.layout_walk(), &plan.glyphset_gsub) {
-                return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
-            }
-            let snap = s.snapshot();
-            let offset_pos = s.embed(0_u16)?;
-            match Offset16::serialize_subset(&sub, s, plan, args, offset_pos) {
-                Ok(_) => count += 1,
-                Err(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY) => s.revert_snapshot(snap),
-                Err(e) => {
-                    s.revert_snapshot(snap);
-                    return Err(e);
-                }
-            }
-        }
-        Ok(count)
+        subset_lookup_subtables::<T, false>(self, plan, s, args)
     }
 }
 

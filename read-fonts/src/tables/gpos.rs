@@ -191,15 +191,21 @@ impl<'a> PositionLookup<'a> {
                 offsets, data,
             ))),
             9 => {
-                // look through subtable offsets to try and find a lookup type.
-                // this is robust in the case where the first subtable offset is
-                // malformed, but a later one is okay.
-                let Some(lookup_type) = offsets.iter().find_map(|off| {
-                    off.get()
-                        .resolve::<ExtensionPosFormat1<()>>(data)
-                        .ok()
-                        .map(|ext| ext.extension_lookup_type())
-                }) else {
+                // Per the OpenType spec, all Extension subtables in a lookup
+                // must share the same extensionLookupType.
+                let mut lookup_type = None;
+                for off in offsets {
+                    let Ok(ext) = off.get().resolve::<ExtensionPosFormat1<()>>(data) else {
+                        continue;
+                    };
+                    let ext_type = ext.extension_lookup_type();
+                    if *lookup_type.get_or_insert(ext_type) != ext_type {
+                        return Err(ReadError::MalformedData(
+                            "Extension lookup subtables must have the same extensionLookupType",
+                        ));
+                    }
+                }
+                let Some(lookup_type) = lookup_type else {
                     return Ok(PositionSubtables::EmptyExtension);
                 };
 
@@ -491,5 +497,33 @@ mod tests {
         let SinglePos::Format1(_hmm) = inner.extension().unwrap_or_default() else {
             panic!("unexpected");
         };
+    }
+
+    #[test]
+    fn mixed_extension_lookup_types_are_rejected() {
+        use font_test_data::bebuffer::BeBuffer;
+
+        let make_lookup = |first_type: u16, second_type: u16| {
+            BeBuffer::new()
+                // Lookup: type=9 (ExtensionPos), flag=0, subTableCount=2, offsets=[10, 18]
+                .extend([9u16, 0, 2, 10, 18])
+                // ext0: format=1, extensionLookupType=first_type, offset=16
+                .extend([1u16, first_type])
+                .push(16u32)
+                // ext1: format=1, extensionLookupType=second_type, offset=8
+                .extend([1u16, second_type])
+                .push(8u32)
+        };
+
+        let uniform = make_lookup(2, 2);
+        let lookup = PositionLookup::read(FontData::new(uniform.data())).unwrap();
+        assert!(matches!(lookup.subtables(), Ok(PositionSubtables::Pair(_))));
+
+        let mixed = make_lookup(2, 1);
+        let lookup = PositionLookup::read(FontData::new(mixed.data())).unwrap();
+        assert!(matches!(
+            lookup.subtables(),
+            Err(ReadError::MalformedData(_))
+        ));
     }
 }

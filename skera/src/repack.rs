@@ -131,7 +131,7 @@ fn split_lookup_subtables_if_needed(
     }
 
     let num_subtables = lookup.num_subtables();
-    let mut ext_lookup_type_checked = false;
+    let mut ext_lookup_type = None;
     let mut all_subtables = Vec::with_capacity(num_subtables as usize * 2);
     for i in 0..num_subtables as u32 {
         let Some(subtable_idx) = graph.index_for_position(
@@ -141,13 +141,16 @@ fn split_lookup_subtables_if_needed(
             continue;
         };
 
-        if is_ext && !ext_lookup_type_checked {
+        if is_ext {
             let ext_table = ExtensionSubtable::from_graph(graph, subtable_idx)?;
-            lookup_type = ext_table.lookup_type();
-            if !splitting_supported_lookup_type(lookup_type, table_tag) {
-                return Ok(());
+            let sub_type = ext_table.lookup_type();
+            if *ext_lookup_type.get_or_insert(sub_type) != sub_type {
+                return Err(RepackError::ErrorReadTable);
             }
-            ext_lookup_type_checked = true;
+            lookup_type = sub_type;
+            if !splitting_supported_lookup_type(lookup_type, table_tag) {
+                continue;
+            }
         }
 
         all_subtables.push(subtable_idx);
@@ -2595,5 +2598,46 @@ pub(crate) mod test {
         let mut expected = Serializer::new(buf_size).unwrap();
         populate_serializer_with_liga_shared_coverage(&mut expected, 3, 2, 2, 16000);
         run_resolve_overflow_test(overflowing, expected, 20, true, false, Gsub::TAG);
+    }
+
+    #[test]
+    fn test_split_lookup_rejects_mixed_extension_types() {
+        let run = |first_type: u8, second_type: u8| {
+            let mut s = Serializer::new(4096).unwrap();
+            s.start_serialize().unwrap();
+            // Valid PairPosFormat1 (format=1, coverage, valueFormat1=0, valueFormat2=0,
+            // pairSetCount=0) so split_pairpos succeeds on sub0/sub1 when type == 2.
+            let cov = add_coverage(&mut s, 1, 1, false);
+            let add_pair_pos = |s: &mut Serializer| {
+                start_object(s, &1_u16.to_be_bytes(), 2);
+                add_offset(s, cov);
+                s.embed(0_u16).unwrap();
+                s.embed(0_u16).unwrap();
+                s.embed(0_u16).unwrap();
+                s.pop_pack(false).unwrap()
+            };
+            let sub0 = add_pair_pos(&mut s);
+            let sub1 = add_pair_pos(&mut s);
+            let ext0 = add_extension(&mut s, sub0, first_type, false);
+            let ext1 = add_extension(&mut s, sub1, second_type, false);
+
+            start_lookup(&mut s, 9, 2);
+            add_offset(&mut s, ext0);
+            add_offset(&mut s, ext1);
+            let lookup = finish_lookup(&mut s);
+
+            let lookup_list = add_lookup_list(&mut s, 1, &[lookup]);
+            add_gsub_gpos_header(&mut s, lookup_list);
+            s.end_serialize();
+
+            let mut graph = Graph::from_serializer(s).unwrap();
+            let mut visited = FastHashMap::default();
+            split_lookup_subtables_if_needed(&mut graph, Gpos::TAG, lookup, &mut visited)
+        };
+
+        assert!(run(1, 1).is_ok());
+        assert!(run(2, 2).is_ok());
+        assert!(matches!(run(2, 1), Err(RepackError::ErrorReadTable)));
+        assert!(matches!(run(1, 2), Err(RepackError::ErrorReadTable)));
     }
 }

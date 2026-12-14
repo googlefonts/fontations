@@ -13,6 +13,7 @@ use read_fonts::{
     types::{FixedSize, Offset32},
     FontRef, Offset, TopLevelTable,
 };
+use std::collections::hash_map::Entry;
 use write_fonts::FontBuilder;
 
 // reference: subset() for CPAL in Harfbuzz:
@@ -158,9 +159,9 @@ impl<'a> SubsetTable<'a> for &'a [ColorRecord] {
         let mut first_record_idx_map = FastHashMap::default();
         for first_record_idx in color_record_indices {
             let first_idx = first_record_idx.get();
-            if first_record_idx_map.contains_key(&first_idx) {
+            let Entry::Vacant(entry) = first_record_idx_map.entry(first_idx) else {
                 continue;
-            }
+            };
 
             for entry_idx in retained_entries.iter() {
                 let record_idx = first_idx + entry_idx;
@@ -172,7 +173,7 @@ impl<'a> SubsetTable<'a> for &'a [ColorRecord] {
                 s.embed(record.red())?;
                 s.embed(record.alpha())?;
             }
-            first_record_idx_map.insert(first_idx, new_idx);
+            entry.insert(new_idx);
             new_idx += num_palette_entries;
         }
         Ok(first_record_idx_map)

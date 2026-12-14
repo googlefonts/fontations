@@ -1,6 +1,7 @@
-//! Counts what the tables of GSUB, GPOS and GDEF reach through their offsets
+//! Counts what the tables of GSUB, GPOS, GDEF and MATH reach through their offsets
 
 use super::{for_each_intersected_coverage_index, OpsBudget, OpsWalk};
+use crate::math::kern_corners;
 use read_fonts::{
     collections::IntSet,
     tables::{
@@ -37,6 +38,11 @@ use read_fonts::{
             SequenceContextFormat5, SequenceContextFormat6, SequenceRule, SequenceRule2,
             SequenceRuleSet, SequenceRuleSet2, VariationIndex,
         },
+        math::{
+            GlyphAssembly, Math, MathConstants, MathGlyphConstruction, MathGlyphInfo,
+            MathItalicsCorrectionInfo, MathKern, MathKernInfo, MathTopAccentAttachment,
+            MathVariants,
+        },
     },
     types::{GlyphId, Scalar},
     ArrayOfNullableOffsets, ArrayOfOffsets, FontRead, Offset, ReadError,
@@ -58,6 +64,29 @@ pub(crate) fn count_gdef_ops(gdef: &Gdef, budget: &mut OpsBudget) -> bool {
         && gdef.lig_caret_list().count_all(walk, glyphs)
         && gdef.mark_attach_class_def().count_all(walk, glyphs)
         && gdef.mark_glyph_sets_def().count_all(walk, glyphs)
+}
+
+/// Counts everything a MATH table reaches through its offsets, as often as
+/// it is reached, against a walk of `budget`.
+///
+/// Any number of glyphs can share one MathGlyphConstruction or MathKern
+/// table, and the glyph closure, the collection of variation indices and the
+/// subsetter each read it once for every glyph that they keep. HarfBuzz's
+/// sanitizer walks the table like this before any of them, and rejects one
+/// that makes it read more than its budget.
+/// ref: <https://github.com/harfbuzz/harfbuzz/blob/4c4ae970/src/hb-ot-math-table.hh#L1252-L1261>
+///
+/// Returns false if the table version is unsupported or the walk ran out of budget.
+pub(crate) fn count_math_ops(math: &Math, budget: &mut OpsBudget) -> bool {
+    let walk = &mut budget.walk();
+    if math.version().major != 1 {
+        walk.exceed();
+        return false;
+    }
+    let glyphs = &IntSet::all();
+    math.math_constants().count_all(walk, glyphs)
+        && math.math_glyph_info().count_all(walk, glyphs)
+        && math.math_variants().count_all(walk, glyphs)
 }
 
 /// A table that counts its bytes, and those of every table it reaches through
@@ -274,6 +303,29 @@ count_ops! {
     Device;
     VariationIndex;
     MarkGlyphSets -> coverages;
+
+    MathConstants;
+    MathGlyphInfo -> math_italics_correction_info, math_top_accent_attachment,
+        extended_shape_coverage, math_kern_info;
+    MathItalicsCorrectionInfo -> coverage;
+    MathTopAccentAttachment -> top_accent_coverage;
+    MathKern;
+    MathVariants -> vert_glyph_coverage, horiz_glyph_coverage,
+        vert_glyph_constructions, horiz_glyph_constructions;
+    MathGlyphConstruction -> glyph_assembly;
+    GlyphAssembly;
+}
+
+impl CountOps for MathKernInfo<'_> {
+    fn count_ops(&self, walk: &mut OpsWalk, glyphs: &IntSet<GlyphId>) -> bool {
+        walk.visit(self)
+            && self.math_kern_coverage().count_all(walk, glyphs)
+            && self.math_kern_info_records().iter().all(|record| {
+                kern_corners(record, self.offset_data())
+                    .into_iter()
+                    .all(|kern| kern.count_all(walk, glyphs))
+            })
+    }
 }
 
 /// An array of offsets, of which a walk follows the ones it has a use for.
@@ -473,6 +525,50 @@ mod test {
         // but 20 reads are not within 64 times 280 bytes, though they would be without
         // either the CaretValues or the VariationIndex tables
         assert!(!within_budget(20));
+    }
+
+    #[test]
+    fn test_count_math_ops() {
+        // The `count` vertical construction offsets of a MathVariants lead to one
+        // MathGlyphConstruction of 100 variants.
+        let variants_within_budget = |count: u16| {
+            let data = BeBuffer::new()
+                .extend([1u16, 0, 0, 0, 10])
+                .extend([0u16, 414 + 2 * count, 0, count, 0])
+                .extend(std::iter::repeat_n(10 + 2 * count, usize::from(count)))
+                .extend([0u16, 100])
+                .extend(std::iter::repeat_n(1u16, 200))
+                .extend([2u16, 1, 1, count, 0]);
+            let math = Math::read(FontData::new(&data)).unwrap();
+            count_math_ops(&math, &mut OpsBudget::new(math.offset_data()))
+        };
+
+        // 50 reads of the 404 byte construction are within 64 times the 534 bytes of the table
+        assert!(variants_within_budget(50));
+        // but 200 reads are not within 64 times 834 bytes
+        assert!(!variants_within_budget(200));
+
+        // The four MathKern offsets of each of the `count` records of a MathKernInfo lead to
+        // one MathKern of 50 heights, which ends the table but for the last `cut` bytes.
+        let kerns_within_budget = |count: u16, cut: usize| {
+            let data = BeBuffer::new()
+                .extend([1u16, 0, 0, 10, 0])
+                .extend([0u16, 0, 0, 8])
+                .extend([4 + 8 * count, count])
+                .extend(std::iter::repeat_n(14 + 8 * count, 4 * usize::from(count)))
+                .extend([2u16, 1, 1, count, 0])
+                .push(50u16)
+                .extend(std::iter::repeat_n(0u16, 2 * 101));
+            let math = Math::read(FontData::new(&data[..data.len() - cut])).unwrap();
+            count_math_ops(&math, &mut OpsBudget::new(math.offset_data()))
+        };
+
+        // 40 reads of the 406 byte MathKern are within 64 times the 518 bytes of the table
+        assert!(kerns_within_budget(10, 0));
+        // but 120 reads are not within 64 times 678 bytes
+        assert!(!kerns_within_budget(30, 0));
+        // Truncated MathKern tables still count against the budget via their declared byte range.
+        assert!(!kerns_within_budget(200, 4));
     }
 
     #[test]
