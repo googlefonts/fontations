@@ -74,7 +74,6 @@ impl RoundState {
         use super::math;
         use RoundMode::*;
         let distance = distance.to_bits();
-        let round_bias = self.threshold.wrapping_sub(self.phase);
         let neg_distance = distance.wrapping_neg();
         let result = match self.mode {
             // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L1958>
@@ -118,52 +117,23 @@ impl RoundState {
                 }
             }
             // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L2145>
-            Super => {
-                if distance >= 0 {
-                    let val = (distance.wrapping_add(round_bias) & self.period.wrapping_neg())
-                        .wrapping_add(self.phase);
-                    if val < 0 {
-                        self.phase
-                    } else {
-                        val
-                    }
-                } else {
-                    let val = ((round_bias.wrapping_sub(distance)) & self.period.wrapping_neg())
-                        .wrapping_neg()
-                        .wrapping_sub(self.phase);
-                    if val > 0 {
-                        self.phase.wrapping_neg()
-                    } else {
-                        val
-                    }
-                }
-            }
             // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L2199>
-            Super45 => {
-                if distance >= 0 {
-                    let val = distance
-                        .wrapping_add(round_bias)
-                        .wrapping_div(self.period)
-                        .wrapping_mul(self.period)
-                        .wrapping_add(self.phase);
-                    if val < 0 {
-                        self.phase
-                    } else {
-                        val
-                    }
+            Super | Super45 => {
+                // The biased magnitude can exceed i32::MAX even when the
+                // final grid position fits. Keep it wide through the sign check.
+                let period = i64::from(self.period);
+                let phase = i64::from(self.phase);
+                let biased = i64::from(distance).abs() + i64::from(self.threshold) - phase;
+                let grid = if self.mode == Super {
+                    biased & -period
                 } else {
-                    let val = round_bias
-                        .wrapping_sub(distance)
-                        .wrapping_div(self.period)
-                        .wrapping_mul(self.period)
-                        .wrapping_neg()
-                        .wrapping_sub(self.phase);
-                    if val > 0 {
-                        self.phase.wrapping_neg()
-                    } else {
-                        val
-                    }
-                }
+                    // Unlike masking, division truncates toward zero.
+                    biased / period * period
+                };
+                let magnitude = grid + phase;
+                let magnitude = if magnitude < 0 { phase } else { magnitude };
+                let signed = if distance < 0 { -magnitude } else { magnitude };
+                signed.clamp(i32::MIN as i64, i32::MAX as i64) as i32
             }
             // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L1870>
             Off => distance,
@@ -246,6 +216,55 @@ mod tests {
                 ..Default::default()
             };
             let _ = state.round(value);
+        }
+    }
+
+    #[test]
+    fn super45_bias_can_exceed_i32_before_rounding() {
+        // S45ROUND 0x88. The last representable multiple of 90 is
+        // 2_147_483_610. Adding the threshold can cross i32::MAX
+        // without reaching the next multiple.
+        let mut state = RoundState {
+            mode: RoundMode::Super45,
+            period: 90,
+            threshold: 45,
+            phase: 0,
+        };
+        for (phase, expected) in [(0, 2_147_483_610), (22, 2_147_483_632)] {
+            state.phase = phase;
+            for offset in 0..=45 {
+                let positive = F26Dot6::from_bits(i32::MAX - offset);
+                let negative = F26Dot6::from_bits(i32::MIN + offset);
+                assert_eq!(state.round(positive).to_bits(), expected);
+                assert_eq!(state.round(negative).to_bits(), -expected);
+            }
+        }
+    }
+
+    #[test]
+    fn super_round_clamps_only_after_rounding() {
+        for (mode, period) in [(RoundMode::Super, 64), (RoundMode::Super45, 90)] {
+            let mut state = RoundState {
+                mode,
+                period,
+                threshold: period,
+                phase: 0,
+            };
+            for distance in [i32::MIN, i32::MAX] {
+                assert_eq!(
+                    state.round(F26Dot6::from_bits(distance)).to_bits(),
+                    distance
+                );
+            }
+            // A negative biased magnitude still rounds back to the phase.
+            state.phase = period / 4;
+            state.threshold = 0;
+            for sign in [-1, 1] {
+                assert_eq!(
+                    state.round(F26Dot6::from_bits(sign)).to_bits(),
+                    sign * state.phase
+                );
+            }
         }
     }
 
