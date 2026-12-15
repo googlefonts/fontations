@@ -156,32 +156,37 @@ impl Graph {
         lookup_type: u16,
         idx_map: &mut FastHashMap<ObjIdx, ObjIdx>,
     ) -> Result<ObjIdx, RepackError> {
-        let ext_idx = match idx_map.entry(subtable_idx) {
-            Entry::Occupied(entry) => {
-                let subtable_v = self
-                    .mut_vertex(subtable_idx)
-                    .ok_or(RepackError::GraphErrorInvalidObjIndex)?;
-                subtable_v.remove_parent(lookup_idx, 1, false);
-                *entry.get()
-            }
+        let (ext_idx, existing_ext) = match idx_map.entry(subtable_idx) {
+            Entry::Occupied(entry) => (*entry.get(), true),
             Entry::Vacant(entry) => {
                 let idx = self.create_extension_subtable(subtable_idx, lookup_type)?;
                 entry.insert(idx);
-
-                let subtable_v = self
-                    .mut_vertex(subtable_idx)
-                    .ok_or(RepackError::GraphErrorInvalidObjIndex)?;
-                subtable_v.remap_parent(lookup_idx, idx);
-                idx
+                (idx, false)
             }
         };
 
+        let mut replaced = 0usize;
         for l in self.vertices[lookup_idx as usize].real_links.iter_mut() {
             if l.obj_idx() == subtable_idx {
                 l.update_obj_idx(ext_idx);
+                replaced += 1;
             }
         }
-        self.vertices[ext_idx as usize].add_parent(lookup_idx, false);
+
+        let subtable_v = self
+            .mut_vertex(subtable_idx)
+            .ok_or(RepackError::GraphErrorInvalidObjIndex)?;
+        subtable_v.remove_parent(lookup_idx, replaced, false);
+        if !existing_ext {
+            subtable_v.add_parent(ext_idx, false);
+        }
+
+        let ext_v = self
+            .mut_vertex(ext_idx)
+            .ok_or(RepackError::GraphErrorInvalidObjIndex)?;
+        for _ in 0..replaced {
+            ext_v.add_parent(lookup_idx, false);
+        }
         Ok(ext_idx)
     }
 
@@ -304,5 +309,86 @@ impl Graph {
             *subtable_idx = new_ext_idx;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::{
+        graph::test::{add_object, add_offset, start_object},
+        serialize::Serializer,
+    };
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/5b104f8afefa1dc0e18d69d9094f0b1a87063a41>
+    #[test]
+    fn test_repeated_subtable_extension_promotion_preserves_parent_counts() {
+        let mut s = Serializer::new(1000).unwrap();
+        s.start_serialize().unwrap();
+        let subtable = add_object(&mut s, b"subt", 4, false);
+
+        // Lookup 0 has two repeated links to `subtable` (tests new extension creation).
+        start_object(&mut s, &[0, 5, 0, 0, 0, 2], 6);
+        add_offset(&mut s, subtable);
+        add_offset(&mut s, subtable);
+        let lookup0 = s.pop_pack(false).unwrap();
+
+        // Lookup 1 also has two repeated links to the same `subtable` (tests shared extension reuse).
+        start_object(&mut s, &[0, 5, 0, 0, 0, 2], 6);
+        add_offset(&mut s, subtable);
+        add_offset(&mut s, subtable);
+        let lookup1 = s.pop_pack(false).unwrap();
+
+        start_object(&mut s, &[0, 2], 2);
+        add_offset(&mut s, lookup0);
+        add_offset(&mut s, lookup1);
+        let lookup_list = s.pop_pack(false).unwrap();
+
+        start_object(&mut s, &[0, 1, 0, 0, 0, 0, 0, 0], 8);
+        add_offset(&mut s, lookup_list);
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        graph.update_parents().unwrap();
+
+        let mut idx_map = FastHashMap::default();
+        graph
+            .make_extension(lookup0, 5, Some(7), &mut idx_map)
+            .unwrap();
+        let ext_idx = *idx_map.get(&subtable).unwrap();
+        // Verify live parent counts immediately after promotion (before update_parents)
+        // so sort_shortest_distance doesn't see mismatched incoming_edges.
+        assert_eq!(graph.vertex(lookup0).unwrap().real_links().len(), 2);
+        assert_eq!(
+            graph.vertex(lookup0).unwrap().real_links()[0].obj_idx(),
+            ext_idx
+        );
+        assert_eq!(
+            graph.vertex(lookup0).unwrap().real_links()[1].obj_idx(),
+            ext_idx
+        );
+        assert_eq!(graph.vertex(ext_idx).unwrap().incoming_edges(), 2);
+        // 1 from ext_idx + 2 still from lookup1
+        assert_eq!(graph.vertex(subtable).unwrap().incoming_edges(), 3);
+        graph.sort_shortest_distance().unwrap();
+
+        graph
+            .make_extension(lookup1, 5, Some(7), &mut idx_map)
+            .unwrap();
+        assert_eq!(graph.vertex(lookup1).unwrap().real_links().len(), 2);
+        assert_eq!(
+            graph.vertex(lookup1).unwrap().real_links()[0].obj_idx(),
+            ext_idx
+        );
+        assert_eq!(
+            graph.vertex(lookup1).unwrap().real_links()[1].obj_idx(),
+            ext_idx
+        );
+        assert_eq!(graph.vertex(ext_idx).unwrap().incoming_edges(), 4);
+        assert_eq!(graph.vertex(subtable).unwrap().incoming_edges(), 1);
+
+        graph.sort_shortest_distance().unwrap();
+        graph.serialize().unwrap();
     }
 }

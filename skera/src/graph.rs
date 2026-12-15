@@ -430,30 +430,6 @@ impl Vertex {
         }
     }
 
-    fn remap_parent(&mut self, old_parent: ObjIdx, new_parent: ObjIdx) {
-        match &mut self.parents {
-            Parents::Empty => (),
-            Parents::Single(single_parent) => {
-                if old_parent != *single_parent {
-                    return;
-                }
-                self.parents = Parents::Single(new_parent);
-                if self.virtual_parents.remove(old_parent) {
-                    self.virtual_parents.insert(new_parent);
-                }
-            }
-            Parents::Multiple(ref mut parents_map) => {
-                let Some((_, v)) = parents_map.remove_entry(&old_parent) else {
-                    return;
-                };
-                parents_map.insert(new_parent, v);
-                if self.virtual_parents.remove(old_parent) {
-                    self.virtual_parents.insert(new_parent);
-                }
-            }
-        }
-    }
-
     fn iter_parents(&self) -> impl Iterator<Item = &ObjIdx> {
         let single_opt = match &self.parents {
             Parents::Single(ref val) => Some(val),
