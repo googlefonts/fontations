@@ -185,10 +185,9 @@ impl<'a> EntryIntersectionCache<'a> {
             return true;
         }
 
-        if entry.conjunctive_child_match {
-            self.all_children_intersect(entry)
-        } else {
-            self.some_children_intersect(entry)
+        match entry.child_match_mode {
+            ChildMatchMode::Conjunctive => self.all_children_intersect(entry),
+            ChildMatchMode::Disjunctive => self.some_children_intersect(entry),
         }
     }
 
@@ -462,7 +461,11 @@ impl<'a, 'b> EntryDecoder<'a, 'b> {
                 ));
             }
             entry.child_indices = it.collect();
-            entry.conjunctive_child_match = match_mode.conjunctive_match();
+            entry.child_match_mode = if match_mode.conjunctive_match() {
+                ChildMatchMode::Conjunctive
+            } else {
+                ChildMatchMode::Disjunctive
+            };
         }
 
         // Design space
@@ -1347,6 +1350,16 @@ impl SubsetDefinition {
     }
 }
 
+/// How an entry's `child_indices` are combined during intersection checking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ChildMatchMode {
+    /// Matches if at least one referenced child entry intersects.
+    #[default]
+    Disjunctive,
+    /// Matches if all referenced child entries intersect.
+    Conjunctive,
+}
+
 /// Stores a materialized version of an IFT patchmap entry.
 ///
 /// See: <https://w3c.github.io/IFT/Overview.html#patch-map-dfn>
@@ -1355,7 +1368,7 @@ struct Entry {
     // Key
     subset_definition: SubsetDefinition,
     child_indices: Vec<usize>,
-    conjunctive_child_match: bool,
+    child_match_mode: ChildMatchMode,
     ignored: bool,
 
     // Value
@@ -1370,7 +1383,7 @@ impl Entry {
         Entry {
             subset_definition: Default::default(),
             child_indices: vec![],
-            conjunctive_child_match: false,
+            child_match_mode: ChildMatchMode::Disjunctive,
             ignored: false,
             url: PatchUrl::new(""),
             preload_urls: vec![],
@@ -2588,7 +2601,7 @@ mod tests {
         let e1 = Entry {
             subset_definition: s1.clone(),
             child_indices: Default::default(),
-            conjunctive_child_match: Default::default(),
+            child_match_mode: Default::default(),
             ignored: false,
 
             url: url.clone(),
@@ -2599,7 +2612,7 @@ mod tests {
         let e2 = Entry {
             subset_definition: Default::default(),
             child_indices: Default::default(),
-            conjunctive_child_match: Default::default(),
+            child_match_mode: Default::default(),
             ignored: false,
 
             url: url.clone(),
@@ -2695,7 +2708,7 @@ mod tests {
         let e1 = Entry {
             subset_definition: s1.clone(),
             child_indices: Default::default(),
-            conjunctive_child_match: Default::default(),
+            child_match_mode: Default::default(),
             ignored: false,
 
             url: url.clone(),
@@ -2707,7 +2720,7 @@ mod tests {
         let e2 = Entry {
             subset_definition: Default::default(),
             child_indices: Default::default(),
-            conjunctive_child_match: Default::default(),
+            child_match_mode: Default::default(),
             ignored: false,
 
             url: url.clone(),
