@@ -203,6 +203,9 @@ fn collect_character_variant_name_ids(
     params: &CharacterVariantParams<'_>,
     name_ids: &mut IntSet<NameId>,
 ) {
+    if params.min_table_bytes().is_empty() {
+        return;
+    }
     // A zero name ID means there is no such name.
     for name_id in [
         params.feat_ui_label_name_id(),
@@ -1734,6 +1737,13 @@ impl SubsetTable<'_> for FeatureParams<'_> {
             FeatureParams::Size(table) => table.min_table_bytes(),
             FeatureParams::CharacterVariant(table) => table.min_table_bytes(),
         };
+        // CharacterVariantParams::read only checks the 14-byte fixed header;
+        // min_table_bytes returns empty if its trailing character array is
+        // truncated. Reject it instead of emitting a 0-byte object without
+        // setting an error on the serializer.
+        if bytes.is_empty() {
+            return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
+        }
         // FeatureParams are not counted along with the offsets that lead to them, so
         // any number of offsets can share one that is many times their size.
         s.check_ops(bytes.len())?;
@@ -3369,6 +3379,103 @@ mod test {
         assert_eq!(
             ss.subset(&plan, &mut s, ()),
             Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)
+        );
+        assert!(s.in_error());
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/4a60bf833326633866ba4bdfe8f0ceb60aa2f7c4>
+    #[test]
+    fn truncated_character_variant_feature_params_are_rejected() {
+        // 14-byte header (label name ID 300, char_count = 1) + 3-byte char 'A'.
+        let mut cv_bytes = character_variant_params([300, 0, 0], 0, 0);
+        cv_bytes[12..14].copy_from_slice(&1_u16.to_be_bytes());
+        cv_bytes.extend_from_slice(&[0x00, 0x00, 0x41]);
+        assert_eq!(cv_bytes.len(), 17);
+
+        let plan = Plan::default();
+        // Complete table succeeds (and collects its name ID).
+        let full = FeatureParams::CharacterVariant(
+            CharacterVariantParams::read(FontData::new(&cv_bytes)).unwrap(),
+        );
+        let mut s = Serializer::new(1024).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(full.subset(&plan, &mut s, ()), Ok(()));
+        assert!(!s.in_error());
+        assert_eq!(character_variant_name_ids(&cv_bytes), [300]);
+
+        // Zero-character table (14 bytes exact) still succeeds.
+        let empty_chars = character_variant_params([301, 0, 0], 0, 0);
+        let empty_chars_params = FeatureParams::CharacterVariant(
+            CharacterVariantParams::read(FontData::new(&empty_chars)).unwrap(),
+        );
+        let mut s = Serializer::new(1024).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(empty_chars_params.subset(&plan, &mut s, ()), Ok(()));
+        assert!(!s.in_error());
+
+        // Dropping the last byte truncates the character array while leaving
+        // the 14-byte header intact.
+        let truncated_bytes = &cv_bytes[..cv_bytes.len() - 1];
+        let truncated = FeatureParams::CharacterVariant(
+            CharacterVariantParams::read(FontData::new(truncated_bytes)).unwrap(),
+        );
+        let mut s = Serializer::new(1024).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            truncated.subset(&plan, &mut s, ()),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR)
+        );
+        assert!(s.in_error());
+        assert!(character_variant_name_ids(truncated_bytes).is_empty());
+
+        // Same truncated cv01 params inside a FeatureTableSubstitutionRecord
+        // alternate feature (matching HarfBuzz's test_feature_substitution_params_sanitize).
+        let feature_list_bytes = BeBuffer::new()
+            .push(1_u16)
+            .extend(*b"cv01")
+            .push(0_u16)
+            .to_vec();
+        let feature_list = FeatureList::read(FontData::new(&feature_list_bytes)).unwrap();
+        let mut feature_map = FastHashMap::default();
+        feature_map.insert(0_u16, 0_u16);
+
+        let build_subs = |params: &[u8]| -> Vec<u8> {
+            BeBuffer::new()
+                .extend([1_u16, 0, 1]) // FeatureTableSubstitution 1.0, 1 record
+                .push(0_u16) // featureIndex = 0 (cv01)
+                .push(12_u32) // alternateFeatureOffset = 12
+                .extend([4_u16, 0]) // Feature: featureParamsOffset = 4, lookupIndexCount = 0
+                .extend(params.iter().copied())
+                .to_vec()
+        };
+
+        let full_subs_bytes = build_subs(&cv_bytes);
+        let full_subs = FeatureTableSubstitution::read(FontData::new(&full_subs_bytes)).unwrap();
+        let mut s = Serializer::new(1024).unwrap();
+        s.start_serialize().unwrap();
+        let mut ctx = SubsetLayoutContext::new(Gsub::TAG, FontData::new(&full_subs_bytes));
+        assert_eq!(
+            full_subs.subset(
+                &plan,
+                &mut s,
+                (&feature_map, feature_list.feature_records(), &mut ctx)
+            ),
+            Ok(())
+        );
+        assert!(!s.in_error());
+
+        let trunc_subs_bytes = build_subs(truncated_bytes);
+        let trunc_subs = FeatureTableSubstitution::read(FontData::new(&trunc_subs_bytes)).unwrap();
+        let mut s = Serializer::new(1024).unwrap();
+        s.start_serialize().unwrap();
+        let mut ctx = SubsetLayoutContext::new(Gsub::TAG, FontData::new(&trunc_subs_bytes));
+        assert_eq!(
+            trunc_subs.subset(
+                &plan,
+                &mut s,
+                (&feature_map, feature_list.feature_records(), &mut ctx)
+            ),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR)
         );
         assert!(s.in_error());
     }
