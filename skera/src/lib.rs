@@ -70,7 +70,7 @@ use read_fonts::{
         fvar::Fvar,
         gasp,
         gdef::Gdef,
-        glyf::{Glyf, Glyph},
+        glyf::{is_hint_reliant, Glyf, Glyph},
         gpos::Gpos,
         gsub::Gsub,
         gvar::{Gvar, GvarExtended},
@@ -246,7 +246,8 @@ impl SubsetFlags {
     pub const SUBSET_FLAGS_DEFAULT: Self = Self(0x0000);
 
     /// If set hinting instructions will be dropped in the produced subset.
-    /// Otherwise hinting instructions will be retained.
+    /// Otherwise hinting instructions will be retained. This flag is ignored
+    /// for fonts whose hinting is required for correct rendering.
     pub const SUBSET_FLAGS_NO_HINTING: Self = Self(0x0001);
 
     /// If set glyph indices will not be modified in the produced subset.
@@ -308,6 +309,12 @@ impl SubsetFlags {
     #[inline]
     pub const fn contains(&self, other: Self) -> bool {
         (self.0 & other.0) == other.0
+    }
+
+    /// Removes the specified flags in-place.
+    #[inline]
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
     }
 }
 
@@ -647,6 +654,14 @@ impl Plan {
         name_languages: &IntSet<u16>,
         requested_glyph_map: &FastHashMap<GlyphId, GlyphId>,
     ) -> Result<Self, SubsetError> {
+        let mut flags = flags;
+        // Keep hinting for TrueType fonts whose instructions are required for
+        // correct rendering.
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/e4802120b6aa00dc08f3c02ce60d05088d928bf2>
+        if flags.contains(SubsetFlags::SUBSET_FLAGS_NO_HINTING) && is_hint_reliant(font) {
+            flags.remove(SubsetFlags::SUBSET_FLAGS_NO_HINTING);
+        }
+
         let mut this = Plan {
             glyphs_requested: input_gids.clone(),
             font_num_glyphs: get_font_num_glyphs(font),
@@ -3147,5 +3162,116 @@ mod test {
             assert_eq!(ctx.pending, [2]);
         }
         assert!(varidx_set.contains(2));
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/e4802120b6aa00dc08f3c02ce60d05088d928bf2>
+    #[test]
+    fn no_hinting_is_ignored_for_hint_reliant_fonts() {
+        let base_bytes = include_bytes!("../test-data/fonts/Roboto-Regular.abc.ttf");
+        let base_font = FontRef::new(base_bytes).unwrap();
+        let hint_tags = [CVT, FPGM, PREP];
+        let unicodes: IntSet<u32> = [b'a' as u32].into_iter().collect();
+
+        // A normal font drops its hinting tables when NO_HINTING is requested.
+        let base_plan = Plan::new(
+            &IntSet::empty(),
+            &unicodes,
+            &base_font,
+            SubsetFlags::SUBSET_FLAGS_NO_HINTING,
+            &IntSet::empty(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+        );
+        assert!(base_plan
+            .subset_flags
+            .contains(SubsetFlags::SUBSET_FLAGS_NO_HINTING));
+        let base_subset_bytes = subset_font(&base_font, &base_plan).unwrap();
+        let base_subset = FontRef::new(&base_subset_bytes).unwrap();
+        for tag in hint_tags {
+            assert!(base_font.data_for_tag(tag).is_some());
+            assert!(base_subset.data_for_tag(tag).is_none());
+        }
+
+        // Identified by family name ("MingLiU").
+        let mut builder = FontBuilder::new();
+        for record in base_font.table_directory().table_records() {
+            builder.add_raw(record.tag(), base_font.data_for_tag(record.tag()).unwrap());
+        }
+        let mut name = write_fonts::tables::name::Name::default();
+        name.name_record
+            .push(write_fonts::tables::name::NameRecord::new(
+                3,
+                1,
+                0x0409,
+                NameId::FAMILY_NAME,
+                "MingLiU".to_string().into(),
+            ));
+        builder.add_table(&name).unwrap();
+        let by_name_bytes = builder.build();
+        let by_name_font = FontRef::new(&by_name_bytes).unwrap();
+
+        let by_name_plan = Plan::new(
+            &IntSet::empty(),
+            &unicodes,
+            &by_name_font,
+            SubsetFlags::SUBSET_FLAGS_NO_HINTING,
+            &IntSet::empty(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+        );
+        assert!(!by_name_plan
+            .subset_flags
+            .contains(SubsetFlags::SUBSET_FLAGS_NO_HINTING));
+        let by_name_subset_bytes = subset_font(&by_name_font, &by_name_plan).unwrap();
+        let by_name_subset = FontRef::new(&by_name_subset_bytes).unwrap();
+        for tag in hint_tags {
+            assert!(
+                by_name_subset.data_for_tag(tag).is_some(),
+                "{tag} should be retained for hint-reliant family name"
+            );
+        }
+
+        // Identified by cvt/fpgm/prep checksums and lengths (MingLiU 1995).
+        let table_with_checksum = |checksum: u32, len: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; len];
+            buf[..4].copy_from_slice(&checksum.to_be_bytes());
+            buf
+        };
+        let mut builder = FontBuilder::new();
+        for record in base_font.table_directory().table_records() {
+            builder.add_raw(record.tag(), base_font.data_for_tag(record.tag()).unwrap());
+        }
+        builder.add_raw(CVT, table_with_checksum(0x05BCF058, 0x000002E4));
+        builder.add_raw(FPGM, table_with_checksum(0x28233BF1, 0x000087C4));
+        builder.add_raw(PREP, table_with_checksum(0xA344A1EA, 0x000001E1));
+        let by_id_bytes = builder.build();
+        let by_id_font = FontRef::new(&by_id_bytes).unwrap();
+
+        let by_id_plan = Plan::new(
+            &IntSet::empty(),
+            &unicodes,
+            &by_id_font,
+            SubsetFlags::SUBSET_FLAGS_NO_HINTING,
+            &IntSet::empty(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+        );
+        assert!(!by_id_plan
+            .subset_flags
+            .contains(SubsetFlags::SUBSET_FLAGS_NO_HINTING));
+        let by_id_subset_bytes = subset_font(&by_id_font, &by_id_plan).unwrap();
+        let by_id_subset = FontRef::new(&by_id_subset_bytes).unwrap();
+        for tag in hint_tags {
+            assert!(
+                by_id_subset.data_for_tag(tag).is_some(),
+                "{tag} should be retained for hint-reliant table checksums"
+            );
+        }
     }
 }
