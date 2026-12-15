@@ -1285,6 +1285,7 @@ impl Graph {
             queue,
             &self.vertices,
             obj_idx,
+            false,
             |_parent, _link, child, _depth| Ok(subgraph.insert(child)),
         )
     }
@@ -1298,6 +1299,7 @@ impl Graph {
             &mut self.ordering_scratch,
             &self.vertices,
             start_idx,
+            false,
             |_parent, _link, child, depth| {
                 if depth == 0 {
                     return Ok(true);
@@ -1315,6 +1317,11 @@ impl Graph {
         )
     }
 
+    // Sums the sizes of the nodes reachable from obj_idx through real links which are not in
+    // visited yet, and adds them to visited.
+    //
+    // Virtual links are not followed: they only constrain the order of two objects, and on a
+    // shared object they lead to nodes that belong to its other users.
     pub(crate) fn find_subgraph_size(
         &mut self,
         obj_idx: ObjIdx,
@@ -1325,20 +1332,26 @@ impl Graph {
         let mut size = 0;
         let vertices = &self.vertices;
         let sized_links = &mut self.sized_links;
-        traverse_directed_bfs(queue, vertices, obj_idx, |_parent, _link, child, depth| {
-            if *sized_links >= MAX_SIZED_LINKS {
-                return Err(RepackError::ErrorMaxOperationsExceeded);
-            }
-            *sized_links += 1;
-            if !visited.insert(child) {
-                return Ok(false);
-            }
+        traverse_directed_bfs(
+            queue,
+            vertices,
+            obj_idx,
+            true,
+            |_parent, _link, child, depth| {
+                if *sized_links >= MAX_SIZED_LINKS {
+                    return Err(RepackError::ErrorMaxOperationsExceeded);
+                }
+                *sized_links += 1;
+                if !visited.insert(child) {
+                    return Ok(false);
+                }
 
-            if let Some(v) = vertices.get(child as usize) {
-                size += v.table_size();
-            };
-            Ok(depth < max_depth as usize)
-        })?;
+                if let Some(v) = vertices.get(child as usize) {
+                    size += v.table_size();
+                };
+                Ok(depth < max_depth as usize)
+            },
+        )?;
         Ok(size)
     }
 
@@ -1354,8 +1367,12 @@ impl Graph {
     ) -> Result<(), RepackError> {
         // Note: this specifically requires a BFS based traversal to ensure we don't recurse through
         // a node that is accessible via both 32bit and non-32 bit links.
+        //
+        // Only real links can form 32 bit spaces, so virtual links are not traversed. This is
+        // called for every wide link: walking the virtual links of shared objects each time is
+        // quadratic.
         let mut visited = IntSet::empty();
-        traverse_directed_bfs(queue, vertices, obj_idx, |parent, link, child, _| {
+        traverse_directed_bfs(queue, vertices, obj_idx, true, |parent, link, child, _| {
             if *walked_links >= MAX_ROOT_SEARCH_LINKS {
                 return Err(RepackError::ErrorMaxOperationsExceeded);
             }
@@ -1560,6 +1577,7 @@ impl Graph {
             &mut self.ordering_scratch,
             &self.vertices,
             start_idx,
+            false,
             |_parent, _link, child, _depth| {
                 if index_map.contains_key(&child) || !visited.insert(child) {
                     return Ok(false);
@@ -2116,10 +2134,15 @@ impl Graph {
 //
 // This traversal does not use a visited set internally, it is the responsibility of visit_edge
 // to track and filter visited nodes if required for the particular traversal.
+//
+// If real_links_only is set then virtual links are not enumerated at all. A shared object can
+// carry a virtual link for each of its users, so traversals which are run once per user and
+// have no use for the virtual links should set this.
 fn traverse_directed_bfs<VisitEdgeFunc>(
     queue: &mut Vec<ObjIdx>,
     vertices: &[Vertex],
     start_idx: ObjIdx,
+    real_links_only: bool,
     mut visit_edge: VisitEdgeFunc,
 ) -> Result<(), RepackError>
 where
@@ -2150,7 +2173,12 @@ where
             head += 1;
 
             let v = &vertices[node_idx as usize];
-            for l in v.all_links() {
+            let virtual_links = if real_links_only {
+                &[][..]
+            } else {
+                v.virtual_links.as_slice()
+            };
+            for l in v.real_links.iter().chain(virtual_links.iter()) {
                 let child_idx = l.obj_idx();
                 if !visit_edge(Some(node_idx), Some(l), child_idx, depth + 1)? {
                     continue;
@@ -3142,13 +3170,13 @@ pub(crate) mod test {
         num_links: usize,
         direct: bool,
     ) -> (Graph, ObjIdx) {
-        let mut s = Serializer::new(tops * 32 + 1024).unwrap();
+        let mut s = Serializer::new(tops * 32 + num_links * 2 + 1024).unwrap();
         s.start_serialize().unwrap();
         let leaf = add_object(&mut s, b"leaf", 4, false);
         start_object(&mut s, b"set ", 4);
         add_offset(&mut s, leaf);
         for _ in 0..num_links {
-            add_virtual_offset(&mut s, leaf);
+            add_offset(&mut s, leaf);
         }
         let shared = s.pop_pack(false).unwrap();
         let tops: Vec<_> = (0..tops)
@@ -3211,12 +3239,13 @@ pub(crate) mod test {
     #[test]
     fn find_subgraph_size_work_is_limited() {
         let (mut graph, shared) = graph_with_shared_nested_child(2, 5_000, false);
+        let expected_sz = graph.vertices[shared as usize].table_size() + 4;
         let mut visited = IntSet::empty();
         let mut queue = Vec::new();
         let sz = graph
             .find_subgraph_size(shared, &mut visited, &mut queue, u16::MAX)
             .unwrap();
-        assert_eq!(sz, 10);
+        assert_eq!(sz, expected_sz);
         let walked_once = graph.sized_links;
         assert!(walked_once > 5_000);
 
@@ -3226,7 +3255,7 @@ pub(crate) mod test {
             graph
                 .find_subgraph_size(shared, &mut visited, &mut queue, u16::MAX)
                 .unwrap(),
-            10
+            expected_sz
         );
         assert_eq!(graph.sized_links, MAX_SIZED_LINKS);
 
@@ -3237,10 +3266,10 @@ pub(crate) mod test {
         ));
         assert_eq!(graph.sized_links, MAX_SIZED_LINKS);
 
-        // Two-level fanout: root queues 10 children that each have 5,000 links.
+        // Two-level fanout: root queues 10 children that each have 5,000 real links.
         // Budget runs out right after queueing the children; BFS must abort immediately
         // instead of draining all 50,000 child links.
-        let mut s = Serializer::new(4096).unwrap();
+        let mut s = Serializer::new(10 * 5_000 * 2 + 4096).unwrap();
         s.start_serialize().unwrap();
         let leaf = add_object(&mut s, b"leaf", 4, false);
         let children: Vec<_> = (0..10_u32)
@@ -3248,7 +3277,7 @@ pub(crate) mod test {
                 start_object(&mut s, &i.to_be_bytes(), 4);
                 add_offset(&mut s, leaf);
                 for _ in 0..5_000 {
-                    add_virtual_offset(&mut s, leaf);
+                    add_offset(&mut s, leaf);
                 }
                 s.pop_pack(false).unwrap()
             })
@@ -3417,5 +3446,79 @@ pub(crate) mod test {
                 assert_eq!(child.incoming_edges_from_parent(target), 1);
             }
         }
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/a73ddb8d25690e629f4c229a155a6e035f745e3f>
+    #[test]
+    fn test_subgraph_searches_skip_virtual_links() {
+        // Two subtables behind 32-bit links share a ligature, which has a virtual link
+        // to the coverage of each of them, as the subsetter's deduplication produces.
+        //
+        // root -32-> s1, s2
+        // s1 -16-> cov1, lig
+        // s2 -16-> cov2, lig
+        // lig -virtual-> cov1, cov2
+        // cov2 -32-> ext
+        //
+        // cov2 and ext are not part of s1's subgraph: no offset in it points to them.
+        // The searches run for each subtable must not walk lig's virtual links.
+        let mut s = Serializer::new(1000).unwrap();
+        s.start_serialize().unwrap();
+        let ext = add_object(&mut s, b"ext", 3, false);
+        let cov1 = add_object(&mut s, b"cv1", 3, false);
+
+        start_object(&mut s, b"cv2", 3);
+        add_wide_offset(&mut s, ext);
+        let cov2 = s.pop_pack(false).unwrap();
+
+        start_object(&mut s, b"lig", 3);
+        add_virtual_offset(&mut s, cov1);
+        add_virtual_offset(&mut s, cov2);
+        let lig = s.pop_pack(false).unwrap();
+
+        start_object(&mut s, b"s1", 2);
+        add_offset(&mut s, cov1);
+        add_offset(&mut s, lig);
+        let s1 = s.pop_pack(false).unwrap();
+
+        start_object(&mut s, b"s2", 2);
+        add_offset(&mut s, cov2);
+        add_offset(&mut s, lig);
+        let s2 = s.pop_pack(false).unwrap();
+
+        start_object(&mut s, b"root", 4);
+        add_wide_offset(&mut s, s1);
+        add_wide_offset(&mut s, s2);
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        assert_eq!(graph.vertices[lig as usize].virtual_links.len(), 2);
+
+        let mut roots = IntSet::empty();
+        let mut queue = Vec::new();
+        let mut walked_links = 0;
+        Graph::find_32bit_roots(
+            &graph.vertices,
+            s1,
+            &mut roots,
+            &mut queue,
+            &mut walked_links,
+        )
+        .unwrap();
+        assert!(roots.is_empty());
+
+        let mut visited = IntSet::empty();
+        let size = graph
+            .find_subgraph_size(s1, &mut visited, &mut queue, u16::MAX)
+            .unwrap();
+        assert_eq!(
+            size,
+            graph.vertices[s1 as usize].table_size()
+                + graph.vertices[cov1 as usize].table_size()
+                + graph.vertices[lig as usize].table_size()
+        );
+        assert_eq!(visited.len(), 3);
+        assert!(!visited.contains(cov2));
     }
 }
