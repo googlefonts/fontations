@@ -453,6 +453,10 @@ impl<'a> Evaluator<'a> {
                     if let Some(operator) = Operator::read(&mut cursor, b0) {
                         seen_endchar |= operator == Operator::EndChar;
                         if !self.evaluate_operator(operator, &mut cursor, nesting_depth)? {
+                            // A subroutine call only stops evaluation when
+                            // the subroutine ended the glyph.
+                            seen_endchar |=
+                                matches!(operator, Operator::CallSubr | Operator::CallGsubr);
                             break;
                         }
                         // The first stack-clearing operator settles the
@@ -800,7 +804,9 @@ impl<'a> Evaluator<'a> {
                 } else {
                     self.context.global_subr(index)?
                 };
-                self.evaluate_impl(subr_charstring, nesting_depth + 1)?;
+                // An `endchar` in the subroutine ends the glyph, not just
+                // the subroutine. A `return` ends only the subroutine.
+                return Ok(!self.evaluate_impl(subr_charstring, nesting_depth + 1)?);
             }
             // Sets the left sidebearing point to (sbx, 0) and the character
             // width vector to (wx, 0) in character space. Also sets current
@@ -2493,6 +2499,112 @@ mod tests {
         assert_eq!(eval.x, Fixed::from_i32(100));
         assert_eq!(eval.y, Fixed::from_i32(200));
         assert_eq!(commands.0, expected);
+    }
+
+    /// A context with a fixed list of subroutines, local and global alike.
+    struct SubrContext {
+        kind: CharstringKind,
+        subrs: &'static [&'static [u8]],
+    }
+
+    impl CharstringContext for SubrContext {
+        fn kind(&self) -> CharstringKind {
+            self.kind
+        }
+
+        fn seac_components(&self, _base_code: i32, _accent_code: i32) -> Result<[&[u8]; 2], Error> {
+            Err(Error::InvalidOperation)
+        }
+
+        fn global_subr(&self, index: i32) -> Result<&[u8], Error> {
+            self.subr(index)
+        }
+
+        fn subr(&self, index: i32) -> Result<&[u8], Error> {
+            // Type 2 subroutine indices are biased, Type 1 ones are not.
+            let bias = if self.kind == CharstringKind::Type2 {
+                107
+            } else {
+                0
+            };
+            self.subrs
+                .get((index + bias) as usize)
+                .copied()
+                .ok_or(Error::MissingResource)
+        }
+    }
+
+    fn draw_with_subrs(
+        kind: CharstringKind,
+        subrs: &'static [&'static [u8]],
+        charstring: &[u8],
+    ) -> Vec<Command> {
+        let mut commands = CaptureCommandSink::default();
+        evaluate(
+            &SubrContext { kind, subrs },
+            None,
+            charstring,
+            &mut commands,
+        )
+        .unwrap();
+        commands.0
+    }
+
+    #[test]
+    fn type2_endchar_in_subr_ends_glyph() {
+        // -107 callgsubr 100 100 rmoveto 50 hlineto endchar
+        let global = [0x20, 0x1d, 0xef, 0xef, 0x15, 0xbd, 0x06, 0x0e];
+        // -107 callsubr, same drawing
+        let local = [0x20, 0x0a, 0xef, 0xef, 0x15, 0xbd, 0x06, 0x0e];
+        // The subroutine is only `endchar`: nothing after the call is drawn.
+        for charstring in [&global[..], &local[..]] {
+            let commands = draw_with_subrs(CharstringKind::Type2, &[&[0x0e]], charstring);
+            assert!(commands.is_empty(), "{commands:?}");
+        }
+        // The same, one call deeper: subr 0 calls subr 1 (-106) and subr 1 is
+        // `endchar`.
+        let commands = draw_with_subrs(
+            CharstringKind::Type2,
+            &[&[0x21, 0x0a, 0x0b], &[0x0e]],
+            &local,
+        );
+        assert!(commands.is_empty(), "{commands:?}");
+    }
+
+    #[test]
+    fn type2_return_in_subr_keeps_drawing() {
+        use Command::*;
+        // The subroutine is only `return`: the rest of the glyph is drawn.
+        let local = [0x20, 0x0a, 0xef, 0xef, 0x15, 0xbd, 0x06, 0x0e];
+        let commands = draw_with_subrs(CharstringKind::Type2, &[&[0x0b]], &local);
+        assert_eq!(
+            commands,
+            [
+                MoveTo(Fixed::from_i32(100), Fixed::from_i32(100)),
+                LineTo(Fixed::from_i32(150), Fixed::from_i32(100)),
+                LineTo(Fixed::from_i32(100), Fixed::from_i32(100)),
+            ]
+        );
+    }
+
+    #[test]
+    fn type1_endchar_in_subr_ends_glyph() {
+        // 0 600 hsbw 0 0 rmoveto 100 0 rlineto 0 callsubr
+        let head = [
+            0x8b, 0xf8, 0xec, 0x0d, 0x8b, 0x8b, 0x15, 0xef, 0x8b, 0x05, 0x8b, 0x0a,
+        ];
+        // 0 100 rlineto closepath endchar
+        let tail = [0x8b, 0xef, 0x05, 0x09, 0x0e];
+        let mut full = head.to_vec();
+        full.extend_from_slice(&tail);
+        // Subroutine 0 is `closepath endchar`: the glyph ends there.
+        let subrs: &[&[u8]] = &[&[0x09, 0x0e]];
+        let expected = draw_with_subrs(CharstringKind::Type1, subrs, &head);
+        assert!(!expected.is_empty());
+        assert_eq!(
+            draw_with_subrs(CharstringKind::Type1, subrs, &full),
+            expected
+        );
     }
 
     struct NullContext(CharstringKind);
