@@ -148,8 +148,12 @@ fn delta_set_index(
     let mut index = match index_map {
         Some(m) => m.get(old_gid)?,
         None => DeltaSetIndex {
-            outer: (old_gid >> 16) as u16,
-            inner: (old_gid & 0xFFFF) as u16,
+            // An absent advance map uses outer index 0 and the glyph id as
+            // the inner index. Clamp oversized glyph ids instead of shifting
+            // their upper bits into another outer subtable (u16::MAX is
+            // always past item_count for a u16-counted subtable).
+            outer: 0,
+            inner: old_gid.min(u16::MAX as u32) as u16,
         },
     };
     if let Some(row_count) = row_counts.get(index.outer as usize) {
@@ -205,7 +209,7 @@ impl IndexMapSubsetPlan {
 
         if index_map.is_none() {
             // the row of a glyph id, or the one past the rows of the subtable
-            let row = |gid: u32| (gid as u16).min(row_counts[0] as u16);
+            let row = |gid: u32| gid.min(row_counts[0]) as u16;
             outer_map.add(0);
             inner_sets[0].extend(plan.glyphset.iter().map(|g| row(g.to_u32())));
         } else {
@@ -1050,5 +1054,129 @@ mod test {
             let subsetted_data = s.copy_bytes();
             assert_eq!(subsetted_data, no_adv_map);
         }
+    }
+
+    // An HVAR with two ItemVariationData subtables:
+    //   outer 0: deltas [10, 11]
+    //   outer 1: deltas [99, 88]
+    // If `adv_entries` is empty the advance map is absent (implicit).
+    // `lsb_mapping` always maps glyph 0 -> (1, 0) and glyph 1+ -> (1, 1) so
+    // outer subtable 1 stays alive during subsetting.
+    fn hvar_two_subtables(adv_entries: &[(u16, u16)]) -> Vec<u8> {
+        use font_test_data::bebuffer::BeBuffer;
+
+        // Header: 20 bytes
+        // ItemVariationStore at offset 20:
+        //   format(2) + regionListOffset(4) + itemVarDataCount(2) + offsets[2](8) = 16
+        //   regionList at store+16 (offset 36): axisCount(2) + regionCount(2) + 1 region(6) = 10
+        //   varData[0] at store+26 (offset 46): itemCount(2) + wordDeltaCount(2) + riCount(2) + ri(2) + deltas(2) = 10
+        //   varData[1] at store+36 (offset 56): same = 10
+        // lsb_mapping at offset 66: format(1) + entryFormat(1) + mapCount(2) + 2*4 bytes = 12
+        // adv_mapping (optional) at offset 78
+        let mut buf = BeBuffer::new()
+            .extend([1_u16, 0])
+            .push(20_u32)
+            .push(if adv_entries.is_empty() { 0_u32 } else { 78 })
+            .push(66_u32)
+            .push(0_u32)
+            // ItemVariationStore
+            .push(1_u16)
+            .push(16_u32)
+            .push(2_u16)
+            .extend([26_u32, 36])
+            // VariationRegionList
+            .extend([1_u16, 1])
+            .extend([0_i16, 0x4000, 0x4000])
+            // ItemVariationData[0]: [10, 11]
+            .extend([2_u16, 0, 1, 0])
+            .extend([10_u8, 11])
+            // ItemVariationData[1]: [99, 88]
+            .extend([2_u16, 0, 1, 0])
+            .extend([99_u8, 88])
+            // lsb_mapping: 0 -> (1, 0), 1+ -> (1, 1)
+            .extend([0_u8, 0x3F])
+            .push(2_u16)
+            .extend([1_u16, 0, 1, 1]);
+        if !adv_entries.is_empty() {
+            buf = buf.extend([0_u8, 0x3F]).push(adv_entries.len() as u16);
+            for (outer, inner) in adv_entries {
+                buf = buf.extend([*outer, *inner]);
+            }
+        }
+        buf.to_vec()
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/7c97afd21ba1a94a9a211936d7b2b0323ec44372>
+    #[test]
+    fn test_subset_hvar_implicit_mapping_high_glyph_ids() {
+        use read_fonts::types::F2Dot14;
+
+        let subset_deltas =
+            |bytes: &[u8], gids: &[u32], retain_gids: bool| -> (Vec<i32>, Vec<Option<i32>>) {
+                let hvar = Hvar::read(FontData::new(bytes)).unwrap();
+                let font = FontRef::new(bytes).unwrap();
+                let mut plan = Plan::default();
+                let new_gid =
+                    |i: usize| GlyphId::from(if retain_gids { gids[i] } else { i as u32 });
+                for (i, &gid) in gids.iter().enumerate() {
+                    plan.new_to_old_gid_list
+                        .push((new_gid(i), GlyphId::from(gid)));
+                    plan.glyphset.insert(GlyphId::from(gid));
+                }
+                if retain_gids {
+                    plan.subset_flags |= SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS;
+                }
+                let mut builder = FontBuilder::new();
+                let mut s = Serializer::new(256 * 1024).unwrap();
+                assert_eq!(s.start_serialize(), Ok(()));
+                let ret = hvar.subset(&plan, &font, &mut s, &mut builder);
+                assert!(
+                    ret.is_ok(),
+                    "retain_gids={retain_gids}, gids={gids:?}, ret={ret:?}"
+                );
+                assert!(!s.in_error());
+                s.end_serialize();
+                let out = s.copy_bytes();
+                let out = Hvar::read(FontData::new(&out)).unwrap();
+                let coords = [F2Dot14::from_f32(1.0)];
+                let adv = (0..gids.len())
+                    .map(|i| out.advance_delta(new_gid(i), &coords).unwrap().to_i32())
+                    .collect();
+                let lsb = (0..gids.len())
+                    .map(|i| out.lsb_delta(new_gid(i), &coords).map(|d| d.to_i32()))
+                    .collect();
+                (adv, lsb)
+            };
+
+        // Single-subtable map-less HVAR: glyphs past 0xFFFF must not wrap into
+        // low rows of outer 0 or pick up glyph 0's delta.
+        let single = hvar_with_two_rows(&[]);
+        assert_eq!(
+            rows_and_advance_deltas(&single, &[0, 0xFFFF, 0x10000, 0x10001], false),
+            (2, vec![10, 0, 0, 0])
+        );
+        for retain_gids in [false, true] {
+            assert_eq!(
+                subset_deltas(&single, &[0, 1, 0x10000, 0x10001], retain_gids).0,
+                vec![10, 11, 0, 0]
+            );
+        }
+
+        // Two-subtable map-less HVAR where lsb_mapping keeps outer 1 alive:
+        // glyphs 0x10000 and 0x10001 must not shift into outer 1 (99, 88).
+        let two_implicit = hvar_two_subtables(&[]);
+        for retain_gids in [false, true] {
+            let (adv, lsb) = subset_deltas(&two_implicit, &[0, 0x10000, 0x10001], retain_gids);
+            assert_eq!(adv, vec![10, 0, 0]);
+            assert_eq!(lsb, vec![Some(99), Some(88), Some(88)]);
+        }
+
+        // Explicit advance map entries keep covering high glyphs via last-entry
+        // repetition.
+        let two_explicit = hvar_two_subtables(&[(0, 0), (1, 0)]);
+        assert_eq!(
+            subset_deltas(&two_explicit, &[0, 0x10000], false).0,
+            vec![10, 99]
+        );
     }
 }
