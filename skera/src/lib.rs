@@ -238,6 +238,59 @@ pub static DEFAULT_DROP_TABLES: &[Tag] = &[
     Tag::new(b"Sill"),
 ];
 
+// Tables that contain glyph ids but that the subsetter cannot rewrite. If one
+// is retained it is passed through unchanged, so glyph ids must not be
+// renumbered. Tables such as trak, feat, ltag, Feat, and Sill do not refer to
+// glyphs and are intentionally absent.
+//
+// If subset support is added for one of these tables, remove it here.
+// ref: <https://github.com/harfbuzz/harfbuzz/commit/f33d54ecf949cc03a69f6587f9123f4e6d70f720>
+const UNSUBSETTABLE_GLYPH_TABLES: &[Tag] = &[
+    // OpenType
+    Tag::new(b"EBDT"),
+    Tag::new(b"EBLC"),
+    Tag::new(b"JSTF"),
+    Tag::new(b"LTSH"),
+    Tag::new(b"SVG "),
+    Tag::new(b"VARC"),
+    // Apple
+    Tag::new(b"Zapf"),
+    Tag::new(b"bdat"),
+    Tag::new(b"bloc"),
+    Tag::new(b"gcid"),
+    Tag::new(b"hvgl"),
+    Tag::new(b"hvpm"),
+    // AAT layout
+    Tag::new(b"ankr"),
+    Tag::new(b"bsln"),
+    Tag::new(b"just"),
+    Tag::new(b"kern"),
+    Tag::new(b"kerx"),
+    Tag::new(b"lcar"),
+    Tag::new(b"mort"),
+    Tag::new(b"morx"),
+    Tag::new(b"opbd"),
+    Tag::new(b"prop"),
+    // Graphite
+    Tag::new(b"Glat"),
+    Tag::new(b"Gloc"),
+    Tag::new(b"Silf"),
+];
+
+fn has_retained_unsubsettable_glyph_table(
+    font: &FontRef,
+    drop_tables: &IntSet<Tag>,
+    no_subset_tables: &IntSet<Tag>,
+    flags: SubsetFlags,
+) -> bool {
+    let passthrough = flags.contains(SubsetFlags::SUBSET_FLAGS_PASSTHROUGH_UNRECOGNIZED);
+    UNSUBSETTABLE_GLYPH_TABLES.iter().copied().any(|tag| {
+        !drop_tables.contains(tag)
+            && (passthrough || no_subset_tables.contains(tag))
+            && font.data_for_tag(tag).is_some_and(|data| !data.is_empty())
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SubsetFlags(u16);
 
@@ -252,6 +305,8 @@ impl SubsetFlags {
 
     /// If set glyph indices will not be modified in the produced subset.
     /// If glyphs are dropped their indices will be retained as an empty glyph.
+    /// This is implied when the subset retains a table that cannot be subsetted
+    /// and refers to glyphs, such as an AAT, Graphite, SVG, VARC, or bitmap table.
     pub const SUBSET_FLAGS_RETAIN_GIDS: Self = Self(0x0002);
 
     /// If set and subsetting a CFF font the subsetter will attempt to remove subroutines from the CFF glyphs.
@@ -587,8 +642,9 @@ impl Plan {
     ///
     /// Fails if two glyphs are mapped to the same new glyph id, which includes mapping another
     /// glyph to glyph 0, if a new glyph id or the resulting glyph count is too high to fit in
-    /// the subset's `maxp` (or `MAXP`) table, or if `flags` contains
-    /// [`SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS`] while `glyph_map` isn't empty.
+    /// the subset's `maxp` (or `MAXP`) table, or if [`SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS`]
+    /// is set (explicitly or implicitly by retaining an unsubsettable glyph-bearing table)
+    /// while `glyph_map` isn't empty.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_glyph_map(
         input_gids: &IntSet<GlyphId>,
@@ -622,9 +678,6 @@ impl Plan {
                 .is_some_and(|max_gid| max_gid.to_u32() >= max_num_glyphs)
             {
                 return Err(SubsetError::GlyphMapOutOfRange);
-            }
-            if flags.contains(SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS) {
-                return Err(SubsetError::GlyphMapWithRetainGids);
             }
         }
         Self::new_impl(
@@ -678,6 +731,29 @@ impl Plan {
         let default_no_subset_tables = [gasp::Gasp::TAG, FPGM, PREP, VDMX, DSIG];
         this.no_subset_tables
             .extend(default_no_subset_tables.iter().copied());
+
+        // If we are going to retain a table that we cannot subset, preserve
+        // glyph ids so the table keeps referring to the right glyphs.
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/f33d54ecf949cc03a69f6587f9123f4e6d70f720>
+        if !this
+            .subset_flags
+            .contains(SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS)
+            && has_retained_unsubsettable_glyph_table(
+                font,
+                &this.drop_tables,
+                &this.no_subset_tables,
+                this.subset_flags,
+            )
+        {
+            this.subset_flags |= SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS;
+        }
+        if !requested_glyph_map.is_empty()
+            && this
+                .subset_flags
+                .contains(SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS)
+        {
+            return Err(SubsetError::GlyphMapWithRetainGids);
+        }
 
         this.populate_unicodes_to_retain(input_gids, input_unicodes, font);
         this.populate_gids_to_retain(font);
@@ -3272,6 +3348,171 @@ mod test {
                 by_id_subset.data_for_tag(tag).is_some(),
                 "{tag} should be retained for hint-reliant table checksums"
             );
+        }
+    }
+
+    fn font_with_extra_table(tag: Tag, data: &[u8]) -> Vec<u8> {
+        let original =
+            FontRef::new(include_bytes!("../test-data/fonts/Roboto-Regular.abc.ttf")).unwrap();
+        let mut builder = FontBuilder::new();
+        for record in original.table_directory().table_records() {
+            builder.add_raw(record.tag(), original.data_for_tag(record.tag()).unwrap());
+        }
+        builder.add_raw(tag, data);
+        builder.build()
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/f33d54ecf949cc03a69f6587f9123f4e6d70f720>
+    #[test]
+    fn unsubsettable_glyph_tables_implicitly_retain_gids() {
+        const SYNTHETIC_DATA: &[u8] = &[0, 1, 0, 0];
+        let gids: IntSet<GlyphId> = [GlyphId::new(3)].into_iter().collect();
+
+        // Every tag in UNSUBSETTABLE_GLYPH_TABLES must be passed through
+        // byte-for-byte and implicitly retain glyph ids. If a subsetter is
+        // later added for one of them, this test will fail and the tag should
+        // be removed from UNSUBSETTABLE_GLYPH_TABLES.
+        for &tag in UNSUBSETTABLE_GLYPH_TABLES {
+            let bytes = font_with_extra_table(tag, SYNTHETIC_DATA);
+            let font = FontRef::new(&bytes).unwrap();
+
+            let plan = Plan::new(
+                &gids,
+                &IntSet::empty(),
+                &font,
+                SubsetFlags::SUBSET_FLAGS_PASSTHROUGH_UNRECOGNIZED,
+                &IntSet::empty(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+            );
+            assert!(
+                plan.subset_flags
+                    .contains(SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS),
+                "{tag} should implicitly enable RETAIN_GIDS"
+            );
+            assert_eq!(
+                plan.glyph_map.get(&GlyphId::new(3)),
+                Some(&GlyphId::new(3)),
+                "{tag} should preserve glyph id 3"
+            );
+            let subset_bytes = subset_font(&font, &plan).unwrap();
+            let subset = FontRef::new(&subset_bytes).unwrap();
+            assert_eq!(subset.maxp().unwrap().num_glyphs(), 4);
+            assert_eq!(
+                subset.data_for_tag(tag).unwrap().as_bytes(),
+                SYNTHETIC_DATA,
+                "{tag} should be passed through unchanged"
+            );
+        }
+
+        // Dropping the table or omitting PASSTHROUGH_UNRECOGNIZED allows renumbering.
+        let morx = Tag::new(b"morx");
+        let bytes = font_with_extra_table(morx, SYNTHETIC_DATA);
+        let font = FontRef::new(&bytes).unwrap();
+        let drop_morx: IntSet<Tag> = [morx].into_iter().collect();
+        for (flags, drop_tables) in [
+            (
+                SubsetFlags::SUBSET_FLAGS_PASSTHROUGH_UNRECOGNIZED,
+                &drop_morx,
+            ),
+            (SubsetFlags::default(), &IntSet::empty()),
+        ] {
+            let plan = Plan::new(
+                &gids,
+                &IntSet::empty(),
+                &font,
+                flags,
+                drop_tables,
+                &IntSet::empty(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+            );
+            assert!(!plan
+                .subset_flags
+                .contains(SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS));
+            assert_eq!(plan.glyph_map.get(&GlyphId::new(3)), Some(&GlyphId::new(1)));
+            let subset_bytes = subset_font(&font, &plan).unwrap();
+            let subset = FontRef::new(&subset_bytes).unwrap();
+            assert_eq!(subset.maxp().unwrap().num_glyphs(), 2);
+            assert!(subset.data_for_tag(morx).is_none());
+        }
+
+        // An empty unsubsettable table is not retained and does not force RETAIN_GIDS.
+        let empty_morx_bytes = font_with_extra_table(morx, b"");
+        let empty_morx_font = FontRef::new(&empty_morx_bytes).unwrap();
+        let plan = Plan::new(
+            &gids,
+            &IntSet::empty(),
+            &empty_morx_font,
+            SubsetFlags::SUBSET_FLAGS_PASSTHROUGH_UNRECOGNIZED,
+            &IntSet::empty(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+        );
+        assert!(!plan
+            .subset_flags
+            .contains(SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS));
+        assert_eq!(plan.glyph_map.get(&GlyphId::new(3)), Some(&GlyphId::new(1)));
+
+        // Providing a custom glyph map while retaining an unsubsettable glyph
+        // table conflicts with the implicit RETAIN_GIDS.
+        let custom_map: FastHashMap<GlyphId, GlyphId> =
+            [(GlyphId::new(3), GlyphId::new(1))].into_iter().collect();
+        assert!(matches!(
+            Plan::new_with_glyph_map(
+                &gids,
+                &IntSet::empty(),
+                &font,
+                SubsetFlags::SUBSET_FLAGS_PASSTHROUGH_UNRECOGNIZED,
+                &IntSet::empty(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+                &custom_map,
+            ),
+            Err(SubsetError::GlyphMapWithRetainGids)
+        ));
+    }
+
+    #[test]
+    fn non_glyph_passthrough_tables_do_not_retain_gids() {
+        const SYNTHETIC_DATA: &[u8] = &[0, 1, 0, 0];
+        let gids: IntSet<GlyphId> = [GlyphId::new(3)].into_iter().collect();
+
+        for tag in [
+            Tag::new(b"trak"),
+            Tag::new(b"feat"),
+            Tag::new(b"ltag"),
+            Tag::new(b"Feat"),
+            Tag::new(b"Sill"),
+        ] {
+            let bytes = font_with_extra_table(tag, SYNTHETIC_DATA);
+            let font = FontRef::new(&bytes).unwrap();
+            let plan = Plan::new(
+                &gids,
+                &IntSet::empty(),
+                &font,
+                SubsetFlags::SUBSET_FLAGS_PASSTHROUGH_UNRECOGNIZED,
+                &IntSet::empty(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+            );
+            assert!(!plan
+                .subset_flags
+                .contains(SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS));
+            assert_eq!(plan.glyph_map.get(&GlyphId::new(3)), Some(&GlyphId::new(1)));
+            let subset_bytes = subset_font(&font, &plan).unwrap();
+            let subset = FontRef::new(&subset_bytes).unwrap();
+            assert_eq!(subset.maxp().unwrap().num_glyphs(), 2);
+            assert_eq!(subset.data_for_tag(tag).unwrap().as_bytes(), SYNTHETIC_DATA);
         }
     }
 }
