@@ -1,6 +1,6 @@
 //! Support Layout Closure
 
-use types::{BigEndian, Compatible, GlyphId16, GlyphId24, Offset16};
+use types::{BigEndian, Compatible, GlyphId16, GlyphId24, Offset16, Uint24};
 
 use super::{
     ArrayOfOffsets, ChainedClassSequenceRule, ChainedClassSequenceRuleSet,
@@ -8,11 +8,12 @@ use super::{
     ChainedSequenceContextFormat2, ChainedSequenceContextFormat3, ChainedSequenceContextFormat4,
     ChainedSequenceContextFormat5, ChainedSequenceRule, ChainedSequenceRule2,
     ChainedSequenceRuleSet, ChainedSequenceRuleSet2, ClassDef, ClassDefFormat1, ClassDefFormat2,
-    ClassSequenceRule, ClassSequenceRuleSet, ClassSequenceRuleSet2, CoverageTable, ExtensionLookup,
-    Feature, FeatureList, FeatureVariations, GlyphId, LangSys, ReadError, Script, ScriptList,
-    SequenceContext, SequenceContextFormat1, SequenceContextFormat2, SequenceContextFormat3,
-    SequenceContextFormat4, SequenceContextFormat5, SequenceContextFormat6, SequenceLookupRecord,
-    SequenceRule, SequenceRule2, SequenceRuleSet, SequenceRuleSet2, Subtables, Tag,
+    ClassDefFormat3, ClassDefFormat4, ClassSequenceRule, ClassSequenceRuleSet,
+    ClassSequenceRuleSet2, CoverageTable, ExtensionLookup, Feature, FeatureList, FeatureVariations,
+    GlyphId, LangSys, ReadError, Script, ScriptList, SequenceContext, SequenceContextFormat1,
+    SequenceContextFormat2, SequenceContextFormat3, SequenceContextFormat4, SequenceContextFormat5,
+    SequenceContextFormat6, SequenceLookupRecord, SequenceRule, SequenceRule2, SequenceRuleSet,
+    SequenceRuleSet2, Subtables, Tag,
 };
 use crate::{
     collections::IntSet,
@@ -43,6 +44,21 @@ fn charge_ops(ops_left: &mut usize, table_bytes: &[u8]) -> Result<(), ReadError>
 pub(crate) fn charge_records(ops_left: &mut usize, count: usize) -> Result<(), ReadError> {
     *ops_left = ops_left.checked_sub(count).ok_or(MAX_OPS_EXCEEDED)?;
     Ok(())
+}
+
+/// Returns whether `coverage` intersects `glyphs`, charging the table and the
+/// records or binary-search steps walked to `ops_left`.
+///
+/// A coverage table that doesn't intersect the glyphs is walked to its end,
+/// and any number of subtables, or of offsets to one subtable, can lead to it.
+#[inline(always)]
+pub(crate) fn coverage_intersects(
+    coverage: &CoverageTable,
+    glyphs: &IntSet<GlyphId>,
+    ops_left: &mut usize,
+) -> Result<bool, ReadError> {
+    charge_records(ops_left, 1 + coverage.intersects_cost(glyphs))?;
+    Ok(coverage.intersects(glyphs))
 }
 
 struct CollectFeaturesContext<'a> {
@@ -482,11 +498,11 @@ pub trait Intersect {
     /// Returns whether this table intersects `glyph_set`, for a walk of a
     /// table's offset graph that may read `ops_left` more records.
     ///
-    /// A table that follows arrays of offsets charges what it reads through
-    /// them, and returns [`MAX_OPS_EXCEEDED`] once that is more than
-    /// `ops_left`: any number of offsets can lead to one target, so the size
-    /// of the table doesn't bound what this reads. A table that only looks at
-    /// its coverage tables charges nothing.
+    /// A table charges what it reads, and returns [`MAX_OPS_EXCEEDED`] once
+    /// that is more than `ops_left`: any number of offsets can lead to one
+    /// target, so the size of the table doesn't bound what this reads. That
+    /// includes its own coverage table and class definitions, which are
+    /// walked to their end if they don't intersect the glyphs.
     ///
     /// A caller without a budget passes `&mut usize::MAX`.
     fn intersects(
@@ -502,14 +518,11 @@ impl Intersect for ClassDef<'_> {
         glyph_set: &IntSet<GlyphId>,
         ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
-        charge_records(ops_left, 1 + self.record_count())?;
         match self {
             ClassDef::Format1(table) => table.intersects(glyph_set, ops_left),
             ClassDef::Format2(table) => table.intersects(glyph_set, ops_left),
-            _ => Ok(self
-                .intersect_classes(glyph_set)
-                .iter()
-                .any(|class| class != 0)),
+            ClassDef::Format3(table) => table.intersects(glyph_set, ops_left),
+            ClassDef::Format4(table) => table.intersects(glyph_set, ops_left),
         }
     }
 }
@@ -518,15 +531,16 @@ impl Intersect for ClassDefFormat1<'_> {
     fn intersects(
         &self,
         glyph_set: &IntSet<GlyphId>,
-        _ops_left: &mut usize,
+        ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
         let class_values = self.class_value_array();
-        if class_values.is_empty() {
+        charge_records(ops_left, 1 + class_values.len())?;
+        if class_values.is_empty() || glyph_set.is_empty() {
             return Ok(false);
         }
 
         let start = self.start_glyph_id().to_u32();
-        let end = start + self.glyph_count() as u32;
+        let end = start + class_values.len() as u32;
 
         let mut start_glyph = GlyphId::from(start);
         if glyph_set.contains(start_glyph) && class_values[0] != 0 {
@@ -554,10 +568,15 @@ impl Intersect for ClassDefFormat2<'_> {
     fn intersects(
         &self,
         glyph_set: &IntSet<GlyphId>,
-        _ops_left: &mut usize,
+        ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
-        let num_ranges = self.class_range_count();
-        let num_bits = 16 - num_ranges.leading_zeros();
+        let records = self.class_range_records();
+        let num_ranges = records.len();
+        charge_records(ops_left, 1 + num_ranges)?;
+        if records.is_empty() {
+            return Ok(false);
+        }
+        let num_bits = 16 - (num_ranges as u16).leading_zeros();
         if num_ranges as u64 > glyph_set.len() * num_bits as u64 {
             for g in glyph_set.iter() {
                 if self.get(g) != 0 {
@@ -565,10 +584,81 @@ impl Intersect for ClassDefFormat2<'_> {
                 }
             }
         } else {
-            for record in self.class_range_records() {
+            for record in records {
                 let first = GlyphId::from(record.start_glyph_id());
                 let last = GlyphId::from(record.end_glyph_id());
-                if glyph_set.intersects_range(first..=last) && record.class() != 0 {
+                if record.class() != 0 && glyph_set.intersects_range(first..=last) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl Intersect for ClassDefFormat3<'_> {
+    fn intersects(
+        &self,
+        glyph_set: &IntSet<GlyphId>,
+        ops_left: &mut usize,
+    ) -> Result<bool, ReadError> {
+        let class_values = self.class_value_array();
+        charge_records(ops_left, 1 + class_values.len())?;
+        if class_values.is_empty() || glyph_set.is_empty() {
+            return Ok(false);
+        }
+
+        let start = self.start_glyph_id().to_u32();
+        let end = start
+            .saturating_add(class_values.len() as u32)
+            .min(Uint24::MAX.to_u32() + 1);
+
+        let mut start_glyph = GlyphId::from(start);
+        if glyph_set.contains(start_glyph) && class_values[0].get().to_u32() != 0 {
+            return Ok(true);
+        }
+
+        while let Some(g) = glyph_set.next_after(start_glyph) {
+            let g = g.to_u32();
+            if g >= end {
+                break;
+            }
+            let Some(class) = class_values.get((g - start) as usize) else {
+                break;
+            };
+            if class.get().to_u32() != 0 {
+                return Ok(true);
+            }
+            start_glyph = GlyphId::from(g);
+        }
+        Ok(false)
+    }
+}
+
+impl Intersect for ClassDefFormat4<'_> {
+    fn intersects(
+        &self,
+        glyph_set: &IntSet<GlyphId>,
+        ops_left: &mut usize,
+    ) -> Result<bool, ReadError> {
+        let records = self.class_range_records();
+        let num_ranges = records.len();
+        charge_records(ops_left, 1 + num_ranges)?;
+        if records.is_empty() {
+            return Ok(false);
+        }
+        let num_bits = 32 - (num_ranges as u32).leading_zeros();
+        if num_ranges as u64 > glyph_set.len() * num_bits as u64 {
+            for g in glyph_set.iter() {
+                if self.get(g) != 0 {
+                    return Ok(true);
+                }
+            }
+        } else {
+            for record in records {
+                let first = GlyphId::from(record.start_glyph_id());
+                let last = GlyphId::from(record.end_glyph_id());
+                if record.class() != 0 && glyph_set.intersects_range(first..=last) {
                     return Ok(true);
                 }
             }
@@ -1172,9 +1262,7 @@ impl ContextFormat3<'_> {
     }
 
     /// Returns whether every coverage table of this subtable intersects
-    /// `glyphs`, charging the coverage tables that are looked at after the
-    /// first: like any other subtable, one whose first coverage table doesn't
-    /// intersect the glyphs costs nothing.
+    /// `glyphs`, charging the coverage tables that are looked at.
     #[inline(always)]
     fn matches_glyphs(
         &self,
@@ -1183,33 +1271,30 @@ impl ContextFormat3<'_> {
     ) -> Result<bool, ReadError> {
         match self {
             Self::Plain(table) => {
-                all_coverages_intersect(table.coverages().iter(), glyphs, ops_left, 1)
+                all_coverages_intersect(table.coverages().iter(), glyphs, ops_left)
             }
             Self::PlainWide(table) => {
-                all_coverages_intersect(table.coverages().iter(), glyphs, ops_left, 1)
+                all_coverages_intersect(table.coverages().iter(), glyphs, ops_left)
             }
             Self::Chain(table) => Ok(all_coverages_intersect(
                 table.input_coverages().iter(),
                 glyphs,
                 ops_left,
-                1,
             )? && all_coverages_intersect(
                 table.backtrack_coverages().iter(),
                 glyphs,
                 ops_left,
-                0,
             )? && all_coverages_intersect(
                 table.lookahead_coverages().iter(),
                 glyphs,
                 ops_left,
-                0,
             )?),
         }
     }
 }
 
 /// Returns true if every coverage table intersects `glyphs`, charging each
-/// one that is looked at, but for the first `uncharged`, to `ops_left`.
+/// one that is looked at to `ops_left`.
 ///
 /// A null offset counts as a coverage that doesn't intersect.
 #[inline(always)]
@@ -1217,17 +1302,13 @@ fn all_coverages_intersect<'a>(
     coverages: impl Iterator<Item = Result<CoverageTable<'a>, ReadError>>,
     glyphs: &IntSet<GlyphId>,
     ops_left: &mut usize,
-    uncharged: usize,
 ) -> Result<bool, ReadError> {
-    for (i, coverage) in coverages.enumerate() {
+    for coverage in coverages {
         let coverage = match coverage {
             Err(ReadError::NullOffset) => return Ok(false),
             other => other?,
         };
-        if i >= uncharged {
-            charge_records(ops_left, 1 + coverage.record_count())?;
-        }
-        if !coverage.intersects(glyphs) {
+        if !coverage_intersects(&coverage, glyphs, ops_left)? {
             return Ok(false);
         }
     }
@@ -1243,7 +1324,7 @@ impl Intersect for ContextFormat1<'_> {
         let Some(coverage) = self.coverage().transpose()? else {
             return Ok(false);
         };
-        charge_records(ops_left, self.rule_set_count())?;
+        charge_records(ops_left, coverage.record_count() + self.rule_set_count())?;
         for rule_set in coverage
             .iter()
             .zip(self.rule_sets())
@@ -1271,7 +1352,7 @@ impl LookupClosure for ContextFormat1<'_> {
             return Ok(());
         };
 
-        c.charge(self.rule_set_count())?;
+        c.charge(coverage.record_count() + self.rule_set_count())?;
         for (g, rule_set) in coverage
             .iter()
             .zip(self.rule_sets())
@@ -1306,10 +1387,10 @@ impl Intersect for ContextFormat2<'_> {
         let Some(coverage) = self.coverage().transpose()? else {
             return Ok(false);
         };
-        if !coverage.intersects(glyph_set) {
+        charge_records(ops_left, 1 + coverage.intersects_cost(glyph_set))?;
+        if self.rule_set_count() == 0 || !coverage.intersects(glyph_set) {
             return Ok(false);
         }
-        let retained_coverage_glyphs = coverage.intersect_set(glyph_set);
 
         let Some(input_class_def) = self.input_class_def().transpose()? else {
             return Ok(false);
@@ -1322,6 +1403,13 @@ impl Intersect for ContextFormat2<'_> {
             coverage.record_count() + input_class_def.record_count() + self.rule_set_count(),
         )?;
 
+        let retained_coverage_glyphs = coverage.intersect_set(glyph_set);
+        // Charge 1 op per copied 64-byte page (not 64): `ops_left` is
+        // `max_ops(table_len)` (minimum `MAX_OPS_MIN` = 16,384) and
+        // `Subtables::closure_lookups` calls `intersects` and `closure_lookups`
+        // back-to-back, so a tiny valid 16-bit table (128 pages) would exceed
+        // its budget at 64 ops/page.
+        charge_records(ops_left, retained_coverage_glyphs.num_pages())?;
         let primary_classes = input_class_def.intersect_classes(&retained_coverage_glyphs);
         let mut seq_cache = SeqCache::default();
         for rule_set in self.rule_sets().enumerate().filter_map(|(c, rule_set)| {
@@ -1358,10 +1446,10 @@ impl LookupClosure for ContextFormat2<'_> {
         let Some(coverage) = self.coverage().transpose()? else {
             return Ok(());
         };
-        if !coverage.intersects(c.glyphs()) {
+        c.charge(1 + coverage.intersects_cost(c.glyphs()))?;
+        if self.rule_set_count() == 0 || !coverage.intersects(c.glyphs()) {
             return Ok(());
         }
-        let retained_coverage_glyphs = coverage.intersect_set(c.glyphs());
 
         let Some(input_class_def) = self.input_class_def().transpose()? else {
             return Ok(());
@@ -1370,6 +1458,9 @@ impl LookupClosure for ContextFormat2<'_> {
         let backtrack_class_def = self.backtrack_class_def().transpose()?;
         let lookahead_class_def = self.lookahead_class_def().transpose()?;
         c.charge(coverage.record_count() + input_class_def.record_count() + self.rule_set_count())?;
+
+        let retained_coverage_glyphs = coverage.intersect_set(c.glyphs());
+        c.charge(retained_coverage_glyphs.num_pages())?;
 
         let primary_classes = input_class_def.intersect_classes(&retained_coverage_glyphs);
         let mut seq_cache = SeqCache::default();
@@ -1798,5 +1889,174 @@ mod tests {
                 "format {format}"
             );
         }
+    }
+
+    /// A coverage table, class definition, or ContextFormat3 first coverage
+    /// without a glyph of the set is still walked, so looking at it charges
+    /// `ops_left`.
+    #[test]
+    fn coverage_and_classdef_walks_are_charged() {
+        let glyphs: IntSet<GlyphId> = [GlyphId::new(9)].into_iter().collect();
+
+        // Format1 coverage of glyphs 1 and 2 (record_count = 2, cost = 2)
+        let coverage = CoverageTable::read(FontData::new(&[0, 1, 0, 2, 0, 1, 0, 2])).unwrap();
+        let mut ops_left = 3;
+        assert_eq!(
+            coverage_intersects(&coverage, &glyphs, &mut ops_left),
+            Ok(false)
+        );
+        assert_eq!(ops_left, 0);
+        assert_eq!(
+            coverage_intersects(&coverage, &glyphs, &mut ops_left),
+            Err(MAX_OPS_EXCEEDED)
+        );
+
+        // ClassDefFormat1..=4: glyphs 1 and 2 in class 1
+        let cd1_bytes = [0, 1, 0, 1, 0, 2, 0, 1, 0, 1];
+        let cd2_bytes = [0, 2, 0, 1, 0, 1, 0, 2, 0, 1];
+        let cd3_bytes = [0, 3, 0, 0, 1, 0, 0, 2, 0, 0, 1, 0, 0, 1];
+        let cd4_bytes = [0, 4, 0, 0, 1, 0, 0, 1, 0, 0, 2, 0, 1];
+        let hit_glyphs: IntSet<GlyphId> = [GlyphId::new(2)].into_iter().collect();
+        for bytes in [
+            &cd1_bytes[..],
+            &cd2_bytes[..],
+            &cd3_bytes[..],
+            &cd4_bytes[..],
+        ] {
+            let classdef = ClassDef::read(FontData::new(bytes)).unwrap();
+            let mut ops_left = classdef.record_count() + 1;
+            assert_eq!(classdef.intersects(&glyphs, &mut ops_left), Ok(false));
+            assert_eq!(ops_left, 0);
+            assert_eq!(
+                classdef.intersects(&glyphs, &mut ops_left),
+                Err(MAX_OPS_EXCEEDED)
+            );
+            let mut ops_left = classdef.record_count() + 1;
+            assert_eq!(classdef.intersects(&hit_glyphs, &mut ops_left), Ok(true));
+            assert_eq!(ops_left, 0);
+        }
+        let cd1 = ClassDefFormat1::read(FontData::new(&cd1_bytes)).unwrap();
+        let mut ops_left = 2;
+        assert_eq!(
+            cd1.intersects(&glyphs, &mut ops_left),
+            Err(MAX_OPS_EXCEEDED)
+        );
+        let cd2 = ClassDefFormat2::read(FontData::new(&cd2_bytes)).unwrap();
+        let mut ops_left = 1;
+        assert_eq!(
+            cd2.intersects(&glyphs, &mut ops_left),
+            Err(MAX_OPS_EXCEEDED)
+        );
+        let cd3 = ClassDefFormat3::read(FontData::new(&cd3_bytes)).unwrap();
+        let mut ops_left = 2;
+        assert_eq!(
+            cd3.intersects(&glyphs, &mut ops_left),
+            Err(MAX_OPS_EXCEEDED)
+        );
+        let cd4 = ClassDefFormat4::read(FontData::new(&cd4_bytes)).unwrap();
+        let mut ops_left = 1;
+        assert_eq!(
+            cd4.intersects(&glyphs, &mut ops_left),
+            Err(MAX_OPS_EXCEEDED)
+        );
+
+        // ClassDefFormat4 binary-search path (num_ranges > glyph_set.len() * num_bits)
+        let mut cd4_many = BeBuffer::new().push(4u16).push(Uint24::new(8));
+        for i in 0u32..8 {
+            cd4_many = cd4_many
+                .push(GlyphId24::new(i * 10 + 1))
+                .push(GlyphId24::new(i * 10 + 2))
+                .push(if i == 0 { 0u16 } else { 1u16 });
+        }
+        let cd4_many = ClassDefFormat4::read(FontData::new(&cd4_many)).unwrap();
+        let mut ops_left = 9;
+        assert_eq!(
+            cd4_many.intersects(&[GlyphId::new(1)].into_iter().collect(), &mut ops_left),
+            Ok(false)
+        );
+        assert_eq!(ops_left, 0);
+        let mut ops_left = 9;
+        assert_eq!(
+            cd4_many.intersects(&[GlyphId::new(72)].into_iter().collect(), &mut ops_left),
+            Ok(true)
+        );
+        assert_eq!(ops_left, 0);
+
+        // SequenceContextFormat3 with one unmatched coverage charges it
+        let ctx3_bytes = BeBuffer::new()
+            .extend([3u16, 1, 0, 8])
+            .extend([1u16, 2, 1, 2]);
+        let ctx3 = SequenceContextFormat3::read(FontData::new(&ctx3_bytes)).unwrap();
+        let ctx3 = ContextFormat3::Plain(ctx3);
+        let mut ops_left = 3;
+        assert_eq!(ctx3.intersects(&glyphs, &mut ops_left), Ok(false));
+        assert_eq!(ops_left, 0);
+        assert_eq!(
+            ctx3.intersects(&glyphs, &mut ops_left),
+            Err(MAX_OPS_EXCEEDED)
+        );
+    }
+
+    #[test]
+    fn context_format2_skips_zero_rule_sets_and_charges_coverage_pages() {
+        let build = |rule_set_offsets: &[u16]| {
+            let cov_off = 8 + 2 * rule_set_offsets.len() as u16;
+            let cd_off = cov_off + 10;
+            BeBuffer::new()
+                .extend([2u16, cov_off, cd_off, rule_set_offsets.len() as u16])
+                .extend(rule_set_offsets.iter().copied())
+                // CoverageFormat2: single range 0..=65535 (128 pages)
+                .extend([2u16, 1, 0, u16::MAX, 0])
+                // ClassDefFormat1: empty (all glyphs class 0)
+                .extend([1u16, 0, 0])
+                .to_vec()
+        };
+
+        let mut glyphs = IntSet::empty();
+        glyphs.insert_range(GlyphId::new(0)..=GlyphId::new(u32::from(u16::MAX)));
+        assert_eq!(glyphs.num_pages(), 128);
+
+        let list = super::super::LookupList::read(FontData::new(&[0, 0])).unwrap();
+        let list = SubstitutionLookupList::from(list);
+        let lookup_list = LayoutLookupList::Gsub(&list);
+
+        // Zero rule sets return before copying coverage pages.
+        let empty = build(&[]);
+        let table = SequenceContextFormat2::read(FontData::new(&empty)).unwrap();
+        let ctx2 = ContextFormat2::Plain(table);
+        let mut ops_left = crate::limits::MAX_OPS_MIN;
+        assert_eq!(ctx2.intersects(&glyphs, &mut ops_left), Ok(false));
+        assert!(crate::limits::MAX_OPS_MIN - ops_left < 16);
+
+        let mut c = LookupClosureCtx::new(&glyphs, &lookup_list, crate::limits::MAX_OPS_MIN);
+        assert_eq!(ctx2.closure_lookups(&mut c, 0), Ok(()));
+        assert!(crate::limits::MAX_OPS_MIN - c.ops_left < 16);
+
+        // Non-zero rule sets (even a single null rule set) charge 1 op per copied
+        // page, fitting back-to-back intersects + closure_lookups for 128 pages
+        // inside MAX_OPS_MIN.
+        let bytes = build(&[0]);
+        let table = SequenceContextFormat2::read(FontData::new(&bytes)).unwrap();
+        let ctx2 = ContextFormat2::Plain(table);
+
+        let mut ops_left = crate::limits::MAX_OPS_MIN;
+        assert_eq!(ctx2.intersects(&glyphs, &mut ops_left), Ok(false));
+        let spent = crate::limits::MAX_OPS_MIN - ops_left;
+        assert!(
+            (128..128 * 64).contains(&spent),
+            "unexpected spent: {spent}"
+        );
+
+        let mut tight = 100;
+        assert_eq!(ctx2.intersects(&glyphs, &mut tight), Err(MAX_OPS_EXCEEDED));
+
+        let mut c = LookupClosureCtx::new(&glyphs, &lookup_list, crate::limits::MAX_OPS_MIN);
+        assert_eq!(c.intersects(&ctx2), Ok(false));
+        assert_eq!(ctx2.closure_lookups(&mut c, 0), Ok(()));
+        let total_spent = crate::limits::MAX_OPS_MIN - c.ops_left;
+        assert!(total_spent >= 256, "unexpected total_spent: {total_spent}");
+
+        let mut c_tight = LookupClosureCtx::new(&glyphs, &lookup_list, 100);
+        assert_eq!(ctx2.closure_lookups(&mut c_tight, 0), Err(MAX_OPS_EXCEEDED));
     }
 }

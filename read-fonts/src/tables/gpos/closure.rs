@@ -15,7 +15,8 @@ use font_types::Scalar;
 
 #[cfg(feature = "std")]
 use crate::tables::layout::{
-    charge_records, Intersect, LayoutLookupList, LookupClosure, LookupClosureCtx,
+    charge_records, coverage_intersects, Intersect, LayoutLookupList, LookupClosure,
+    LookupClosureCtx,
 };
 
 impl Gpos<'_> {
@@ -224,12 +225,12 @@ impl Intersect for SinglePosFormat1<'_> {
     fn intersects(
         &self,
         glyph_set: &IntSet<GlyphId>,
-        _ops_left: &mut usize,
+        ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
         if self.coverage_offset().is_null() {
             return Ok(false);
         }
-        Ok(self.coverage()?.intersects(glyph_set))
+        coverage_intersects(&self.coverage()?, glyph_set, ops_left)
     }
 }
 
@@ -237,12 +238,12 @@ impl Intersect for SinglePosFormat2<'_> {
     fn intersects(
         &self,
         glyph_set: &IntSet<GlyphId>,
-        _ops_left: &mut usize,
+        ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
         if self.coverage_offset().is_null() {
             return Ok(false);
         }
-        Ok(self.coverage()?.intersects(glyph_set))
+        coverage_intersects(&self.coverage()?, glyph_set, ops_left)
     }
 }
 
@@ -304,7 +305,10 @@ where
             }
         }
     } else {
-        charge_records(ops_left, count as usize)?;
+        charge_records(
+            ops_left,
+            coverage.record_count().saturating_add(count as usize),
+        )?;
         for (gid, set) in coverage.iter().zip(pair_sets.iter_as_nullable()) {
             if !glyphs.contains(gid) {
                 continue;
@@ -368,7 +372,7 @@ impl Intersect for PairPosFormat2<'_> {
         {
             return Ok(false);
         }
-        Ok(self.coverage()?.intersects(glyph_set)
+        Ok(coverage_intersects(&self.coverage()?, glyph_set, ops_left)?
             && self.class_def2()?.intersects(glyph_set, ops_left)?)
     }
 }
@@ -377,12 +381,12 @@ impl Intersect for CursivePosFormat1<'_> {
     fn intersects(
         &self,
         glyph_set: &IntSet<GlyphId>,
-        _ops_left: &mut usize,
+        ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
         if self.coverage_offset().is_null() {
             return Ok(false);
         }
-        Ok(self.coverage()?.intersects(glyph_set))
+        coverage_intersects(&self.coverage()?, glyph_set, ops_left)
     }
 }
 
@@ -390,13 +394,15 @@ impl Intersect for MarkBasePosFormat1<'_> {
     fn intersects(
         &self,
         glyph_set: &IntSet<GlyphId>,
-        _ops_left: &mut usize,
+        ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
         if self.mark_coverage_offset().is_null() || self.base_coverage_offset().is_null() {
             return Ok(false);
         }
-        Ok(self.mark_coverage()?.intersects(glyph_set)
-            && self.base_coverage()?.intersects(glyph_set))
+        Ok(
+            coverage_intersects(&self.mark_coverage()?, glyph_set, ops_left)?
+                && coverage_intersects(&self.base_coverage()?, glyph_set, ops_left)?,
+        )
     }
 }
 
@@ -404,13 +410,15 @@ impl Intersect for MarkLigPosFormat1<'_> {
     fn intersects(
         &self,
         glyph_set: &IntSet<GlyphId>,
-        _ops_left: &mut usize,
+        ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
         if self.mark_coverage_offset().is_null() || self.ligature_coverage_offset().is_null() {
             return Ok(false);
         }
-        Ok(self.mark_coverage()?.intersects(glyph_set)
-            && self.ligature_coverage()?.intersects(glyph_set))
+        Ok(
+            coverage_intersects(&self.mark_coverage()?, glyph_set, ops_left)?
+                && coverage_intersects(&self.ligature_coverage()?, glyph_set, ops_left)?,
+        )
     }
 }
 
@@ -418,13 +426,15 @@ impl Intersect for MarkMarkPosFormat1<'_> {
     fn intersects(
         &self,
         glyph_set: &IntSet<GlyphId>,
-        _ops_left: &mut usize,
+        ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
         if self.mark1_coverage_offset().is_null() || self.mark2_coverage_offset().is_null() {
             return Ok(false);
         }
-        Ok(self.mark1_coverage()?.intersects(glyph_set)
-            && self.mark2_coverage()?.intersects(glyph_set))
+        Ok(
+            coverage_intersects(&self.mark1_coverage()?, glyph_set, ops_left)?
+                && coverage_intersects(&self.mark2_coverage()?, glyph_set, ops_left)?,
+        )
     }
 }
 

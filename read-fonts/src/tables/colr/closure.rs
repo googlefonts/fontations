@@ -95,6 +95,7 @@ impl Colr<'_> {
             if c.ops_left == 0 {
                 return Err(MAX_OPS_EXCEEDED);
             }
+            c.flush_glyphs();
             glyph_set.union(&c.glyph_set);
         }
 
@@ -104,6 +105,7 @@ impl Colr<'_> {
                 clip_record.v1_closure(&mut c, &clip_list);
             }
         }
+        c.flush_variation_indices();
         Ok(())
     }
 
@@ -183,9 +185,16 @@ impl Colr<'_> {
 
 struct Colrv1ClosureContext<'a> {
     glyph_set: IntSet<GlyphId>,
+    /// Buffered wide (> 16-bit) glyph IDs from `PaintGlyph2`, merged in sorted
+    /// batches to avoid quadratic page-map shifts in [`IntSet`]. Stored as raw
+    /// `u32` so sorting reuses `slice::sort_unstable::<u32>`.
+    pending_glyphs: Vec<u32>,
     layer_indices: &'a mut IntSet<u32>,
     palette_indices: &'a mut IntSet<u16>,
     variation_indices: &'a mut IntSet<u32>,
+    /// Buffered `(start, end)` variation index ranges, merged in sorted
+    /// batches to avoid quadratic page-map shifts in [`IntSet`].
+    pending_variation_indices: Vec<(u32, u32)>,
     colr: &'a Colr<'a>,
     nesting_level_left: u8,
     ops_left: usize,
@@ -194,6 +203,8 @@ struct Colrv1ClosureContext<'a> {
 }
 
 impl<'a> Colrv1ClosureContext<'a> {
+    const MIN_BATCH_LEN: usize = 1 << 16;
+
     pub fn new(
         layer_indices: &'a mut IntSet<u32>,
         palette_indices: &'a mut IntSet<u16>,
@@ -204,9 +215,11 @@ impl<'a> Colrv1ClosureContext<'a> {
         let colr_head = colr_data.as_bytes().as_ptr() as usize;
         Self {
             glyph_set: IntSet::empty(),
+            pending_glyphs: Vec::new(),
             layer_indices,
             palette_indices,
             variation_indices,
+            pending_variation_indices: Vec::new(),
             colr,
             nesting_level_left: 64,
             ops_left: max_ops(colr_data.len()),
@@ -264,6 +277,55 @@ impl<'a> Colrv1ClosureContext<'a> {
         self.palette_indices.insert(palette_index);
     }
 
+    fn batch_threshold(num_pages: usize) -> usize {
+        Self::MIN_BATCH_LEN
+            .max(num_pages.saturating_mul(4))
+            .min(1 << 20)
+    }
+
+    fn flush_variation_indices(&mut self) {
+        if self.pending_variation_indices.is_empty() {
+            return;
+        }
+        self.pending_variation_indices.sort_unstable();
+        let mut batch = if self.variation_indices.is_empty() {
+            None
+        } else {
+            Some(IntSet::empty())
+        };
+        let dest = batch.as_mut().unwrap_or(self.variation_indices);
+        let mut iter = self.pending_variation_indices.drain(..);
+        if let Some((mut cur_start, mut cur_end)) = iter.next() {
+            for (start, end) in iter {
+                if start <= cur_end.saturating_add(1) {
+                    cur_end = cur_end.max(end);
+                } else {
+                    dest.insert_range(cur_start..=cur_end);
+                    cur_start = start;
+                    cur_end = end;
+                }
+            }
+            dest.insert_range(cur_start..=cur_end);
+        }
+        if let Some(batch) = batch {
+            self.variation_indices.union(&batch);
+        }
+    }
+
+    fn flush_glyphs(&mut self) {
+        if self.pending_glyphs.is_empty() {
+            return;
+        }
+        self.pending_glyphs.sort_unstable();
+        if self.glyph_set.is_empty() {
+            self.glyph_set
+                .extend(self.pending_glyphs.drain(..).map(GlyphId::new));
+        } else {
+            let batch: IntSet<GlyphId> = self.pending_glyphs.drain(..).map(GlyphId::new).collect();
+            self.glyph_set.union(&batch);
+        }
+    }
+
     fn add_variation_indices(&mut self, var_index_base: u32, num_vars: u8) {
         if num_vars == 0 || var_index_base == NO_VARIATION_INDEX {
             return;
@@ -271,12 +333,26 @@ impl<'a> Colrv1ClosureContext<'a> {
         let Some(last_var_index) = compute_inclusive_end(var_index_base, num_vars as u32) else {
             return;
         };
-        self.variation_indices
-            .insert_range(var_index_base..=last_var_index);
+        self.pending_variation_indices
+            .push((var_index_base, last_var_index));
+        if self.pending_variation_indices.len()
+            >= Self::batch_threshold(self.variation_indices.num_pages())
+        {
+            self.flush_variation_indices();
+        }
     }
 
     fn add_glyph_id(&mut self, gid: impl Into<GlyphId>) {
-        self.glyph_set.insert(gid.into());
+        let gid = gid.into();
+        let raw = gid.to_u32();
+        if raw <= u16::MAX as u32 {
+            self.glyph_set.insert(gid);
+        } else {
+            self.pending_glyphs.push(raw);
+            if self.pending_glyphs.len() >= Self::batch_threshold(self.glyph_set.num_pages()) {
+                self.flush_glyphs();
+            }
+        }
     }
 }
 
@@ -1011,5 +1087,44 @@ mod tests {
         assert_eq!(compute_inclusive_end(u32::MAX, 1), None);
         assert_eq!(compute_inclusive_end(u32::MAX - 1, 1), Some(u32::MAX - 1));
         assert_eq!(compute_inclusive_end(u32::MAX - 1, 3), None);
+    }
+
+    #[test]
+    fn v1_closure_merges_unsorted_variation_indices_and_wide_glyphs() {
+        let data = font_test_data::colr::paint_glyph2_colr();
+        let colr = Colr::read(FontData::new(&data)).unwrap();
+        let mut layers = IntSet::empty();
+        let mut palettes = IntSet::empty();
+        let mut variations = IntSet::from([500u32]);
+        let mut ctx = Colrv1ClosureContext::new(&mut layers, &mut palettes, &mut variations, &colr);
+
+        // Descending, adjacent, and overlapping ranges across distant pages.
+        ctx.add_variation_indices(0x0020_0000, 4);
+        ctx.add_variation_indices(0x0010_0002, 4);
+        ctx.add_variation_indices(0x0010_0000, 3);
+        ctx.add_variation_indices(10, 2);
+        ctx.add_variation_indices(12, 2);
+        ctx.add_variation_indices(NO_VARIATION_INDEX, 2);
+        ctx.flush_variation_indices();
+
+        // Mix of 16-bit and descending 24-bit PaintGlyph2 glyph IDs.
+        ctx.add_glyph_id(GlyphId::new(5));
+        ctx.add_glyph_id(GlyphId::new(0x0020_0000));
+        ctx.add_glyph_id(GlyphId::new(0x0010_0000));
+        ctx.flush_glyphs();
+
+        assert_eq!(
+            ctx.glyph_set
+                .iter()
+                .map(GlyphId::to_u32)
+                .collect::<Vec<_>>(),
+            [5, 0x0010_0000, 0x0020_0000]
+        );
+        let expected: Vec<u32> = [10, 11, 12, 13, 500]
+            .into_iter()
+            .chain(0x0010_0000..=0x0010_0005)
+            .chain(0x0020_0000..=0x0020_0003)
+            .collect();
+        assert_eq!(variations.iter().collect::<Vec<_>>(), expected);
     }
 }

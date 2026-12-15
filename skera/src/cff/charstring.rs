@@ -11,7 +11,7 @@ use super::{
     Error, Result,
 };
 use crate::FastHashMap;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::ops::Range;
 
@@ -153,7 +153,7 @@ struct RecordedProgram<'s> {
     id: usize,
     data: &'s [u8],
     edits: BTreeMap<usize, Edit>,
-    masks: BTreeMap<usize, usize>,
+    masks: FastHashMap<usize, usize>,
 }
 impl PartialEq for RecordedProgram<'_> {
     fn eq(&self, other: &Self) -> bool {
@@ -190,7 +190,7 @@ impl<'s> CharStringActions<'s> for Recorder<'s> {
             id,
             data,
             edits: BTreeMap::new(),
-            masks: BTreeMap::new(),
+            masks: FastHashMap::default(),
         });
     }
     fn call(
@@ -355,15 +355,16 @@ impl<'s> Recorder<'s> {
     }
     pub fn remove_hint_calls(&mut self) {
         let mut known = FastHashMap::default();
-        let dead: BTreeSet<_> = self
-            .programs
-            .keys()
-            .copied()
-            .filter(|&p| !matches!(p, Program::Glyph(_)) && self.only_hints(p, &mut known))
-            .collect();
+        for &p in self.programs.keys() {
+            if !matches!(p, Program::Glyph(_)) {
+                self.only_hints(p, &mut known);
+            }
+        }
         for p in self.programs.values_mut() {
             for edit in p.edits.values_mut() {
-                if edit.call.is_some_and(|p| dead.contains(&p)) {
+                if edit.call.is_some_and(|p| {
+                    !matches!(p, Program::Glyph(_)) && known.get(&p) == Some(&true)
+                }) {
                     edit.call = None;
                 }
             }

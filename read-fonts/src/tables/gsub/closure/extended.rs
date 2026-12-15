@@ -96,12 +96,12 @@ macro_rules! intersects_coverage {
             fn intersects(
                 &self,
                 glyphs: &IntSet<GlyphId>,
-                _ops_left: &mut usize,
+                ops_left: &mut usize,
             ) -> Result<bool, ReadError> {
                 if self.coverage_offset().is_null() {
                     return Ok(false);
                 }
-                Ok(self.coverage()?.intersects(glyphs))
+                coverage_intersects(&self.coverage()?, glyphs, ops_left)
             }
         }
     )*};
@@ -188,12 +188,12 @@ closure_array_sets!(
 
 /// Calls `visit` for the ligatures of the sets of `glyphs`, until it returns true.
 ///
-/// A glyph closure passes its `budget`, which is charged for what is walked;
-/// the walk also stops once that is spent.
+/// The `budget` is charged for what is walked, whether or not `visit` is
+/// called for it; the walk also stops once that is spent.
 fn visit_ligatures<'a>(
     table: &LigatureSubstFormat2<'a>,
     glyphs: &IntSet<GlyphId>,
-    mut budget: Option<&mut i64>,
+    budget: &mut i64,
     mut visit: impl FnMut(Ligature2<'a>) -> Result<bool, ReadError>,
 ) -> Result<bool, ReadError> {
     if table.coverage_offset().is_null() || table.ligature_set_count().to_u32() == 0 {
@@ -204,11 +204,7 @@ fn visit_ligatures<'a>(
     // Only the first ligature_set_count coverage indices have a set.
     let set_count = sets.len();
     let by_glyph = set_count as u64 > glyphs.len() * coverage.cost() as u64;
-    let mut spent = |cost: u64| {
-        budget
-            .as_deref_mut()
-            .is_some_and(|budget| !spend_budget(budget, cost))
-    };
+    let mut spent = |cost: u64| !spend_budget(budget, cost);
     if spent(
         coverage.record_count() as u64
             + if by_glyph {
@@ -271,7 +267,7 @@ impl GlyphClosure for LigatureSubstFormat2<'_> {
         // A ligature reads nothing through offsets, so `intersects` has nothing to
         // charge.
         let mut unlimited = usize::MAX;
-        visit_ligatures(self, active, Some(&mut ctx.budget), |ligature| {
+        visit_ligatures(self, active, &mut ctx.budget, |ligature| {
             if ligature.intersects(ctx.glyphs, &mut unlimited)? {
                 ctx.output.insert(ligature.ligature_glyph().into());
             }
@@ -287,11 +283,15 @@ impl Intersect for LigatureSubstFormat2<'_> {
         glyphs: &IntSet<GlyphId>,
         ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
-        charge_records(ops_left, self.ligature_set_count().to_u32() as usize)?;
-        visit_ligatures(self, glyphs, None, |ligature| {
-            charge_records(ops_left, 1 + usize::from(ligature.component_count()))?;
-            ligature.intersects(glyphs, ops_left)
-        })
+        // What is left of `ops_left` is the budget of the walk, so that the null
+        // ligature offsets of a set, which are never visited, are charged too.
+        let mut budget = i64::try_from(*ops_left).unwrap_or(i64::MAX);
+        let mut unlimited = usize::MAX;
+        let intersects = visit_ligatures(self, glyphs, &mut budget, |ligature| {
+            ligature.intersects(glyphs, &mut unlimited)
+        })?;
+        *ops_left = usize::try_from(budget).map_err(|_| MAX_OPS_EXCEEDED)?;
+        Ok(intersects)
     }
 }
 
@@ -301,8 +301,13 @@ impl Intersect for LigatureSet2<'_> {
         glyphs: &IntSet<GlyphId>,
         ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
-        for ligature in self.ligatures().iter_as_nullable().flatten() {
-            if ligature?.intersects(glyphs, ops_left)? {
+        // As for the 16-bit format, null offsets are charged as well.
+        let ligatures = self.ligatures();
+        charge_records(ops_left, 1 + ligatures.len())?;
+        for ligature in ligatures.iter_as_nullable().flatten() {
+            let ligature = ligature?;
+            charge_records(ops_left, ligature.component_glyph_ids().len())?;
+            if ligature.intersects(glyphs, ops_left)? {
                 return Ok(true);
             }
         }
@@ -329,7 +334,9 @@ impl Intersect for ReverseChainSingleSubstFormat2<'_> {
         glyphs: &IntSet<GlyphId>,
         ops_left: &mut usize,
     ) -> Result<bool, ReadError> {
-        if self.coverage_offset().is_null() || !self.coverage()?.intersects(glyphs) {
+        if self.coverage_offset().is_null()
+            || !coverage_intersects(&self.coverage()?, glyphs, ops_left)?
+        {
             return Ok(false);
         }
         for coverage in self
@@ -340,8 +347,7 @@ impl Intersect for ReverseChainSingleSubstFormat2<'_> {
             let Some(coverage) = coverage.transpose()? else {
                 return Ok(false);
             };
-            charge_records(ops_left, 1 + coverage.record_count())?;
-            if !coverage.intersects(glyphs) {
+            if !coverage_intersects(&coverage, glyphs, ops_left)? {
                 return Ok(false);
             }
         }
@@ -665,6 +671,46 @@ mod tests {
             let result = gsub.closure_glyphs(&IntSet::all(), &mut glyphs);
             assert_eq!(result.is_ok(), offset == 0);
         }
+    }
+
+    /// The null ligature offsets of a set are walked like the others, so the
+    /// lookup closure charges them too.
+    #[test]
+    fn wide_ligature_intersects_charges_null_ligature_offsets() {
+        let nulls = 100u16;
+        let set = BeBuffer::new()
+            .push(nulls)
+            .extend((0..nulls).map(|_| Uint24::new(0)));
+        let subtable = BeBuffer::new()
+            .push(2u16)
+            .push(12u32)
+            .push(Uint24::new(1))
+            .push(Uint24::new(20))
+            .push(3u16)
+            .push(Uint24::new(1))
+            .push(GlyphId24::new(65536))
+            .extend(set.iter().copied());
+        let glyphs: IntSet<_> = [GlyphId::new(65536)].into_iter().collect();
+        let subtable = LigatureSubstFormat2::read(FontData::new(&subtable)).unwrap();
+        let set = LigatureSet2::read(FontData::new(&set)).unwrap();
+
+        let mut ops_left = 1000;
+        assert_eq!(subtable.intersects(&glyphs, &mut ops_left), Ok(false));
+        assert!(ops_left <= 1000 - usize::from(nulls));
+        let mut ops_left = 1000;
+        assert_eq!(set.intersects(&glyphs, &mut ops_left), Ok(false));
+        assert!(ops_left <= 1000 - usize::from(nulls));
+
+        let mut ops_left = usize::from(nulls) - 1;
+        assert_eq!(
+            subtable.intersects(&glyphs, &mut ops_left),
+            Err(MAX_OPS_EXCEEDED)
+        );
+        let mut ops_left = usize::from(nulls) - 1;
+        assert_eq!(
+            set.intersects(&glyphs, &mut ops_left),
+            Err(MAX_OPS_EXCEEDED)
+        );
     }
 
     fn reverse_subtable(backtrack_offset: u32, lookahead_offset: u32) -> Vec<u8> {

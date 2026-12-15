@@ -1064,13 +1064,17 @@ impl Plan {
                     variation_indices.clear();
                     // at most one entry per delta set index
                     deltaset_idx_var_idx_map.reserve(delta_set_indices.len() as usize);
+                    let mut mapped_var_indices =
+                        Vec::with_capacity(delta_set_indices.len() as usize);
                     for idx in delta_set_indices.iter() {
                         if let Ok(var_idx) = var_index_map.get(idx) {
                             let var_idx = ((var_idx.outer as u32) << 16) + var_idx.inner as u32;
-                            variation_indices.insert(var_idx);
+                            mapped_var_indices.push(var_idx);
                             deltaset_idx_var_idx_map.insert(idx, var_idx);
                         }
                     }
+                    mapped_var_indices.sort_unstable();
+                    variation_indices.extend(mapped_var_indices);
                 }
                 remap_variation_indices(
                     &delta_set_counts,
@@ -1178,7 +1182,7 @@ impl Plan {
                     &variations,
                     &self.gpos_features_w_duplicates,
                     &self.gpos_lookups,
-                    &mut varidx_set,
+                    &mut CollectVariationIndicesContext::new(self, &mut varidx_set),
                     &mut budget,
                 );
                 budget.record(Gpos::TAG, self);
@@ -1191,7 +1195,7 @@ impl Plan {
                     &variations,
                     &self.gsub_features_w_duplicates,
                     &self.gsub_lookups,
-                    &mut varidx_set,
+                    &mut CollectVariationIndicesContext::new(self, &mut varidx_set),
                     &mut budget,
                 );
                 budget.record(Gsub::TAG, self);
@@ -1575,24 +1579,80 @@ pub trait NameIdClosure {
 /// HarfBuzz's `hb_collect_variation_indices_context_t`.
 pub(crate) struct CollectVariationIndicesContext<'a, 'w> {
     pub(crate) plan: &'a Plan,
-    pub(crate) varidx_set: &'a mut IntSet<u32>,
+    varidx_set: &'a mut IntSet<u32>,
+    /// Buffered 32-bit `(outer << 16) | inner` variation indices once
+    /// `varidx_set` reaches `MAX_DIRECT_PAGES` pages, flushed in sorted batches
+    /// and on [`Drop`] to avoid quadratic page-map shifts in [`IntSet`].
+    pending: Vec<u32>,
     /// What the walk may still read of the tables that offsets can share:
     /// anything, unless [`Self::with_walk`] said otherwise.
     pub(crate) walk: OpsWalk<'w>,
 }
 
 impl<'a, 'w> CollectVariationIndicesContext<'a, 'w> {
+    // At most 1024 direct pages caps worst-case direct page-map shifts to
+    // < 0.15 ms while keeping real multi-axis variable fonts (< 400 pages even
+    // with > 100k items) completely off the batching path.
+    const MAX_DIRECT_PAGES: usize = 1024;
+    const MIN_BATCH_LEN: usize = 1 << 16;
+
     pub(crate) fn new(plan: &'a Plan, varidx_set: &'a mut IntSet<u32>) -> Self {
         Self {
             plan,
             varidx_set,
+            pending: Vec::new(),
             walk: OpsWalk::default(),
         }
     }
 
     /// Limits what the walk may read of the tables that offsets can share.
-    pub(crate) fn with_walk(self, walk: OpsWalk<'w>) -> Self {
-        Self { walk, ..self }
+    pub(crate) fn with_walk(mut self, walk: OpsWalk<'w>) -> Self {
+        self.walk = walk;
+        self
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, var_idx: u32) {
+        if self.varidx_set.num_pages() < Self::MAX_DIRECT_PAGES {
+            self.varidx_set.insert(var_idx);
+        } else {
+            self.push_pending(var_idx);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_pending(&mut self, var_idx: u32) {
+        self.pending.push(var_idx);
+        let threshold = Self::MIN_BATCH_LEN
+            .max(self.varidx_set.num_pages().saturating_mul(4))
+            .min(1 << 20);
+        if self.pending.len() >= threshold {
+            self.flush();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.pending.sort_unstable();
+        if self.varidx_set.is_empty() {
+            self.varidx_set.extend(self.pending.drain(..));
+        } else {
+            let batch: IntSet<u32> = self.pending.drain(..).collect();
+            self.varidx_set.union(&batch);
+        }
+    }
+}
+
+impl Drop for CollectVariationIndicesContext<'_, '_> {
+    fn drop(&mut self) {
+        if !self.pending.is_empty() {
+            self.flush();
+        }
     }
 }
 
@@ -3049,5 +3109,43 @@ mod test {
         );
         assert_eq!(plan.font_num_glyphs, 0);
         assert!(plan.glyphset.is_empty());
+    }
+
+    #[test]
+    fn collect_variation_indices_context_merges_descending_batches_on_drop() {
+        let plan = Plan::default();
+        // Dense inserts across few pages stay on the direct path.
+        let mut dense = IntSet::empty();
+        {
+            let mut ctx = CollectVariationIndicesContext::new(&plan, &mut dense);
+            for i in 0..4096u32 {
+                ctx.insert(i);
+            }
+            assert!(ctx.pending.is_empty());
+        }
+        assert_eq!(dense.len(), 4096);
+
+        // Wide descending inserts switch to batching once varidx_set reaches MAX_DIRECT_PAGES.
+        let mut varidx_set = IntSet::from([0x0001_0005u32]);
+        let total = CollectVariationIndicesContext::MIN_BATCH_LEN + 100;
+        {
+            let mut ctx = CollectVariationIndicesContext::new(&plan, &mut varidx_set);
+            for i in (0..total as u32).rev() {
+                ctx.insert((i << 9) | 1);
+            }
+            assert!(!ctx.pending.is_empty());
+        }
+        assert_eq!(varidx_set.len(), total as u64 + 1);
+        assert!(varidx_set.contains(1));
+        assert!(varidx_set.contains(0x0001_0005));
+        assert!(varidx_set.contains(((total as u32 - 1) << 9) | 1));
+
+        // A subsequent context on an already-wide set buffers immediately.
+        {
+            let mut ctx = CollectVariationIndicesContext::new(&plan, &mut varidx_set);
+            ctx.insert(2);
+            assert_eq!(ctx.pending, [2]);
+        }
+        assert!(varidx_set.contains(2));
     }
 }

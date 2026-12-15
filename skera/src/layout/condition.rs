@@ -231,7 +231,7 @@ fn collect_condition_indices(
     table: &Condition<'_>,
     depth: usize,
     remaining: &mut usize,
-    indices: &mut IntSet<u32>,
+    c: &mut CollectVariationIndicesContext,
 ) -> Result<(), ReadError> {
     if depth == 0 || *remaining == 0 {
         return Err(ReadError::OutOfBounds);
@@ -241,7 +241,7 @@ fn collect_condition_indices(
         Condition::Format1AxisRange(_) => Ok(()),
         Condition::Format2VariableValue(table) => {
             if table.var_index() != NO_VARIATION_INDEX {
-                indices.insert(table.var_index());
+                c.insert(table.var_index());
             }
             Ok(())
         }
@@ -250,20 +250,20 @@ fn collect_condition_indices(
             usize::from(table.condition_count()),
             depth - 1,
             remaining,
-            indices,
+            c,
         ),
         Condition::Format4Or(table) => collect_condition_offsets(
             table.conditions(),
             usize::from(table.condition_count()),
             depth - 1,
             remaining,
-            indices,
+            c,
         ),
         Condition::Format5Negate(table) => {
             if table.condition_offset().is_null() {
                 return Ok(());
             }
-            collect_condition_indices(&table.condition()?, depth - 1, remaining, indices)
+            collect_condition_indices(&table.condition()?, depth - 1, remaining, c)
         }
     }
 }
@@ -273,7 +273,7 @@ fn collect_condition_offsets<'a, O: Offset + Scalar>(
     count: usize,
     depth: usize,
     remaining: &mut usize,
-    indices: &mut IntSet<u32>,
+    c: &mut CollectVariationIndicesContext,
 ) -> Result<(), ReadError> {
     if conditions.len() != count {
         return Err(ReadError::OutOfBounds);
@@ -290,7 +290,7 @@ fn collect_condition_offsets<'a, O: Offset + Scalar>(
             }
             other => other?,
         };
-        collect_condition_indices(&child, depth, remaining, indices)?;
+        collect_condition_indices(&child, depth, remaining, c)?;
     }
     Ok(())
 }
@@ -305,7 +305,7 @@ pub(crate) fn collect_feature_variation_condition_indices(
     variations: &FeatureVariations<'_>,
     features: &FastHashMap<u16, u16>,
     lookups: &FastHashMap<u16, u16>,
-    indices: &mut IntSet<u32>,
+    c: &mut CollectVariationIndicesContext,
     budget: &mut OpsBudget,
 ) {
     let Ok(count) = super::num_variation_record_to_retain(variations, features) else {
@@ -322,7 +322,7 @@ pub(crate) fn collect_feature_variation_condition_indices(
                     usize::from(conditions.condition_count()),
                     crate::MAX_NESTING_LEVEL,
                     remaining,
-                    indices,
+                    c,
                 )
                 .is_err()
                     && *remaining == 0
@@ -371,7 +371,7 @@ pub(crate) fn collect_feature_variation_condition_indices(
                             &condition,
                             crate::MAX_NESTING_LEVEL,
                             remaining,
-                            indices,
+                            c,
                         )
                         .is_err()
                             && *remaining == 0

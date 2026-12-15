@@ -341,7 +341,7 @@ pub(super) fn programs<F: CffFlavor>(
                 .min(MAX_INITIAL_PROGRAM_CAPACITY),
         )
     });
-    let mut widths = BTreeMap::new();
+    let mut widths = FastHashMap::default();
     let mut roots = Vec::new();
     let mut chars = vec![F::empty_glyph(); plan.num_output_glyphs];
     let mut stack = operand_stack::<F>();
@@ -439,7 +439,7 @@ pub(super) fn programs<F: CffFlavor>(
         let mut remap = FastHashMap::default();
         let mut known = Sharing::default();
         let single_fd = source.fds.len() == 1;
-        let mut shared_globals: BTreeMap<u32, Vec<Program>> = BTreeMap::new();
+        let mut shared_globals: FastHashMap<u32, Vec<Program>> = FastHashMap::default();
         for key in &used {
             match *key {
                 Program::Global(_, index) => {
@@ -486,12 +486,12 @@ pub(super) fn programs<F: CffFlavor>(
         }
         for &(new, old) in &plan.new_to_old_gid_list {
             let orig = old.to_u32();
-            if !widths.contains_key(&orig) {
+            let Some(&width) = widths.get(&orig) else {
                 continue;
-            }
+            };
             let mut out = Vec::new();
             if nohint {
-                if let Some(width) = widths[&orig] {
+                if let Some(width) = width {
                     encoding::encode(&mut out, width, false)?;
                 }
             }
@@ -540,7 +540,7 @@ fn sid_args(op: u16) -> usize {
 }
 fn map_sids<'a>(
     entries: &[Entry<'a>],
-    map: &mut BTreeMap<usize, usize>,
+    map: &mut FastHashMap<usize, usize>,
     strings: &mut Vec<Vec<u8>>,
     source: &Source,
     budget: &mut Budget,
@@ -567,7 +567,7 @@ fn map_sids<'a>(
 }
 fn remap_sid(
     sid: usize,
-    map: &mut BTreeMap<usize, usize>,
+    map: &mut FastHashMap<usize, usize>,
     strings: &mut Vec<Vec<u8>>,
     source: &Source,
     budget: &mut Budget,
@@ -575,19 +575,21 @@ fn remap_sid(
     if sid < 391 {
         return Ok(sid);
     }
-    if let Some(&new) = map.get(&sid) {
-        return Ok(new);
+    match map.entry(sid) {
+        std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let new = strings
+                .len()
+                .checked_add(391)
+                .filter(|&i| i <= 65535)
+                .ok_or(Error)?;
+            let string = source.strings.get(sid - 391).ok_or(Error)?;
+            budget.charge(string)?;
+            strings.push(string.to_vec());
+            entry.insert(new);
+            Ok(new)
+        }
     }
-    let new = strings
-        .len()
-        .checked_add(391)
-        .filter(|&i| i <= 65535)
-        .ok_or(Error)?;
-    let string = source.strings.get(sid - 391).ok_or(Error)?;
-    budget.charge(string)?;
-    strings.push(string.to_vec());
-    map.insert(sid, new);
-    Ok(new)
 }
 
 fn charset(codes: &[usize]) -> Result<Vec<u8>> {
@@ -629,7 +631,7 @@ fn encoding(source: &Source, old_gids: &[usize], codes: &[usize]) -> Result<Opti
         return Ok(None);
     }
     let enc = source.font.encoding().ok_or(Error)?;
-    let mut by_gid: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+    let mut by_gid: FastHashMap<usize, Vec<u8>> = FastHashMap::default();
     for code in 0..=255 {
         if let Some(gid) = enc.map(code) {
             by_gid.entry(gid.to_u32() as usize).or_default().push(code);
@@ -740,7 +742,7 @@ pub(super) fn assemble<F: CffFlavor>(
     }
     let fds: Vec<_> = old_fds.iter().map(|fd| fd_map[fd]).collect();
     let mut strings = Vec::new();
-    let mut sid_map = BTreeMap::new();
+    let mut sid_map = FastHashMap::default();
     let mut codes = vec![0];
     if !F::CFF2 {
         let cs = source.font.charset().ok_or(Error)?;

@@ -443,7 +443,7 @@ impl CollectVariationIndices for VariationIndex<'_> {
     fn collect_variation_indices(&self, c: &mut CollectVariationIndicesContext) {
         if self.delta_format() == DeltaFormat::VariationIndex {
             let var_idx = variation_index(self);
-            c.varidx_set.insert(var_idx);
+            c.insert(var_idx);
         }
     }
 }
