@@ -152,7 +152,17 @@ fn uni_to_unicode(component: &str, max_values: usize) -> Option<CharIter<'_>> {
         return None;
     }
     let n_values = digits.len() / 4;
-    (n_values <= max_values).then_some(CharIter::Uni(digits, 0, n_values))
+    if n_values > max_values {
+        return None;
+    }
+    // The rule applies only when every group names a Unicode scalar value.
+    // A group in the surrogate range names none, and the component then has
+    // no mapping at all rather than the mapping of the groups before it.
+    for i in 0..n_values {
+        let group = digits.get(i * 4..i * 4 + 4)?;
+        char::from_u32(u32::from_str_radix(group, 16).ok()?)?;
+    }
+    Some(CharIter::Uni(digits, 0, n_values))
 }
 
 fn is_uppercase_hex(b: u8) -> bool {
@@ -378,6 +388,10 @@ mod tests {
             ("uni41", ""),
             ("uni004101", ""),
             ("uniDC00", ""),
+            // A surrogate group leaves the whole name without a mapping, so
+            // the groups before it are not mapped either.
+            ("uni0041D800", ""),
+            ("uni0041DC00_uni0042", "B"),
         ] {
             let result = name_to_chars(input).collect::<String>();
             assert_eq!(result, expected, "{result:?} != {expected:?} for '{input}'")
