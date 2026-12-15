@@ -87,7 +87,7 @@ use read_fonts::{
         post::Post,
         sbix::Sbix,
         stat::Stat,
-        variations::{ItemVariationStore, NO_VARIATION_INDEX},
+        variations::{DeltaSetIndexMap, ItemVariationStore, NO_VARIATION_INDEX},
         vhea::{Vhea, VheaExtended},
         vmtx::{Vmtx, VmtxExtended},
         vorg::Vorg,
@@ -1136,37 +1136,60 @@ impl Plan {
             // mapping from old varidx -> new varidx
             //
             // colr_new_deltaset_idx_varidx_map:
-            // generate new delta set idx-> new var_idx map if DeltsSetIndexMap exists
-            if let Some(Ok(var_store)) = colr.item_variation_store() {
-                let Ok(delta_set_counts) = delta_set_counts(&var_store) else {
-                    self.layout_ops_exceeded.insert(Colr::TAG);
-                    return;
-                };
-                let Ok(var_index_map) = colr.var_index_map().transpose() else {
-                    return;
-                };
-
-                let mut delta_set_indices = IntSet::empty();
-                let mut deltaset_idx_var_idx_map = FastHashMap::default();
-                // when a DeltaSetIndexMap is included, collected variation indices are actually delta set indices,
-                // we need to map them into variation indices
-                if let Some(var_index_map) = &var_index_map {
-                    delta_set_indices.extend(variation_indices.iter());
-                    variation_indices.clear();
-                    // at most one entry per delta set index
-                    deltaset_idx_var_idx_map.reserve(delta_set_indices.len() as usize);
-                    let mut mapped_var_indices =
-                        Vec::with_capacity(delta_set_indices.len() as usize);
-                    for idx in delta_set_indices.iter() {
-                        if let Ok(var_idx) = var_index_map.get(idx) {
-                            let var_idx = ((var_idx.outer as u32) << 16) + var_idx.inner as u32;
-                            mapped_var_indices.push(var_idx);
-                            deltaset_idx_var_idx_map.insert(idx, var_idx);
-                        }
+            // generate new delta set idx-> new var_idx map if DeltaSetIndexMap exists
+            let delta_set_counts = match colr.item_variation_store().transpose() {
+                Ok(Some(var_store)) => match delta_set_counts(&var_store) {
+                    Ok(counts) => counts,
+                    Err(_) => {
+                        self.layout_ops_exceeded.insert(Colr::TAG);
+                        return;
                     }
-                    mapped_var_indices.sort_unstable();
-                    variation_indices.extend(mapped_var_indices);
+                },
+                Ok(None) => Vec::new(),
+                Err(_) => return,
+            };
+            let Ok(var_index_map) = colr.var_index_map().transpose() else {
+                return;
+            };
+            // An empty DeltaSetIndexMap (map_count == 0) maps every index to
+            // itself and is skipped by HarfBuzz's
+            // remap_colrv1_delta_set_index_indices; drop it so var_index_base
+            // uses direct variation-store indices instead of synthesizing a map.
+            // ref: <https://github.com/harfbuzz/harfbuzz/blob/388729d37/src/hb-subset-plan-var.cc#L900-L906>
+            let var_index_map = var_index_map.filter(|m| match m {
+                DeltaSetIndexMap::Format0(m) => m.map_count() != 0,
+                DeltaSetIndexMap::Format1(m) => m.map_count() != 0,
+            });
+            let has_var_data = !delta_set_counts.is_empty();
+            if !has_var_data && var_index_map.is_none() {
+                return;
+            }
+
+            let mut delta_set_indices = IntSet::empty();
+            let mut deltaset_idx_var_idx_map = FastHashMap::default();
+            // when a DeltaSetIndexMap is included, collected variation indices are actually delta set indices,
+            // we need to map them into variation indices
+            if let Some(var_index_map) = &var_index_map {
+                delta_set_indices = std::mem::take(&mut variation_indices);
+                // at most one entry per delta set index
+                let len = delta_set_indices.len() as usize;
+                deltaset_idx_var_idx_map.reserve(len);
+                let mut mapped_var_indices = has_var_data.then(|| Vec::with_capacity(len));
+                for idx in delta_set_indices.iter() {
+                    if let Ok(var_idx) = var_index_map.get(idx) {
+                        let var_idx = ((var_idx.outer as u32) << 16) + var_idx.inner as u32;
+                        if let Some(mapped) = &mut mapped_var_indices {
+                            mapped.push(var_idx);
+                        }
+                        deltaset_idx_var_idx_map.insert(idx, var_idx);
+                    }
                 }
+                if let Some(mut mapped) = mapped_var_indices {
+                    mapped.sort_unstable();
+                    variation_indices.extend(mapped);
+                }
+            }
+            if has_var_data {
                 remap_variation_indices(
                     &delta_set_counts,
                     &variation_indices,
@@ -1177,22 +1200,22 @@ impl Plan {
                     &delta_set_counts,
                     &mut self.colr_varstore_inner_maps,
                 );
+            }
 
-                // if DeltaSetIndexMap exists, we need to use deltaset index instead of var_idx
-                if var_index_map.is_some() {
-                    let (new_deltaset_idx_varidx_map, deltaset_idx_delta_map) =
-                        remap_delta_set_indices(
-                            &delta_set_indices,
-                            &deltaset_idx_var_idx_map,
-                            &self.colr_varidx_delta_map,
-                        );
-                    let _ = std::mem::replace(
-                        &mut self.colr_new_deltaset_idx_varidx_map,
-                        new_deltaset_idx_varidx_map,
-                    );
-                    let _ =
-                        std::mem::replace(&mut self.colr_varidx_delta_map, deltaset_idx_delta_map);
-                }
+            // Sentinel-only maps still need their delta-set indices remapped,
+            // even when there is no variation store.
+            // ref: <https://github.com/harfbuzz/harfbuzz/commit/23293846703e8851855426d07073376da8e1f7d6>
+            if var_index_map.is_some() {
+                let (new_deltaset_idx_varidx_map, deltaset_idx_delta_map) = remap_delta_set_indices(
+                    &delta_set_indices,
+                    &deltaset_idx_var_idx_map,
+                    &self.colr_varidx_delta_map,
+                );
+                let _ = std::mem::replace(
+                    &mut self.colr_new_deltaset_idx_varidx_map,
+                    new_deltaset_idx_varidx_map,
+                );
+                let _ = std::mem::replace(&mut self.colr_varidx_delta_map, deltaset_idx_delta_map);
             }
         } else {
             self.glyphset_colred.union(&self.glyphset_mathed);
