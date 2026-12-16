@@ -2229,4 +2229,258 @@ mod test {
             Err(SubsetError::SubsetTableError(Colr::TAG))
         ));
     }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/23293846703e8851855426d07073376da8e1f7d6>
+    #[test]
+    fn test_subset_colr_sentinel_map_without_variations() {
+        use crate::{subset_font, SubsetFlags};
+        use font_test_data::bebuffer::BeBuffer;
+        use read_fonts::{
+            tables::variations::DeltaSetIndex,
+            types::{Tag, Uint24},
+            TableProvider,
+        };
+
+        let build_font = |map_entries: &[u32], include_empty_store: bool| -> Vec<u8> {
+            let var_index_map_off = 87_u32;
+            let var_index_map_len = 4 + 4 * map_entries.len() as u32;
+            let var_store_off = if include_empty_store {
+                var_index_map_off + var_index_map_len
+            } else {
+                0
+            };
+            let mut colr = BeBuffer::new()
+                // COLRv1 header (34 bytes)
+                .extend([1_u16, 0])
+                .extend([0_u32, 0])
+                .push(0_u16)
+                .extend([34_u32, 0, 0, var_index_map_off, var_store_off])
+                // BaseGlyphList (10 bytes): glyph 1 -> PaintVarRadialGradient at +10
+                .push(1_u32)
+                .push(1_u16)
+                .push(10_u32)
+                // PaintVarRadialGradient (format 7, 20 bytes) with varIndexBase = 2
+                .push(7_u8)
+                .push(Uint24::new(20))
+                .extend([0_i16, 0, 10, 100, 0, 20])
+                .push(2_u32)
+                // VarColorLine (23 bytes): extend=pad, 2 stops with varIndexBase 8 and 10
+                .push(0_u8)
+                .push(2_u16)
+                .extend([0_i16, 0, 0x4000])
+                .push(8_u32)
+                .extend([0x4000_i16, 1, 0x4000])
+                .push(10_u32)
+                // DeltaSetIndexMap (format 0, 4-byte 16/16 entries)
+                .extend([0_u8, 0x3F])
+                .push(map_entries.len() as u16)
+                .extend(map_entries.iter().copied());
+            if include_empty_store {
+                colr = colr.push(1_u16).push(8_u32).push(0_u16).extend([1_u16, 0]);
+            }
+
+            let mut builder = FontBuilder::new();
+            builder.add_raw(Tag::new(b"maxp"), vec![0, 0, 0x50, 0, 0, 2]);
+            builder.add_raw(Colr::TAG, colr.to_vec());
+            builder.build()
+        };
+
+        let sentinel_entries = [NO_VARIATION_INDEX; 12];
+        for include_empty_store in [false, true] {
+            let bytes = build_font(&sentinel_entries, include_empty_store);
+            let font = FontRef::new(&bytes).unwrap();
+            let plan = Plan::new(
+                &IntSet::from([GlyphId::new(1)]),
+                &IntSet::empty(),
+                &font,
+                SubsetFlags::default(),
+                &IntSet::empty(),
+                &IntSet::all(),
+                &IntSet::all(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+            );
+            let out_bytes = subset_font(&font, &plan).unwrap();
+            let out_font = FontRef::new(&out_bytes).unwrap();
+            let out_colr = out_font.colr().unwrap();
+            assert!(out_colr.item_variation_store().is_none());
+            let map = out_colr.var_index_map().unwrap().unwrap();
+            let DeltaSetIndexMap::Format0(map_fmt0) = &map else {
+                panic!("expected Format0 DeltaSetIndexMap");
+            };
+            assert_eq!(map_fmt0.map_count(), 1);
+            for i in 0..10 {
+                assert_eq!(map.get(i).unwrap(), DeltaSetIndex::NO_VARIATION_INDEX);
+            }
+            let bgl = out_colr.base_glyph_list().unwrap().unwrap();
+            assert_eq!(bgl.num_base_glyph_paint_records(), 1);
+            let paint = bgl.base_glyph_paint_records()[0]
+                .paint(bgl.offset_data())
+                .unwrap();
+            let Paint::VarRadialGradient(grad) = paint else {
+                panic!("expected PaintVarRadialGradient");
+            };
+            // Indices 2..12 were compacted to 0..10.
+            assert_eq!(grad.var_index_base(), 0);
+            let line = grad.color_line().unwrap();
+            let stops = line.color_stops();
+            assert_eq!(stops.len(), 2);
+            assert_eq!(stops[0].var_index_base(), 6);
+            assert_eq!(stops[1].var_index_base(), 8);
+        }
+
+        // Non-sentinel or mixed sentinel/non-sentinel entries with a NULL
+        // ItemVariationStore cannot be remapped and still fail COLR subsetting.
+        let mut mixed_entries = [NO_VARIATION_INDEX; 12];
+        mixed_entries[10] = 0;
+        for entries in [[0; 12], mixed_entries] {
+            let bad_bytes = build_font(&entries, false);
+            let font = FontRef::new(&bad_bytes).unwrap();
+            let plan = Plan::new(
+                &IntSet::from([GlyphId::new(1)]),
+                &IntSet::empty(),
+                &font,
+                SubsetFlags::default(),
+                &IntSet::empty(),
+                &IntSet::all(),
+                &IntSet::all(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+            );
+            assert!(matches!(
+                subset_font(&font, &plan),
+                Err(SubsetError::SubsetTableError(Colr::TAG))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_subset_colr_empty_var_index_map() {
+        use crate::{subset_font, SubsetFlags};
+        use font_test_data::bebuffer::BeBuffer;
+        use read_fonts::{
+            types::{Tag, Uint24},
+            TableProvider,
+        };
+
+        // 1. NULL store + empty DeltaSetIndexMap (map_count == 0) with a
+        // PaintVarRadialGradient whose range spans 0xFFFFFFFA..=0xFFFFFFFF:
+        // must not synthesize a stray colr_new_deltaset_idx_varidx_map entry
+        // and must fail COLR subsetting.
+        let colr_null_store = BeBuffer::new()
+            .extend([1_u16, 0])
+            .extend([0_u32, 0])
+            .push(0_u16)
+            .extend([34_u32, 0, 0, 77, 0])
+            // BaseGlyphList (10 bytes)
+            .push(1_u32)
+            .push(1_u16)
+            .push(10_u32)
+            // PaintVarRadialGradient (20 bytes) with varIndexBase = 0xFFFFFFFA (6 vars -> ..=0xFFFFFFFF)
+            .push(7_u8)
+            .push(Uint24::new(20))
+            .extend([0_i16; 6])
+            .push(0xFFFF_FFFA_u32)
+            // VarColorLine (13 bytes): 1 stop with NO_VARIATION_INDEX
+            .push(0_u8)
+            .push(1_u16)
+            .extend([0_i16, 0, 0x4000])
+            .push(NO_VARIATION_INDEX)
+            // Empty DeltaSetIndexMap (format 0, map_count = 0) at offset 77
+            .extend([0_u8, 0])
+            .push(0_u16)
+            .to_vec();
+
+        let mut builder = FontBuilder::new();
+        builder.add_raw(Tag::new(b"maxp"), vec![0, 0, 0x50, 0, 0, 2]);
+        builder.add_raw(Colr::TAG, colr_null_store);
+        let bytes = builder.build();
+        let font = FontRef::new(&bytes).unwrap();
+        let plan = Plan::new(
+            &IntSet::from([GlyphId::new(1)]),
+            &IntSet::empty(),
+            &font,
+            SubsetFlags::default(),
+            &IntSet::empty(),
+            &IntSet::all(),
+            &IntSet::all(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+        );
+        assert!(plan.colr_new_deltaset_idx_varidx_map.is_empty());
+        assert!(plan.colr_varidx_delta_map.is_empty());
+        assert!(matches!(
+            subset_font(&font, &plan),
+            Err(SubsetError::SubsetTableError(Colr::TAG))
+        ));
+
+        // 2. Non-empty store + empty DeltaSetIndexMap (map_count == 0) with
+        // PaintVarSolid at varIndexBase = 0x0001_0000 (outer 1, inner 0):
+        // must drop var_index_map and remap varIndexBase directly to 0.
+        let colr_with_store = BeBuffer::new()
+            .extend([1_u16, 0])
+            .extend([0_u32, 0])
+            .push(0_u16)
+            .extend([34_u32, 0, 0, 53, 57])
+            // BaseGlyphList (10 bytes, 34..44)
+            .push(1_u32)
+            .push(1_u16)
+            .push(10_u32)
+            // PaintVarSolid (format 3, 9 bytes, 44..53): palette 0, alpha 1.0, varIndexBase (1, 0)
+            .push(3_u8)
+            .push(0_u16)
+            .push(0x4000_i16)
+            .push(0x0001_0000_u32)
+            // Empty DeltaSetIndexMap (format 0, map_count = 0, 4 bytes, 53..57)
+            .extend([0_u8, 0])
+            .push(0_u16)
+            // ItemVariationStore at offset 57: 1 region, 2 subtables of 1 row each
+            .push(1_u16)
+            .push(16_u32)
+            .push(2_u16)
+            .extend([26_u32, 35])
+            // VariationRegionList (10 bytes, store+16)
+            .extend([1_u16, 1])
+            .extend([0_i16, 0x4000, 0x4000])
+            // ItemVariationData[0] (9 bytes, store+26): delta 10
+            .extend([1_u16, 0, 1, 0])
+            .push(10_u8)
+            // ItemVariationData[1] (9 bytes, store+35): delta 20
+            .extend([1_u16, 0, 1, 0])
+            .push(20_u8)
+            .to_vec();
+
+        let mut builder = FontBuilder::new();
+        builder.add_raw(Tag::new(b"maxp"), vec![0, 0, 0x50, 0, 0, 2]);
+        builder.add_raw(Colr::TAG, colr_with_store);
+        let bytes = builder.build();
+        let font = FontRef::new(&bytes).unwrap();
+        let plan = Plan::new(
+            &IntSet::from([GlyphId::new(1)]),
+            &IntSet::empty(),
+            &font,
+            SubsetFlags::default(),
+            &IntSet::empty(),
+            &IntSet::all(),
+            &IntSet::all(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+        );
+        assert!(plan.colr_new_deltaset_idx_varidx_map.is_empty());
+        let out_bytes = subset_font(&font, &plan).unwrap();
+        let out_colr = FontRef::new(&out_bytes).unwrap().colr().unwrap();
+        assert!(out_colr.var_index_map().is_none());
+        let bgl = out_colr.base_glyph_list().unwrap().unwrap();
+        let paint = bgl.base_glyph_paint_records()[0]
+            .paint(bgl.offset_data())
+            .unwrap();
+        let Paint::VarSolid(solid) = paint else {
+            panic!("expected PaintVarSolid");
+        };
+        assert_eq!(solid.var_index_base(), 0);
+        let store = out_colr.item_variation_store().unwrap().unwrap();
+        assert_eq!(store.item_variation_data_count(), 1);
+        let var_data = store.item_variation_data().get(0).unwrap().unwrap();
+        assert_eq!(var_data.delta_set(0).collect::<Vec<_>>(), [20]);
+    }
 }
