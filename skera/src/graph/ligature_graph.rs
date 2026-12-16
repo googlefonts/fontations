@@ -226,16 +226,18 @@ fn clone_range(
             {
                 // This liga set partially overlaps [start, end). We'll need to create
                 // a new liga set sub table and move the intersecting ligas to it.
+                // ref: <https://github.com/harfbuzz/harfbuzz/commit/d8347f079ef2739620a533a2c91bc489f0f89b28>
                 let num_moved_liga = if end_lig_set_idx == start_lig_set_idx {
-                    end_lig_idx - start_lig_idx
+                    end_lig_idx.checked_sub(start_lig_idx)
                 } else {
                     let num_remaining_ligas = graph
                         .vertex(ligset_graph_index)
                         .ok_or(RepackError::GraphErrorInvalidObjIndex)?
                         .real_links
                         .len() as u32;
-                    num_remaining_ligas - start_lig_idx
-                };
+                    num_remaining_ligas.checked_sub(start_lig_idx)
+                }
+                .ok_or(RepackError::ErrorSplitSubtable)?;
 
                 let new_ligset_table_idx = create_new_ligature_set(graph, num_moved_liga as u16)?;
                 // duplicate shared liga_set before mutation
@@ -827,5 +829,53 @@ mod tests {
             }
         }
         assert_eq!(total_ligas, 6 + NUM_SMALL as u32);
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/d8347f079ef2739620a533a2c91bc489f0f89b28>
+    #[test]
+    fn split_ligature_subst_rejects_inverted_range_with_null_offsets() {
+        let mut s = Serializer::new(100_000).unwrap();
+        s.start_serialize().unwrap();
+
+        s.push().unwrap();
+        CoverageTable::serialize(&mut s, &[GlyphId::new(1), GlyphId::new(2)]).unwrap();
+        let coverage = s.pop_pack(false).unwrap();
+
+        let liga_bytes = vec![b'a'; 35_000];
+        let large_liga = add_object(&mut s, &liga_bytes, liga_bytes.len(), false);
+        let small = add_object(&mut s, b"small!", 6, false);
+
+        // 4 offset slots: [large_liga, null, null, large_liga] -> only 2 real links,
+        // while compute_split_points splits at slot index 3 (> 2).
+        s.push().unwrap();
+        s.embed(4_u16).unwrap();
+        add_offset(&mut s, large_liga);
+        s.embed(0_u16).unwrap();
+        s.embed(0_u16).unwrap();
+        add_offset(&mut s, large_liga);
+        let set_with_nulls = s.pop_pack(false).unwrap();
+
+        s.push().unwrap();
+        s.embed(1_u16).unwrap();
+        add_offset(&mut s, small);
+        let trailing_set = s.pop_pack(false).unwrap();
+
+        s.push().unwrap();
+        s.embed(1_u16).unwrap();
+        add_offset(&mut s, coverage);
+        s.embed(2_u16).unwrap();
+        add_offset(&mut s, set_with_nulls);
+        add_offset(&mut s, trailing_set);
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+        assert!(!s.in_error());
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        graph.update_parents().unwrap();
+        let root = graph.root_idx();
+        assert!(matches!(
+            split_ligature_subst(&mut graph, root),
+            Err(RepackError::ErrorSplitSubtable)
+        ));
     }
 }
