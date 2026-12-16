@@ -354,10 +354,10 @@ fn trim_composite_glyph<'a>(g: &CompositeGlyph<'a>, plan: &Plan) -> Option<&'a [
             we_have_instructions = true;
         }
 
-        let (old_gid, gid_len) = component_gid(glyph_bytes.get(i + 2..)?, flags)?;
-        if !plan.glyph_map.contains_key(&old_gid) {
-            return None;
-        }
+        // Leave unmapped component GIDs for serialize_composite_glyph to reject
+        // rather than turning the composite into an empty glyph.
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/491068d61dda1afbba60f7878a5c79b9897fb5da>
+        let (_, gid_len) = component_gid(glyph_bytes.get(i + 2..)?, flags)?;
 
         i += 2 + gid_len;
 
@@ -911,5 +911,127 @@ mod test {
                 0x00, 0x00, 0x00, 0x00,
             ]
         );
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/491068d61dda1afbba60f7878a5c79b9897fb5da>
+    #[test]
+    fn test_subset_glyf_rejects_unmapped_composite_component() {
+        use crate::{subset_font, IntSet};
+        use font_test_data::bebuffer::BeBuffer;
+
+        // Direct check: omitting a component from glyph_map fails serialization
+        // instead of turning the composite glyph into an empty glyph.
+        let fixture = FontRef::new(font_test_data::GLYF_COMPONENTS).unwrap();
+        let glyph = fixture
+            .loca(None)
+            .unwrap()
+            .get(GlyphId::from(4_u16), &fixture.glyf().unwrap())
+            .and_then(|g| g.into_glyph())
+            .unwrap();
+        let plan = Plan::default();
+        let subset_glyph = SubsetGlyph::new(&glyph, &plan);
+        assert!(subset_glyph.len() > 0);
+        let mut s = Serializer::new(1024).unwrap();
+        assert!(matches!(
+            subset_glyph.serialize(&mut s, &plan),
+            Err(SubsetTableError(tag)) if tag == Glyf::TAG
+        ));
+
+        // End-to-end checks: hitting either the nesting limit (deep chain) or
+        // the composite operation limit (wide fan-out whose last child is a
+        // depth-2 composite) retains a composite with an unmapped component and
+        // fails glyf.
+        let mut head = fixture.head().unwrap().offset_data().as_bytes().to_vec();
+        head[50..52].copy_from_slice(&1_i16.to_be_bytes()); // long loca
+        let push_composite = |glyf: &mut Vec<u8>, components: &[u16]| {
+            glyf.extend_from_slice(&(-1_i16).to_be_bytes());
+            glyf.extend_from_slice(&[0_u8; 8]);
+            for (idx, &comp) in components.iter().enumerate() {
+                let mut flags = CompositeGlyphFlags::ARGS_ARE_XY_VALUES;
+                if idx + 1 < components.len() {
+                    flags |= CompositeGlyphFlags::MORE_COMPONENTS;
+                }
+                glyf.extend_from_slice(&flags.bits().to_be_bytes());
+                glyf.extend_from_slice(&comp.to_be_bytes());
+                glyf.extend_from_slice(&[0_u8; 2]);
+            }
+        };
+        let subset_single = |num_glyphs: u16, glyf: Vec<u8>, loca: Vec<u8>, root: u16| {
+            let maxp = BeBuffer::new().push(0x5000_u32).push(num_glyphs).to_vec();
+            let mut builder = FontBuilder::new();
+            builder.add_raw(Tag::new(b"maxp"), maxp);
+            builder.add_raw(Head::TAG, head.clone());
+            builder.add_raw(Glyf::TAG, glyf);
+            builder.add_raw(Loca::TAG, loca);
+            let bytes = builder.build();
+            let font = FontRef::new(&bytes).unwrap();
+
+            let mut gids = IntSet::empty();
+            gids.insert(GlyphId::from(root));
+            let plan = Plan::new(
+                &gids,
+                &IntSet::empty(),
+                &font,
+                SubsetFlags::SUBSET_FLAGS_DEFAULT,
+                &IntSet::empty(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+                &IntSet::empty(),
+            );
+            subset_font(&font, &plan)
+        };
+
+        // Nesting limit (MAX_NESTING_LEVEL = 64; with .notdef + root the op budget is 128).
+        for chain in [8_u16, 80] {
+            let num_glyphs = chain + 1;
+            let mut glyf = Vec::new();
+            let mut loca = Vec::with_capacity((num_glyphs as usize + 1) * 4);
+            for gid in 0..num_glyphs {
+                loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
+                if gid > 0 {
+                    push_composite(&mut glyf, &[gid - 1]);
+                }
+            }
+            loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
+            let ret = subset_single(num_glyphs, glyf, loca, chain);
+            if chain == 8 {
+                assert!(ret.is_ok(), "chain={chain}: {ret:?}");
+            } else {
+                assert!(
+                    matches!(ret, Err(SubsetTableError(tag)) if tag == Glyf::TAG),
+                    "chain={chain}: {ret:?}"
+                );
+            }
+        }
+
+        // Operation limit (2 * 64 = 128 ops): root (gid 1) references `fanout`
+        // depth-1 children, and the last child references an extra leaf (depth 2).
+        for fanout in [8_u16, 130] {
+            let last_child = fanout + 1;
+            let leaf = last_child + 1;
+            let num_glyphs = leaf + 1;
+            let children: Vec<u16> = (2..=last_child).collect();
+            let mut glyf = Vec::new();
+            let mut loca = Vec::with_capacity((num_glyphs as usize + 1) * 4);
+            for gid in 0..num_glyphs {
+                loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
+                if gid == 1 {
+                    push_composite(&mut glyf, &children);
+                } else if gid == last_child {
+                    push_composite(&mut glyf, &[leaf]);
+                }
+            }
+            loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
+            let ret = subset_single(num_glyphs, glyf, loca, 1);
+            if fanout == 8 {
+                assert!(ret.is_ok(), "fanout={fanout}: {ret:?}");
+            } else {
+                assert!(
+                    matches!(ret, Err(SubsetTableError(tag)) if tag == Glyf::TAG),
+                    "fanout={fanout}: {ret:?}"
+                );
+            }
+        }
     }
 }
