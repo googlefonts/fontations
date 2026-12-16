@@ -110,6 +110,13 @@ pub(crate) fn split_ligature_subst(
 
     let mut all_lig_idxes = IntSet::empty();
     for &(new_lig_subst_idx, new_coverage_idx) in &new_subtables {
+        // distribute_children appends moved whole LigatureSets after any
+        // trailing partial boundary LigatureSet added during clone_range,
+        // leaving real_links out of position order.
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/e821b15f77ce9e453a09b41e4e6252ac8b5f4cda>
+        graph.vertices[new_lig_subst_idx as usize]
+            .real_links
+            .sort_if_needed();
         all_lig_idxes.clear();
         find_all_child_idxes(graph, new_lig_subst_idx, 2, &mut all_lig_idxes)?;
         all_lig_idxes.remove(new_lig_subst_idx);
@@ -753,5 +760,72 @@ mod tests {
                 new_subtables.len()
             );
         }
+    }
+
+    // When a cloned range contains whole LigatureSets followed by a partially
+    // split trailing LigatureSet, distribute_children appends the moved whole
+    // sets after the trailing partial set's link. Each subtable's real_links
+    // must end up sorted by position for deterministic tie breaking.
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/e821b15f77ce9e453a09b41e4e6252ac8b5f4cda>
+    #[test]
+    fn split_ligature_subst_keeps_real_links_sorted() {
+        const NUM_SMALL: usize = 5;
+        let mut s = Serializer::new(100_000).unwrap();
+        s.start_serialize().unwrap();
+
+        s.push().unwrap();
+        let glyphs: Vec<_> = (0..(NUM_SMALL + 2) as u32).map(GlyphId::new).collect();
+        CoverageTable::serialize(&mut s, &glyphs).unwrap();
+        let coverage = s.pop_pack(false).unwrap();
+
+        let large_bytes = vec![b'a'; 30_000];
+        let large_liga = add_object(&mut s, &large_bytes, large_bytes.len(), false);
+        s.push().unwrap();
+        s.embed(3_u16).unwrap();
+        for _ in 0..3 {
+            add_offset(&mut s, large_liga);
+        }
+        let large_set = s.pop_pack(false).unwrap();
+
+        let small_liga = add_object(&mut s, b"small!", 6, false);
+        s.push().unwrap();
+        s.embed(1_u16).unwrap();
+        add_offset(&mut s, small_liga);
+        let small_set = s.pop_pack(false).unwrap();
+
+        s.push().unwrap();
+        s.embed(1_u16).unwrap();
+        add_offset(&mut s, coverage);
+        s.embed((NUM_SMALL + 2) as u16).unwrap();
+        add_offset(&mut s, large_set);
+        for _ in 0..NUM_SMALL {
+            add_offset(&mut s, small_set);
+        }
+        add_offset(&mut s, large_set);
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+        assert!(!s.in_error());
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        graph.update_parents().unwrap();
+        let root = graph.root_idx();
+        let new_subtables = split_ligature_subst(&mut graph, root).unwrap();
+        assert_eq!(new_subtables.len(), 2);
+
+        let mut total_ligas = 0_u32;
+        for idx in std::iter::once(root).chain(new_subtables) {
+            let v = &graph.vertices[idx as usize];
+            assert!(matches!(v.real_links, crate::graph::RealLinks::Sorted(_)));
+            let positions: Vec<_> = v.real_links.iter().map(|l| l.position()).collect();
+            assert!(positions.windows(2).all(|w| w[0] < w[1]), "{positions:?}");
+            for l in &v.real_links {
+                if l.position() >= 6 {
+                    total_ligas += u32::from(
+                        u16::read(&graph.vertex_data(l.obj_idx()).unwrap()[..2]).unwrap(),
+                    );
+                }
+            }
+        }
+        assert_eq!(total_ligas, 6 + NUM_SMALL as u32);
     }
 }
