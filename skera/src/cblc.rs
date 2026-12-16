@@ -48,16 +48,19 @@ impl CblcSubsetContext {
     }
 }
 
+// ref: <https://github.com/harfbuzz/harfbuzz/commit/0ea5cd5ef80639b0dc2fa4f85440d224ce4b46cf>
 /// Returns the (new gid, old gid) pairs of `retained_glyphs`, the retained glyphs of an index
-/// subtable, sorted by new gid like plan.new_to_old_gid_list. This costs what the subtable covers,
-/// rather than a scan of all the retained glyphs.
+/// subtable, sorted by new gid like plan.new_to_old_gid_list. Pairs whose new gid exceeds
+/// `u16::MAX` are dropped because CBLC strikes and index subtable records store 16-bit glyph ids.
+/// This costs what the subtable covers, rather than a scan of all the retained glyphs.
 fn new_to_old_gids(plan: &Plan, retained_glyphs: &IntSet<GlyphId>) -> Vec<(GlyphId, GlyphId)> {
-    // every retained glyph is in the glyph map, and the filter hides that from collect()
     let mut gids = Vec::with_capacity(retained_glyphs.len() as usize);
     gids.extend(retained_glyphs.iter().filter_map(|old_gid| {
         plan.glyph_map
             .get(&old_gid)
-            .map(|new_gid| (*new_gid, old_gid))
+            .copied()
+            .filter(|new_gid| new_gid.to_u32() <= u32::from(u16::MAX))
+            .map(|new_gid| (new_gid, old_gid))
     }));
     // only a glyph map that reorders glyphs makes this differ from old gid order
     gids.sort_unstable();
@@ -424,22 +427,14 @@ impl<'a> SubsetTable<'a> for IndexSubtable1<'a> {
         if src_offsets.len() < src_gid_max.to_u32() as usize - src_gid_min + 2 {
             return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
         }
-        // find the last glyph that has image_data
-        let mut end_glyph = None;
-        for gid in retained_glyphs.iter().rev() {
-            let idx = gid.to_u32() as usize - src_gid_min;
-            let offset_start = src_offsets[idx].get();
-            let offset_end = src_offsets[idx + 1].get();
-
-            if offset_end > offset_start {
-                end_glyph = Some(gid);
-                break;
-            }
-        }
-
-        if end_glyph.is_none() {
+        // find the last representable output glyph that has image_data
+        let gids = new_to_old_gids(plan, &retained_glyphs);
+        let Some(&(end_glyph, _)) = gids.iter().rev().find(|&&(_, old_gid)| {
+            let idx = old_gid.to_u32() as usize - src_gid_min;
+            src_offsets[idx + 1].get() > src_offsets[idx].get()
+        }) else {
             return Err(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY);
-        }
+        };
 
         let init_len = s.length();
         s.embed(self.index_format())?;
@@ -453,7 +448,7 @@ impl<'a> SubsetTable<'a> for IndexSubtable1<'a> {
         let mut cur_offset = 0_u32;
         let mut last = 0;
 
-        for (new_gid, old_gid) in new_to_old_gids(plan, &retained_glyphs).iter() {
+        for (new_gid, old_gid) in &gids {
             let idx = old_gid.to_u32() as usize - src_gid_min;
             let offset_start = src_offsets[idx].get();
             let offset_end = src_offsets[idx + 1].get();
@@ -504,15 +499,14 @@ impl<'a> SubsetTable<'a> for IndexSubtable1<'a> {
             // Skip over gid
             last += 1;
 
-            if *old_gid == end_glyph.unwrap() {
-                end_glyph = Some(*new_gid);
+            if *new_gid == end_glyph {
                 s.embed(cur_offset)?;
                 break;
             }
         }
 
         let len = s.length() - init_len;
-        Ok((start_glyph.unwrap(), end_glyph.unwrap(), len))
+        Ok((start_glyph.unwrap(), end_glyph, len))
     }
 }
 
@@ -550,22 +544,14 @@ impl<'a> SubsetTable<'a> for IndexSubtable3<'a> {
         if src_offsets.len() < src_gid_max.to_u32() as usize - src_gid_min + 2 {
             return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
         }
-        // find the last glyph that has image_data
-        let mut end_glyph = None;
-        for gid in retained_glyphs.iter().rev() {
-            let idx = gid.to_u32() as usize - src_gid_min;
-            let offset_start = src_offsets[idx].get();
-            let offset_end = src_offsets[idx + 1].get();
-
-            if offset_end > offset_start {
-                end_glyph = Some(gid);
-                break;
-            }
-        }
-
-        if end_glyph.is_none() {
+        // find the last representable output glyph that has image_data
+        let gids = new_to_old_gids(plan, &retained_glyphs);
+        let Some(&(end_glyph, _)) = gids.iter().rev().find(|&&(_, old_gid)| {
+            let idx = old_gid.to_u32() as usize - src_gid_min;
+            src_offsets[idx + 1].get() > src_offsets[idx].get()
+        }) else {
             return Err(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY);
-        }
+        };
 
         let init_len = s.length();
         s.embed(self.index_format())?;
@@ -580,7 +566,7 @@ impl<'a> SubsetTable<'a> for IndexSubtable3<'a> {
         let mut num_offsets: u32 = 0;
         let mut last = 0;
 
-        for (new_gid, old_gid) in new_to_old_gids(plan, &retained_glyphs).iter() {
+        for (new_gid, old_gid) in &gids {
             let idx = old_gid.to_u32() as usize - src_gid_min;
             let offset_start = src_offsets[idx].get();
             let offset_end = src_offsets[idx + 1].get();
@@ -633,8 +619,7 @@ impl<'a> SubsetTable<'a> for IndexSubtable3<'a> {
             // Skip over gid
             last += 1;
 
-            if *old_gid == end_glyph.unwrap() {
-                end_glyph = Some(*new_gid);
+            if *new_gid == end_glyph {
                 s.embed(cur_offset)?;
                 num_offsets += 1;
                 break;
@@ -646,7 +631,7 @@ impl<'a> SubsetTable<'a> for IndexSubtable3<'a> {
         }
 
         let len = s.length() - init_len;
-        Ok((start_glyph.unwrap(), end_glyph.unwrap(), len))
+        Ok((start_glyph.unwrap(), end_glyph, len))
     }
 }
 
@@ -1303,5 +1288,101 @@ mod test {
 
         // every strike is dropped
         assert_eq!(s.copy_bytes(), [0x00, 0x03, 0x00, 0x00, 0, 0, 0, 0]);
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/0ea5cd5ef80639b0dc2fa4f85440d224ce4b46cf>
+    #[test]
+    fn drops_glyphs_mapped_past_u16_max() {
+        use read_fonts::{FontData, FontRead};
+        fn subset_with_map(font_data: &[u8], mapping: &[(u32, u32)]) -> (Vec<u8>, Vec<u8>) {
+            let font = FontRef::new(font_data).unwrap();
+            let mut plan = Plan::default();
+            for &(old_gid, new_gid) in mapping {
+                let old_gid = GlyphId::new(old_gid);
+                let new_gid = GlyphId::new(new_gid);
+                plan.glyphset.insert(old_gid);
+                plan.glyph_map.insert(old_gid, new_gid);
+                plan.new_to_old_gid_list.push((new_gid, old_gid));
+            }
+            plan.new_to_old_gid_list.sort_unstable();
+            plan.num_output_glyphs = plan
+                .new_to_old_gid_list
+                .last()
+                .map_or(0, |&(gid, _)| gid.to_u32() as usize + 1);
+
+            let mut builder = FontBuilder::new();
+            let mut s = Serializer::new(1024).unwrap();
+            s.start_serialize().unwrap();
+            font.cblc()
+                .unwrap()
+                .subset(&plan, &font, &mut s, &mut builder)
+                .unwrap();
+            s.end_serialize();
+            assert!(!s.in_error());
+            let cblc = s.copy_bytes();
+            let built = builder.build();
+            let cbdt = FontRef::new(&built)
+                .unwrap()
+                .data_for_tag(Cbdt::TAG)
+                .unwrap()
+                .as_bytes()
+                .to_vec();
+            (cblc, cbdt)
+        }
+
+        for index_format in [1_u16, 3] {
+            // gid 0 is empty; gids 1..=5 have distinct 1-byte images 0x11..=0x55.
+            let base = single_subtable_font(index_format, &[0, 0, 1, 2, 3, 4, 5], 5);
+            let base_font = FontRef::new(&base).unwrap();
+            let mut fb = FontBuilder::new();
+            fb.add_raw(
+                Cblc::TAG,
+                base_font.data_for_tag(Cblc::TAG).unwrap().as_bytes(),
+            );
+            fb.add_raw(
+                Cbdt::TAG,
+                [0x00, 0x03, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55].as_slice(),
+            );
+            let font_data = fb.build();
+
+            // Only 65534 and 65535 fit in CBLC's 16-bit glyph ids; 65536..=65538 are dropped.
+            let (cblc_bytes, cbdt_bytes) = subset_with_map(
+                &font_data,
+                &[(1, 65534), (2, 65535), (3, 65536), (4, 65537), (5, 65538)],
+            );
+            let cblc = Cblc::read(FontData::new(&cblc_bytes)).unwrap();
+            assert_eq!(cblc.bitmap_sizes().len(), 1);
+            let size = &cblc.bitmap_sizes()[0];
+            assert_eq!(size.start_glyph_index().to_u32(), 65534);
+            assert_eq!(size.end_glyph_index().to_u32(), 65535);
+            let list = size.index_subtable_list(cblc.offset_data()).unwrap();
+            let [record] = list.index_subtable_records() else {
+                panic!("expected one index subtable record");
+            };
+            assert_eq!(record.first_glyph_index().to_u32(), 65534);
+            assert_eq!(record.last_glyph_index().to_u32(), 65535);
+            assert_eq!(cbdt_bytes, [0x00, 0x03, 0x00, 0x00, 0x11, 0x22]);
+            let expected_cblc_len = if index_format == 1 {
+                8 + 48 + 8 + 8 + 4 * 3
+            } else {
+                8 + 48 + 8 + 8 + 2 * 3 + 2
+            };
+            assert_eq!(cblc_bytes.len(), expected_cblc_len);
+
+            // Reordered mappings keep both images in output-gid order and still drop > u16::MAX.
+            let (cblc_bytes, cbdt_bytes) =
+                subset_with_map(&font_data, &[(1, 65535), (2, 65534), (3, 65536)]);
+            let cblc = Cblc::read(FontData::new(&cblc_bytes)).unwrap();
+            let size = &cblc.bitmap_sizes()[0];
+            assert_eq!(size.start_glyph_index().to_u32(), 65534);
+            assert_eq!(size.end_glyph_index().to_u32(), 65535);
+            assert_eq!(cbdt_bytes, [0x00, 0x03, 0x00, 0x00, 0x22, 0x11]);
+
+            // If every retained glyph maps past u16::MAX, the strike is dropped cleanly.
+            let (cblc_bytes, cbdt_bytes) =
+                subset_with_map(&font_data, &[(1, 65536), (2, 65537), (3, 65538)]);
+            assert_eq!(cblc_bytes, [0x00, 0x03, 0x00, 0x00, 0, 0, 0, 0]);
+            assert_eq!(cbdt_bytes, [0x00, 0x03, 0x00, 0x00]);
+        }
     }
 }
