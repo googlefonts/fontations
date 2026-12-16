@@ -512,13 +512,15 @@ impl Vertex {
         let distance = if self.has_max_priority() {
             0
         } else {
+            // Use the full 45-bit non-negative range left above the 18-bit order field.
+            // ref: <https://github.com/harfbuzz/harfbuzz/commit/4cf1474dfa5ca73c985cb246d95d8214dac4e978>
             match self.priority {
                 0 => prev_dist,
                 1 => prev_dist - table_size / 2,
                 2 => prev_dist - table_size,
                 _ => 0,
             }
-            .clamp(0, 0x7FFFFFFFFFF_i64)
+            .clamp(0, i64::MAX >> 18)
         };
 
         (distance << 18) | (0x003FFFF & order as i64)
@@ -3496,5 +3498,32 @@ pub(crate) mod test {
         );
         assert_eq!(visited.len(), 3);
         assert!(!visited.contains(cov2));
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/4cf1474dfa5ca73c985cb246d95d8214dac4e978>
+    #[test]
+    fn test_modified_distance_uses_full_45_bit_range() {
+        let old_max = 0x7FF_FFFF_FFFF_u64;
+        let max_dist = (i64::MAX >> 18) as u64;
+        let order = 0x3FFFF_u32;
+
+        let make = |distance: u64| Vertex {
+            distance,
+            ..Default::default()
+        };
+
+        // Distances above the old 43-bit clamp stay distinct up to 2^45 - 1,
+        // covering 32-bit link weights across all MAX_SPACES spaces.
+        assert!(make(old_max).modified_distance(order) < make(old_max + 1).modified_distance(0));
+        let space_a = (1_u64 << 32) * (MAX_SPACES as u64 - 1);
+        let space_b = (1_u64 << 32) * (MAX_SPACES as u64);
+        assert!(make(space_a).modified_distance(order) < make(space_b).modified_distance(0));
+        assert!(make(max_dist - 1).modified_distance(order) < make(max_dist).modified_distance(0));
+
+        // Values at and above the 45-bit limit clamp to i64::MAX without
+        // overflowing into the sign bit.
+        assert_eq!(make(max_dist).modified_distance(order), i64::MAX);
+        assert_eq!(make(max_dist + 1).modified_distance(order), i64::MAX);
+        assert_eq!(make(i64::MAX as u64).modified_distance(order), i64::MAX);
     }
 }
