@@ -652,6 +652,8 @@ impl Serializer {
             if !obj.real_links.is_empty() || !obj.virtual_links.is_empty() {
                 self.set_err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER);
             }
+            // ref: <https://github.com/harfbuzz/harfbuzz/commit/194164c301a904930e02d5fef8cb2b385ca51856>
+            self.object_pool.release(pool_idx);
             return None;
         }
 
@@ -2025,5 +2027,56 @@ mod test {
         let obj = s.object_pool.get_obj(2).unwrap();
         assert_eq!(obj.real_links.capacity(), 0);
         assert_eq!(obj.virtual_links.capacity(), 0);
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/194164c301a904930e02d5fef8cb2b385ca51856>
+    #[test]
+    fn test_pop_pack_releases_empty_object() {
+        let mut s = Serializer::new(32).unwrap();
+        assert_eq!(s.start_serialize(), Ok(()));
+
+        for share in [false, true] {
+            assert_eq!(s.push(), Ok(()));
+            let pool_idx = s.current.unwrap();
+            assert_eq!(s.pop_pack(share), None);
+
+            assert_eq!(s.push(), Ok(()));
+            assert_eq!(s.current, Some(pool_idx));
+            assert_eq!(s.pop_pack(share), None);
+        }
+
+        // Repeated empty push/pop_pack cycles reuse one slot instead of growing
+        // the pool past its initial chunk.
+        let initial_chunks = s.object_pool.chunks.len();
+        for _ in 0..ObjectPool::ALLOC_CHUNKS_LEN * 2 {
+            assert_eq!(s.push(), Ok(()));
+            assert_eq!(s.pop_pack(false), None);
+        }
+        assert_eq!(s.object_pool.chunks.len(), initial_chunks);
+
+        s.end_serialize();
+        assert!(!s.in_error());
+
+        // An empty object carrying a link still flags SERIALIZE_ERROR_OTHER and
+        // releases (and clears) its pool slot.
+        let mut s = Serializer::new(32).unwrap();
+        assert_eq!(s.push(), Ok(()));
+        assert_eq!(s.embed(1_u16), Ok(0));
+        assert_eq!(s.pop_pack(false), Some(0));
+
+        assert_eq!(s.push(), Ok(()));
+        let pool_idx = s.current.unwrap();
+        assert_eq!(s.add_virtual_link(0), Ok(()));
+        assert_eq!(s.pop_pack(false), None);
+        assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_OTHER);
+        assert_eq!(s.object_pool.next, Some(pool_idx));
+        assert_eq!(
+            s.object_pool
+                .get_obj(pool_idx)
+                .unwrap()
+                .virtual_links
+                .capacity(),
+            0
+        );
     }
 }
