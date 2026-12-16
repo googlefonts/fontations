@@ -46,16 +46,16 @@ use crate::url_templates::UrlTemplateError;
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct PatchMap {
-    tables: [Option<IftTable>; 2],
+    pub(crate) tables: [Option<IftTable>; 2],
 }
 
 /// # TODO
 ///
 /// Optionally store indexes or other data to accelerate intersection.
 #[derive(Clone, Debug)]
-struct IftTable {
+pub(crate) struct IftTable {
     tag: IftTableTag,
-    entries: Vec<Entry>,
+    pub(crate) entries: Vec<Entry>,
 }
 
 impl PatchMap {
@@ -1352,7 +1352,7 @@ impl SubsetDefinition {
 
 /// How an entry's `child_indices` are combined during intersection checking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum ChildMatchMode {
+pub(crate) enum ChildMatchMode {
     /// Matches if at least one referenced child entry intersects.
     #[default]
     Disjunctive,
@@ -1364,12 +1364,12 @@ enum ChildMatchMode {
 ///
 /// See: <https://w3c.github.io/IFT/Overview.html#patch-map-dfn>
 #[derive(Debug, Clone, PartialEq)]
-struct Entry {
+pub(crate) struct Entry {
     // Key
-    subset_definition: SubsetDefinition,
-    child_indices: Vec<usize>,
-    child_match_mode: ChildMatchMode,
-    ignored: bool,
+    pub(crate) subset_definition: SubsetDefinition,
+    pub(crate) child_indices: Vec<usize>,
+    pub(crate) child_match_mode: ChildMatchMode,
+    pub(crate) ignored: bool,
 
     // Value
     url: PatchUrl,
@@ -1393,40 +1393,7 @@ impl Entry {
     }
 
     fn intersects(&self, subset_definition: &SubsetDefinition) -> bool {
-        // Intersection defined here: https://w3c.github.io/IFT/Overview.html#abstract-opdef-check-entry-intersection
-        let codepoints_intersects = self.subset_definition.codepoints.is_empty()
-            || self
-                .subset_definition
-                .codepoints
-                .intersects_set(&subset_definition.codepoints);
-        if !codepoints_intersects {
-            return false;
-        }
-
-        let features_intersects = match &self.subset_definition.feature_tags {
-            FeatureSet::All => !subset_definition.feature_tags.is_empty(),
-            FeatureSet::Set(set) => match &subset_definition.feature_tags {
-                FeatureSet::All => true,
-                FeatureSet::Set(other) => {
-                    set.is_empty() || set.intersection(other).next().is_some()
-                }
-            },
-        };
-
-        if !features_intersects {
-            return false;
-        }
-
-        match &self.subset_definition.design_space {
-            DesignSpace::All => !subset_definition.design_space.is_empty(),
-            DesignSpace::Ranges(entry_ranges) => match &subset_definition.design_space {
-                DesignSpace::All => true,
-                DesignSpace::Ranges(other_ranges) => {
-                    entry_ranges.is_empty()
-                        || Self::design_space_intersects(entry_ranges, other_ranges)
-                }
-            },
-        }
+        entry_subset_intersects(&self.subset_definition, subset_definition)
     }
 
     fn populate_urls(
@@ -1456,7 +1423,17 @@ impl Entry {
 
         Ok(())
     }
+}
 
+/// Returns `true` if `entry_subset` intersects `target_subset` per the IFT spec.
+///
+/// Note that this relation is asymmetric: an empty dimension in `entry_subset` acts as a wildcard
+/// and matches any `target_subset` (even empty), whereas an empty dimension in `target_subset`
+/// does not match a non-empty or `All` dimension in `entry_subset`.
+pub(crate) fn entry_subset_intersects(
+    entry_subset: &SubsetDefinition,
+    target_subset: &SubsetDefinition,
+) -> bool {
     fn design_space_intersects(
         a: &HashMap<Tag, RangeSet<Fixed>>,
         b: &HashMap<Tag, RangeSet<Fixed>>,
@@ -1473,11 +1450,44 @@ impl Entry {
 
         false
     }
+
+    // Intersection defined here: https://w3c.github.io/IFT/Overview.html#abstract-opdef-check-entry-intersection
+    let codepoints_intersects = entry_subset.codepoints.is_empty()
+        || entry_subset
+            .codepoints
+            .intersects_set(&target_subset.codepoints);
+    if !codepoints_intersects {
+        return false;
+    }
+
+    let features_intersects = match &entry_subset.feature_tags {
+        FeatureSet::All => !target_subset.feature_tags.is_empty(),
+        FeatureSet::Set(set) => match &target_subset.feature_tags {
+            FeatureSet::All => true,
+            FeatureSet::Set(other) => set.is_empty() || set.intersection(other).next().is_some(),
+        },
+    };
+
+    if !features_intersects {
+        return false;
+    }
+
+    match &entry_subset.design_space {
+        DesignSpace::All => !target_subset.design_space.is_empty(),
+        DesignSpace::Ranges(entry_ranges) => match &target_subset.design_space {
+            DesignSpace::All => true,
+            DesignSpace::Ranges(other_ranges) => {
+                entry_ranges.is_empty() || design_space_intersects(entry_ranges, other_ranges)
+            }
+        },
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
+
+    use crate::patch_intersection_checker::PatchIntersectionChecker;
 
     use super::*;
     use font_test_data as test_data;
@@ -1589,6 +1599,63 @@ mod tests {
         )
     }
 
+    #[track_caller]
+    fn assert_has_intersecting_patches(
+        font: &FontRef,
+        patch_map: &PatchMap,
+        subset: &SubsetDefinition,
+        expected: bool,
+    ) {
+        assert_eq!(
+            patch_map.has_intersecting_patches(subset),
+            expected,
+            "PatchMap::has_intersecting_patches mismatch for {subset:?}"
+        );
+
+        let from_font = PatchIntersectionChecker::new(font).unwrap();
+        assert_eq!(
+            from_font.has_intersecting_patches(subset),
+            expected,
+            "PatchIntersectionChecker::new mismatch for {subset:?}"
+        );
+
+        let from_map = PatchIntersectionChecker::from(patch_map.clone());
+        assert_eq!(
+            from_map.has_intersecting_patches(subset),
+            expected,
+            "PatchIntersectionChecker::from mismatch for {subset:?}"
+        );
+    }
+
+    #[track_caller]
+    fn assert_intersection_matches(font: &FontRef, subset: &SubsetDefinition, expected: bool) {
+        let patch_map = PatchMap::new(font).unwrap();
+        let patches = patch_map.intersecting_patches(subset).unwrap();
+        assert_eq!(
+            !patches.is_empty(),
+            expected,
+            "PatchMap::intersecting_patches mismatch for {subset:?}"
+        );
+        assert_has_intersecting_patches(font, &patch_map, subset, expected);
+    }
+
+    fn format2_table_header(entry_count: u32) -> font_test_data::bebuffer::BeBuffer {
+        let mut buffer = font_test_data::bebuffer::BeBuffer::new()
+            .push(2u8) // format
+            .push(0u32) // reserved
+            .extend([1u32, 2, 3, 4]) // compat_id
+            .push(3u8) // default patch encoding = glyph keyed
+            .push(Uint24::new(entry_count))
+            .push_with_tag(0u32, "entries_offset")
+            .push(0u32) // entry id string data offset
+            .push(6u16) // urlTemplateLength
+            .extend([4u8, b'f', b'o', b'o', b'/', 128]); // urlTemplate
+        let entries_offset = buffer.len() as u32;
+        buffer.write_at("entries_offset", entries_offset);
+        buffer
+    }
+
+    #[track_caller]
     fn test_design_space_intersection<const M: usize, const P: usize>(
         font: &FontRef,
         codepoints: [u32; M],
@@ -1599,11 +1666,7 @@ mod tests {
         let patch_map = PatchMap::new(font).unwrap();
         let subset = SubsetDefinition::new(IntSet::from(codepoints), tags, design_space);
         let patches = patch_map.intersecting_patches(&subset).unwrap();
-        assert_eq!(
-            patch_map.has_intersecting_patches(&subset),
-            !patches.is_empty(),
-            "has_intersecting_patches disagrees with intersecting_patches for {subset:?}"
-        );
+        assert_has_intersecting_patches(font, &patch_map, &subset, !patches.is_empty());
 
         let expected: Vec<_> = expected_entries
             .iter()
@@ -1643,6 +1706,7 @@ mod tests {
         test_intersection_with_all_and_template(font, tags, RELATIVE_URL_TEMPLATE, expected_entries)
     }
 
+    #[track_caller]
     fn test_intersection_with_all_and_template<const M: usize, const N: usize>(
         font: &FontRef,
         tags: [Tag; M],
@@ -1656,11 +1720,7 @@ mod tests {
             Default::default(),
         );
         let patches = patch_map.intersecting_patches(&subset).unwrap();
-        assert_eq!(
-            patch_map.has_intersecting_patches(&subset),
-            !patches.is_empty(),
-            "has_intersecting_patches disagrees with intersecting_patches for {subset:?}"
-        );
+        assert_has_intersecting_patches(font, &patch_map, &subset, !patches.is_empty());
 
         let expected: Vec<_> = expected_entries
             .iter()
@@ -2971,8 +3031,9 @@ mod tests {
         let ok_font = FontRef::new(&ok_bytes).unwrap();
         let patch_map = PatchMap::new(&ok_font).unwrap();
         let subset = SubsetDefinition::codepoints([0x02].into_iter().collect());
-        assert!(patch_map.has_intersecting_patches(&subset));
+        assert_has_intersecting_patches(&ok_font, &patch_map, &subset, true);
         assert!(!patch_map.intersecting_patches(&subset).unwrap().is_empty());
+        assert_has_intersecting_patches(&ok_font, &patch_map, &SubsetDefinition::empty(), false);
 
         // One deeper exceeds MAX_RECURSION_DEPTH and is rejected at decode time.
         let err_bytes = build_chain(MAX_RECURSION_DEPTH + 1);
@@ -2980,6 +3041,525 @@ mod tests {
         assert_eq!(
             PatchMap::new(&err_font).unwrap_err(),
             ReadError::MalformedData("Child index nesting depth exceeded.")
+        );
+    }
+
+    #[test]
+    fn has_intersecting_patches_isolated_conjunctive_child_indices() {
+        let mut builder = child_indices();
+        // Make entries[6] the only non-ignored entry, with a conjunctive match over
+        // ignored children [3, 2, 1, 0].
+        builder.write_at("entries[1]", 0b01100000u8);
+        builder.write_at("entries[2]", 0b01000001u8);
+        builder.write_at("entries[3]", 0b01000001u8);
+        builder.write_at("entries[4]", 0b01000010u8);
+        builder.write_at("entries[5]", 0b01000010u8);
+        builder.write_at("entries[6]_child_count", 0b10000000u8 | 4u8);
+        builder.write_at("entries[7]", 0b01000010u8);
+        builder.write_at("entries[8]", 0b01100010u8);
+
+        let font_bytes = create_ift_font(
+            FontRef::new(test_data::ift::IFT_BASE).unwrap(),
+            Some(&builder),
+            None,
+        );
+        let font = FontRef::new(&font_bytes).unwrap();
+
+        assert_intersection_matches(&font, &SubsetDefinition::empty(), false);
+
+        // Matches 3 of 4 conjunctive children (missing wght 200..=700).
+        let partial = SubsetDefinition::new(
+            IntSet::from([0x05, 51]),
+            FeatureSet::from([Tag::new(b"liga"), Tag::new(b"rlig")]),
+            DesignSpace::from([(Tag::new(b"wght"), Fixed::from_i32(75)..=Fixed::from_i32(75))]),
+        );
+        assert_intersection_matches(&font, &partial, false);
+
+        // Matches all four conjunctive children.
+        let full = SubsetDefinition::new(
+            IntSet::from([0x05, 51]),
+            FeatureSet::from([Tag::new(b"liga"), Tag::new(b"rlig")]),
+            DesignSpace::from([
+                (Tag::new(b"wght"), Fixed::from_i32(75)..=Fixed::from_i32(75)),
+                (
+                    Tag::new(b"wght"),
+                    Fixed::from_i32(500)..=Fixed::from_i32(500),
+                ),
+            ]),
+        );
+        assert_intersection_matches(&font, &full, true);
+    }
+
+    #[test]
+    fn has_intersecting_patches_ift_and_iftx() {
+        let base = FontRef::new(test_data::ift::IFT_BASE).unwrap();
+
+        // IFT does not match [0x02] (requires features), IFTX does.
+        let iftx_match_bytes = create_ift_font(
+            base.clone(),
+            Some(&features_and_design_space()),
+            Some(&codepoints_only()),
+        );
+        let iftx_match_font = FontRef::new(&iftx_match_bytes).unwrap();
+        assert_intersection_matches(
+            &iftx_match_font,
+            &SubsetDefinition::codepoints(IntSet::from([0x02])),
+            true,
+        );
+        assert_intersection_matches(
+            &iftx_match_font,
+            &SubsetDefinition::codepoints(IntSet::from([0x50])),
+            false,
+        );
+
+        // IFT matches [0x02], IFTX does not.
+        let ift_match_bytes = create_ift_font(
+            base.clone(),
+            Some(&codepoints_only()),
+            Some(&features_and_design_space()),
+        );
+        let ift_match_font = FontRef::new(&ift_match_bytes).unwrap();
+        assert_intersection_matches(
+            &ift_match_font,
+            &SubsetDefinition::codepoints(IntSet::from([0x02])),
+            true,
+        );
+        assert_intersection_matches(
+            &ift_match_font,
+            &SubsetDefinition::new(
+                IntSet::from([0x50]),
+                FeatureSet::from([Tag::new(b"rlig")]),
+                DesignSpace::empty(),
+            ),
+            false,
+        );
+
+        // IFT absent, only IFTX present.
+        let iftx_only_bytes = create_ift_font(base, None, Some(&codepoints_only()));
+        let iftx_only_font = FontRef::new(&iftx_only_bytes).unwrap();
+        assert_intersection_matches(
+            &iftx_only_font,
+            &SubsetDefinition::codepoints(IntSet::from([0x02])),
+            true,
+        );
+        assert_intersection_matches(
+            &iftx_only_font,
+            &SubsetDefinition::codepoints(IntSet::from([0x50])),
+            false,
+        );
+    }
+
+    #[test]
+    fn has_intersecting_patches_no_tables_and_all_ignored() {
+        let base = FontRef::new(test_data::ift::IFT_BASE).unwrap();
+
+        let no_tables_bytes = create_ift_font(base.clone(), None, None);
+        let no_tables_font = FontRef::new(&no_tables_bytes).unwrap();
+        assert_intersection_matches(&no_tables_font, &SubsetDefinition::empty(), false);
+        assert_intersection_matches(&no_tables_font, &SubsetDefinition::all(), false);
+
+        let mut all_ignored = codepoints_only();
+        all_ignored.write_at("entries[0]", 0b01010000u8);
+        all_ignored.write_at("entries[2]", 0b01100000u8);
+        all_ignored.write_at("entries[3]", 0b01110000u8);
+        let all_ignored_bytes = create_ift_font(base.clone(), Some(&all_ignored), None);
+        let all_ignored_font = FontRef::new(&all_ignored_bytes).unwrap();
+        assert_intersection_matches(&all_ignored_font, &SubsetDefinition::empty(), false);
+        assert_intersection_matches(&all_ignored_font, &SubsetDefinition::all(), false);
+
+        // Ignored accept-all disjunctive parent pointing to an ignored child must not match.
+        let ignored_parent = format2_table_header(2)
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::CODEPOINTS_BIT_1).bits())
+            .extend([0b00001101u8, 0b00000011, 0b00110001])
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::CHILD_INDICES).bits())
+            .push(1u8)
+            .push(Uint24::new(0));
+        let ignored_parent_bytes = create_ift_font(base, Some(&ignored_parent), None);
+        let ignored_parent_font = FontRef::new(&ignored_parent_bytes).unwrap();
+        assert_intersection_matches(
+            &ignored_parent_font,
+            &SubsetDefinition::codepoints(IntSet::from([0x02])),
+            false,
+        );
+        assert_intersection_matches(&ignored_parent_font, &SubsetDefinition::all(), false);
+    }
+
+    #[test]
+    fn has_intersecting_patches_chained_disjunctive_child_indices() {
+        let mut builder = child_indices();
+        // Mark entries[0..=6] and entries[8] as ignored so only entries[7] is active:
+        // entries[7] -> disjunctive [4, 5]; entries[4] -> [0]; entries[5] -> [2].
+        builder.write_at("entries[1]", 0b01100000u8);
+        builder.write_at("entries[2]", 0b01000001u8);
+        builder.write_at("entries[3]", 0b01000001u8);
+        builder.write_at("entries[4]", 0b01000010u8);
+        builder.write_at("entries[5]", 0b01000010u8);
+        builder.write_at("entries[6]", 0b01000010u8);
+        builder.write_at("entries[8]", 0b01100010u8);
+
+        let font_bytes = create_ift_font(
+            FontRef::new(test_data::ift::IFT_BASE).unwrap(),
+            Some(&builder),
+            None,
+        );
+        let font = FontRef::new(&font_bytes).unwrap();
+
+        assert_intersection_matches(&font, &SubsetDefinition::empty(), false);
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::codepoints(IntSet::from([0x05])),
+            true,
+        );
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::codepoints(IntSet::from([51])),
+            false,
+        );
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::new(
+                IntSet::empty(),
+                FeatureSet::from([Tag::new(b"rlig")]),
+                DesignSpace::from([(
+                    Tag::new(b"wght"),
+                    Fixed::from_i32(300)..=Fixed::from_i32(300),
+                )]),
+            ),
+            true,
+        );
+    }
+
+    #[test]
+    fn has_intersecting_patches_accept_all_entry() {
+        let table = format2_table_header(1).push(0u8); // non-ignored, all dimensions empty, no children
+        let font_bytes = create_ift_font(
+            FontRef::new(test_data::ift::IFT_BASE).unwrap(),
+            Some(&table),
+            None,
+        );
+        let font = FontRef::new(&font_bytes).unwrap();
+
+        assert_intersection_matches(&font, &SubsetDefinition::empty(), true);
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::codepoints(IntSet::from([0x1234])),
+            true,
+        );
+        assert_intersection_matches(&font, &SubsetDefinition::all(), true);
+    }
+
+    #[test]
+    fn has_intersecting_patches_single_dimension_entries() {
+        let base = FontRef::new(test_data::ift::IFT_BASE).unwrap();
+
+        // Entry restricting only features (`liga`).
+        let features_only = format2_table_header(1)
+            .push(EntryFormatFlags::FEATURES_AND_DESIGN_SPACE.bits())
+            .push(1u8)
+            .push(Tag::new(b"liga"))
+            .push(0u16);
+        let features_font_bytes = create_ift_font(base.clone(), Some(&features_only), None);
+        let features_font = FontRef::new(&features_font_bytes).unwrap();
+
+        assert_intersection_matches(&features_font, &SubsetDefinition::empty(), false);
+        assert_intersection_matches(
+            &features_font,
+            &SubsetDefinition::codepoints(IntSet::from([0x02])),
+            false,
+        );
+        assert_intersection_matches(
+            &features_font,
+            &SubsetDefinition::new(
+                IntSet::empty(),
+                FeatureSet::from([Tag::new(b"smcp")]),
+                DesignSpace::empty(),
+            ),
+            false,
+        );
+        assert_intersection_matches(
+            &features_font,
+            &SubsetDefinition::new(
+                IntSet::empty(),
+                FeatureSet::from([Tag::new(b"liga")]),
+                DesignSpace::empty(),
+            ),
+            true,
+        );
+        assert_intersection_matches(
+            &features_font,
+            &SubsetDefinition::new(IntSet::empty(), FeatureSet::all(), DesignSpace::empty()),
+            true,
+        );
+
+        // Entry restricting only design space (`wght: 400..=700`).
+        let design_space_only = format2_table_header(1)
+            .push(EntryFormatFlags::FEATURES_AND_DESIGN_SPACE.bits())
+            .push(0u8)
+            .push(1u16)
+            .push(Tag::new(b"wght"))
+            .push(Fixed::from_i32(400))
+            .push(Fixed::from_i32(700));
+        let ds_font_bytes = create_ift_font(base, Some(&design_space_only), None);
+        let ds_font = FontRef::new(&ds_font_bytes).unwrap();
+
+        assert_intersection_matches(&ds_font, &SubsetDefinition::empty(), false);
+        assert_intersection_matches(
+            &ds_font,
+            &SubsetDefinition::new(
+                IntSet::from([0x02]),
+                FeatureSet::from([Tag::new(b"liga")]),
+                DesignSpace::empty(),
+            ),
+            false,
+        );
+        assert_intersection_matches(
+            &ds_font,
+            &SubsetDefinition::new(
+                IntSet::empty(),
+                FeatureSet::empty(),
+                DesignSpace::from([(
+                    Tag::new(b"wght"),
+                    Fixed::from_i32(100)..=Fixed::from_i32(300),
+                )]),
+            ),
+            false,
+        );
+        assert_intersection_matches(
+            &ds_font,
+            &SubsetDefinition::new(
+                IntSet::empty(),
+                FeatureSet::empty(),
+                DesignSpace::from([(
+                    Tag::new(b"wght"),
+                    Fixed::from_i32(500)..=Fixed::from_i32(600),
+                )]),
+            ),
+            true,
+        );
+        assert_intersection_matches(
+            &ds_font,
+            &SubsetDefinition::new(IntSet::empty(), FeatureSet::empty(), DesignSpace::all()),
+            true,
+        );
+    }
+
+    #[test]
+    fn has_intersecting_patches_parent_own_restriction_with_children() {
+        let base = FontRef::new(test_data::ift::IFT_BASE).unwrap();
+
+        // Disjunctive child with own codepoints restriction: isolate entries[8]
+        // (own codepoints [100..117], child entries[0] [5..22]).
+        let mut disjunctive = child_indices();
+        disjunctive.write_at("entries[1]", 0b01100000u8);
+        disjunctive.write_at("entries[2]", 0b01000001u8);
+        disjunctive.write_at("entries[3]", 0b01000001u8);
+        disjunctive.write_at("entries[4]", 0b01000010u8);
+        disjunctive.write_at("entries[5]", 0b01000010u8);
+        disjunctive.write_at("entries[6]", 0b01000010u8);
+        disjunctive.write_at("entries[7]", 0b01000010u8);
+
+        let disj_bytes = create_ift_font(base.clone(), Some(&disjunctive), None);
+        let disj_font = FontRef::new(&disj_bytes).unwrap();
+        // Child matches, own restriction does not.
+        assert_intersection_matches(
+            &disj_font,
+            &SubsetDefinition::codepoints(IntSet::from([0x05])),
+            false,
+        );
+        // Own restriction matches, child does not.
+        assert_intersection_matches(
+            &disj_font,
+            &SubsetDefinition::codepoints(IntSet::from([0x65])),
+            false,
+        );
+        // Both match.
+        assert_intersection_matches(
+            &disj_font,
+            &SubsetDefinition::codepoints(IntSet::from([0x05, 0x65])),
+            true,
+        );
+
+        // Conjunctive children with own feature restriction (`smcp`):
+        // entries[0]: ignored, codepoints [0..17]
+        // entries[1]: ignored, codepoints [50..67]
+        // entries[2]: non-ignored, feature `smcp`, conjunctive children [0, 1]
+        let conjunctive = format2_table_header(3)
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::CODEPOINTS_BIT_1).bits())
+            .extend([0b00001101u8, 0b00000011, 0b00110001])
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::CODEPOINTS_BIT_2).bits())
+            .push(50u16)
+            .extend([0b00001101u8, 0b00000011, 0b00110001])
+            .push(
+                (EntryFormatFlags::FEATURES_AND_DESIGN_SPACE | EntryFormatFlags::CHILD_INDICES)
+                    .bits(),
+            )
+            .push(1u8)
+            .push(Tag::new(b"smcp"))
+            .push(0u16)
+            .push(0b10000000u8 | 2u8)
+            .push(Uint24::new(0))
+            .push(Uint24::new(1));
+
+        let conj_bytes = create_ift_font(base, Some(&conjunctive), None);
+        let conj_font = FontRef::new(&conj_bytes).unwrap();
+        // Both children match, own feature missing.
+        assert_intersection_matches(
+            &conj_font,
+            &SubsetDefinition::codepoints(IntSet::from([0x02, 52])),
+            false,
+        );
+        // Own feature matches, only one child matches.
+        assert_intersection_matches(
+            &conj_font,
+            &SubsetDefinition::new(
+                IntSet::from([0x02]),
+                FeatureSet::from([Tag::new(b"smcp")]),
+                DesignSpace::empty(),
+            ),
+            false,
+        );
+        // Own feature and both children match.
+        assert_intersection_matches(
+            &conj_font,
+            &SubsetDefinition::new(
+                IntSet::from([0x02, 52]),
+                FeatureSet::from([Tag::new(b"smcp")]),
+                DesignSpace::empty(),
+            ),
+            true,
+        );
+    }
+
+    #[test]
+    fn has_intersecting_patches_shared_child_dag() {
+        let base = FontRef::new(test_data::ift::IFT_BASE).unwrap();
+
+        // Diamond DAG with shared ignored child entries[0]:
+        // entries[0]: ignored, codepoints [0..17]
+        // entries[1]: ignored, feature `liga`
+        // entries[2]: ignored, feature `smcp`
+        // entries[3]: non-ignored, conjunctive [0, 1]
+        // entries[4]: non-ignored, conjunctive [0, 2]
+        let diamond = format2_table_header(5)
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::CODEPOINTS_BIT_1).bits())
+            .extend([0b00001101u8, 0b00000011, 0b00110001])
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::FEATURES_AND_DESIGN_SPACE).bits())
+            .push(1u8)
+            .push(Tag::new(b"liga"))
+            .push(0u16)
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::FEATURES_AND_DESIGN_SPACE).bits())
+            .push(1u8)
+            .push(Tag::new(b"smcp"))
+            .push(0u16)
+            .push(EntryFormatFlags::CHILD_INDICES.bits())
+            .push(0b10000000u8 | 2u8)
+            .push(Uint24::new(0))
+            .push(Uint24::new(1))
+            .push(EntryFormatFlags::CHILD_INDICES.bits())
+            .push(0b10000000u8 | 2u8)
+            .push(Uint24::new(0))
+            .push(Uint24::new(2));
+
+        let diamond_bytes = create_ift_font(base.clone(), Some(&diamond), None);
+        let diamond_font = FontRef::new(&diamond_bytes).unwrap();
+        assert_intersection_matches(
+            &diamond_font,
+            &SubsetDefinition::codepoints(IntSet::from([0x02])),
+            false,
+        );
+        assert_intersection_matches(
+            &diamond_font,
+            &SubsetDefinition::new(
+                IntSet::empty(),
+                FeatureSet::from([Tag::new(b"liga"), Tag::new(b"smcp")]),
+                DesignSpace::empty(),
+            ),
+            false,
+        );
+        assert_intersection_matches(
+            &diamond_font,
+            &SubsetDefinition::new(
+                IntSet::from([0x02]),
+                FeatureSet::from([Tag::new(b"liga")]),
+                DesignSpace::empty(),
+            ),
+            true,
+        );
+        assert_intersection_matches(
+            &diamond_font,
+            &SubsetDefinition::new(
+                IntSet::from([0x02]),
+                FeatureSet::from([Tag::new(b"smcp")]),
+                DesignSpace::empty(),
+            ),
+            true,
+        );
+
+        // Mixed DAG where a disjunctive parent references an ignored conjunctive child
+        // and a shared leaf:
+        // entries[0]: ignored, codepoints [0..17]
+        // entries[1]: ignored, feature `liga`
+        // entries[2]: ignored, feature `smcp`
+        // entries[3]: ignored, conjunctive [0, 1]
+        // entries[4]: non-ignored, disjunctive [3, 2]
+        // entries[5]: non-ignored, conjunctive [0, 2]
+        let mixed = format2_table_header(6)
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::CODEPOINTS_BIT_1).bits())
+            .extend([0b00001101u8, 0b00000011, 0b00110001])
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::FEATURES_AND_DESIGN_SPACE).bits())
+            .push(1u8)
+            .push(Tag::new(b"liga"))
+            .push(0u16)
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::FEATURES_AND_DESIGN_SPACE).bits())
+            .push(1u8)
+            .push(Tag::new(b"smcp"))
+            .push(0u16)
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::CHILD_INDICES).bits())
+            .push(0b10000000u8 | 2u8)
+            .push(Uint24::new(0))
+            .push(Uint24::new(1))
+            .push(EntryFormatFlags::CHILD_INDICES.bits())
+            .push(2u8)
+            .push(Uint24::new(3))
+            .push(Uint24::new(2))
+            .push(EntryFormatFlags::CHILD_INDICES.bits())
+            .push(0b10000000u8 | 2u8)
+            .push(Uint24::new(0))
+            .push(Uint24::new(2));
+
+        let mixed_bytes = create_ift_font(base, Some(&mixed), None);
+        let mixed_font = FontRef::new(&mixed_bytes).unwrap();
+        assert_intersection_matches(
+            &mixed_font,
+            &SubsetDefinition::codepoints(IntSet::from([0x02])),
+            false,
+        );
+        assert_intersection_matches(
+            &mixed_font,
+            &SubsetDefinition::new(
+                IntSet::empty(),
+                FeatureSet::from([Tag::new(b"liga")]),
+                DesignSpace::empty(),
+            ),
+            false,
+        );
+        assert_intersection_matches(
+            &mixed_font,
+            &SubsetDefinition::new(
+                IntSet::from([0x02]),
+                FeatureSet::from([Tag::new(b"liga")]),
+                DesignSpace::empty(),
+            ),
+            true,
+        );
+        assert_intersection_matches(
+            &mixed_font,
+            &SubsetDefinition::new(
+                IntSet::empty(),
+                FeatureSet::from([Tag::new(b"smcp")]),
+                DesignSpace::empty(),
+            ),
+            true,
         );
     }
 }
