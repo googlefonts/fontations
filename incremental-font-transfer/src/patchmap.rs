@@ -1242,6 +1242,21 @@ impl DesignSpace {
         }
     }
 
+    /// Returns `true` if `self` and `other` overlap on at least one axis.
+    pub(crate) fn intersects(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::All, other) | (other, Self::All) => !other.is_empty(),
+            (Self::Ranges(a), Self::Ranges(b)) => {
+                let (smaller, larger) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+                smaller.iter().any(|(tag, a_ranges)| {
+                    larger
+                        .get(tag)
+                        .is_some_and(|b_ranges| a_ranges.intersection(b_ranges).next().is_some())
+                })
+            }
+        }
+    }
+
     fn intersection(&self, other: &Self) -> Self {
         match (self, other) {
             (Self::All, Self::All) => Self::All,
@@ -1442,23 +1457,6 @@ pub(crate) fn entry_subset_intersects(
     entry_subset: &SubsetDefinition,
     target_subset: &SubsetDefinition,
 ) -> bool {
-    fn design_space_intersects(
-        a: &HashMap<Tag, RangeSet<Fixed>>,
-        b: &HashMap<Tag, RangeSet<Fixed>>,
-    ) -> bool {
-        for (tag, a_segments) in a {
-            let Some(b_segments) = b.get(tag) else {
-                continue;
-            };
-
-            if a_segments.intersection(b_segments).next().is_some() {
-                return true;
-            }
-        }
-
-        false
-    }
-
     // Intersection defined here: https://w3c.github.io/IFT/Overview.html#abstract-opdef-check-entry-intersection
     let codepoints_intersects = entry_subset.codepoints.is_empty()
         || entry_subset
@@ -1472,20 +1470,14 @@ pub(crate) fn entry_subset_intersects(
         || entry_subset
             .feature_tags
             .intersects(&target_subset.feature_tags);
-
     if !features_intersects {
         return false;
     }
 
-    match &entry_subset.design_space {
-        DesignSpace::All => !target_subset.design_space.is_empty(),
-        DesignSpace::Ranges(entry_ranges) => match &target_subset.design_space {
-            DesignSpace::All => true,
-            DesignSpace::Ranges(other_ranges) => {
-                entry_ranges.is_empty() || design_space_intersects(entry_ranges, other_ranges)
-            }
-        },
-    }
+    entry_subset.design_space.is_empty()
+        || entry_subset
+            .design_space
+            .intersects(&target_subset.design_space)
 }
 
 #[cfg(test)]
@@ -2978,6 +2970,44 @@ mod tests {
 
         assert!(stale.insert(wght, fx(400)..=fx(400)));
         assert!(!stale.is_empty());
+    }
+
+    #[test]
+    fn design_space_intersects() {
+        let wght = Tag::new(b"wght");
+        let wdth = Tag::new(b"wdth");
+        let fx = Fixed::from_i32;
+
+        let empty = DesignSpace::empty();
+        let stale = DesignSpace::Ranges(HashMap::from([(wght, RangeSet::default())]));
+        let all = DesignSpace::all();
+        let light = DesignSpace::from([(wght, fx(100)..=fx(400))]);
+        let bold = DesignSpace::from([(wght, fx(400)..=fx(700))]);
+        let heavy = DesignSpace::from([(wght, fx(500)..=fx(900))]);
+        let wide = DesignSpace::from([(wdth, fx(100)..=fx(200))]);
+        let heavy_and_wide =
+            DesignSpace::from([(wght, fx(500)..=fx(900)), (wdth, fx(100)..=fx(200))]);
+
+        for other in [&empty, &stale, &all, &light] {
+            assert!(!empty.intersects(other));
+            assert!(!other.intersects(&empty));
+            assert!(!stale.intersects(other));
+            assert!(!other.intersects(&stale));
+        }
+
+        assert!(all.intersects(&all));
+        assert!(all.intersects(&light));
+        assert!(light.intersects(&all));
+
+        assert!(light.intersects(&bold));
+        assert!(bold.intersects(&light));
+        assert!(!light.intersects(&heavy));
+        assert!(!light.intersects(&wide));
+
+        assert!(bold.intersects(&heavy_and_wide));
+        assert!(heavy_and_wide.intersects(&bold));
+        assert!(!light.intersects(&heavy_and_wide));
+        assert!(!heavy_and_wide.intersects(&light));
     }
 
     #[test]
