@@ -1077,6 +1077,14 @@ impl FeatureSet {
         }
     }
 
+    /// Returns `true` if `self` and `other` share at least one feature tag.
+    pub(crate) fn intersects(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::All, other) | (other, Self::All) => !other.is_empty(),
+            (Self::Set(a), Self::Set(b)) => !a.is_disjoint(b),
+        }
+    }
+
     fn intersection(&self, other: &Self) -> Self {
         match (self, other) {
             (Self::All, Self::All) => Self::All,
@@ -1460,13 +1468,10 @@ pub(crate) fn entry_subset_intersects(
         return false;
     }
 
-    let features_intersects = match &entry_subset.feature_tags {
-        FeatureSet::All => !target_subset.feature_tags.is_empty(),
-        FeatureSet::Set(set) => match &target_subset.feature_tags {
-            FeatureSet::All => true,
-            FeatureSet::Set(other) => set.is_empty() || set.intersection(other).next().is_some(),
-        },
-    };
+    let features_intersects = entry_subset.feature_tags.is_empty()
+        || entry_subset
+            .feature_tags
+            .intersects(&target_subset.feature_tags);
 
     if !features_intersects {
         return false;
@@ -2873,6 +2878,34 @@ mod tests {
         let mut all = FeatureSet::all();
         all.union(&FeatureSet::from([Tag::new(b"smcp")]));
         assert!(all.is_all());
+    }
+
+    #[test]
+    fn feature_set_intersects() {
+        let liga = Tag::new(b"liga");
+        let smcp = Tag::new(b"smcp");
+        let kern = Tag::new(b"kern");
+
+        let empty = FeatureSet::empty();
+        let all = FeatureSet::all();
+        let a = FeatureSet::from([liga, smcp]);
+        let b = FeatureSet::from([smcp, kern]);
+        let c = FeatureSet::from([kern]);
+
+        assert!(!empty.intersects(&empty));
+        assert!(!empty.intersects(&a));
+        assert!(!a.intersects(&empty));
+        assert!(!empty.intersects(&all));
+        assert!(!all.intersects(&empty));
+
+        assert!(all.intersects(&all));
+        assert!(all.intersects(&a));
+        assert!(a.intersects(&all));
+
+        assert!(a.intersects(&b));
+        assert!(b.intersects(&a));
+        assert!(!a.intersects(&c));
+        assert!(!c.intersects(&a));
     }
 
     #[test]
