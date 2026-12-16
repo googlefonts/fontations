@@ -114,6 +114,35 @@ fn extended_gvar_copies_large_shared_tuple_arrays() {
     }
 }
 
+// ref: <https://github.com/harfbuzz/harfbuzz/commit/bc678801ce4be8e83c5b7c013fca805ea71a38e4>
+#[test]
+fn empty_shared_tuples_offset_points_after_glyph_offsets() {
+    let large_payload = vec![0u8; 0x20000];
+    for wide in [false, true] {
+        let header_size = if wide { 21 } else { 20 };
+        for (payload, off_size) in [(&[][..], 2), (&[0u8; 4][..], 2), (&large_payload[..], 4)] {
+            for source_offset in [0u32, u32::MAX] {
+                let mut bytes = input(wide, 3, 1, 0, payload);
+                bytes[8..12].copy_from_slice(&source_offset.to_be_bytes());
+                let output = subset(&bytes, wide, 2, false).unwrap();
+                let table = read(&output, wide);
+                let expected = header_size + (2 + 1) * off_size;
+                assert_eq!(
+                    table.flags().contains(GvarFlags::LONG_OFFSETS),
+                    off_size == 4
+                );
+                assert_eq!(table.shared_tuple_count(), 0);
+                assert_eq!(table.shared_tuples_offset().to_u32() as usize, expected);
+                assert_eq!(table.glyph_variation_data_array_offset() as usize, expected);
+                assert!(table.shared_tuples().unwrap().tuples().is_empty());
+                if payload.is_empty() {
+                    assert_eq!(output.len(), expected);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn extended_gvar_rejects_unrepresentable_output_counts() {
     for (wide, count) in [(false, 65536), (true, 0x1000000)] {
