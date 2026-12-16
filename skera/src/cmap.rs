@@ -866,14 +866,31 @@ fn serialize_rangeoffset_glyph_ids(
         if delta != 0 {
             continue;
         }
-        let val = s.head() - id_range_offset - 2 * i;
-        s.copy_assign(id_range_offset + i * 2, val as u16);
         let start_cp = s
             .get_value_at::<u16>(start_code + i * 2)
             .ok_or(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)? as u32;
         let end_cp = s
             .get_value_at::<u16>(end_code + i * 2)
             .ok_or(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)? as u32;
+        // A non-zero delta is always a delta run. A zero delta is ambiguous:
+        // either an identity run (gid == cp) or the marker for a glyphIdArray
+        // segment. Leave idRangeOffset at 0 when the range is genuinely identity.
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/7cc20b8f7026cdef03bc743d668bb2f087d32697>
+        let mut is_identity = true;
+        for cp in start_cp..=end_cp {
+            let gid = cp_to_gid_map
+                .get(&cp)
+                .ok_or(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)?;
+            if gid.to_u32() != cp {
+                is_identity = false;
+                break;
+            }
+        }
+        if is_identity {
+            continue;
+        }
+        let val = s.head() - id_range_offset - 2 * i;
+        s.copy_assign(id_range_offset + i * 2, val as u16);
         for cp in start_cp..=end_cp {
             let gid = cp_to_gid_map
                 .get(&cp)
@@ -1639,6 +1656,62 @@ mod collect_unicodes_tests {
             .collect();
         assert_eq!(unicodes.iter().collect::<Vec<_>>(), [0x42]);
         assert_eq!(iter_unicodes, [0x42]);
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/7cc20b8f7026cdef03bc743d668bb2f087d32697>
+    #[test]
+    fn cmap4_zero_delta_identity_run_omits_glyph_id_array() {
+        let template = be_buffer! {
+            4u16, 24u16, 0u16,
+            2u16, 2u16, 0u16, 0u16,
+            0xFFFFu16, 0u16, 0xFFFFu16, 1u16, 0u16
+        };
+        let template = Cmap4::read(FontData::new(template.data())).unwrap();
+        let serialize_pairs = |pairs: &[(u32, u32)]| -> Vec<u8> {
+            let list: Vec<_> = pairs
+                .iter()
+                .map(|&(cp, gid)| (cp, GlyphId::new(gid)))
+                .collect();
+            let mut s = Serializer::new(1024).unwrap();
+            s.start_serialize().unwrap();
+            template.serialize(&mut s, &Plan::default(), &list).unwrap();
+            s.end_serialize();
+            assert!(!s.in_error());
+            s.copy_bytes()
+        };
+
+        // Pure identity run U+0001..=U+0007 -> gids 1..=7 uses idDelta = 0 with no glyphIdArray.
+        let bytes = serialize_pairs(&[(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7)]);
+        let cmap4 = Cmap4::read(FontData::new(&bytes)).unwrap();
+        assert_eq!(cmap4.seg_count_x2(), 4);
+        assert_eq!(cmap4.id_delta(), [0, 1]);
+        assert_eq!(cmap4.id_range_offsets(), [0, 0]);
+        assert!(cmap4.glyph_id_array().is_empty());
+
+        // Single-entry identity mapping U+0005 -> gid 5 also omits glyphIdArray.
+        let bytes = serialize_pairs(&[(5, 5)]);
+        let cmap4 = Cmap4::read(FontData::new(&bytes)).unwrap();
+        assert_eq!(cmap4.seg_count_x2(), 4);
+        assert_eq!(cmap4.id_delta(), [0, 1]);
+        assert_eq!(cmap4.id_range_offsets(), [0, 0]);
+        assert!(cmap4.glyph_id_array().is_empty());
+
+        // An identity run followed by a non-run sharing the 0 marker: only the non-run gets a
+        // glyphIdArray, and all mappings round-trip.
+        let pairs = [(1, 1), (2, 2), (3, 3), (4, 4), (5, 10), (6, 12)];
+        let bytes = serialize_pairs(&pairs);
+        let cmap4 = Cmap4::read(FontData::new(&bytes)).unwrap();
+        assert_eq!(cmap4.seg_count_x2(), 6);
+        assert_eq!(cmap4.id_delta(), [0, 0, 1]);
+        assert_eq!(cmap4.id_range_offsets()[0].get(), 0);
+        assert_ne!(cmap4.id_range_offsets()[1].get(), 0);
+        assert_eq!(cmap4.glyph_id_array(), [10, 12]);
+        let got: Vec<_> = cmap4
+            .iter()
+            .filter(|&(_, gid)| gid != GlyphId::NOTDEF)
+            .map(|(cp, gid)| (cp, gid.to_u32()))
+            .collect();
+        assert_eq!(got, pairs);
     }
 }
 
