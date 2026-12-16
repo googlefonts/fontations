@@ -115,6 +115,11 @@ const MAX_NESTING_LEVEL: usize = read_fonts::limits::MAX_RECURSION_DEPTH;
 /// loca need not ascend though, and any number of glyph ids may share the
 /// same bytes, which are then walked for each of them.
 const MAX_GLYF_BYTES_FACTOR: i64 = 16;
+// ref: <https://github.com/harfbuzz/harfbuzz/commit/6b36c7bb12648d3e54347d6b196cc0de0ea675be>
+/// Minimum serialized subset table size ceiling, in bytes (1 MiB), matching
+/// HarfBuzz's `HB_SUBSET_MAX_TABLE_SIZE_MIN` so compact tables can expand
+/// under glyph renumbering.
+pub(crate) const MAX_SUBSET_TABLE_SIZE_MIN: usize = 1 << 20;
 // Support 24-bit gids. This should probably be extended to u32::MAX but
 // this causes tests to fail with 'subtract with overflow error'.
 // See <https://github.com/googlefonts/fontations/issues/997>
@@ -2017,15 +2022,15 @@ fn try_subset<'a>(
         return ret;
     }
 
-    // ran out of room, reallocate more bytes
-    let Some(buf_size) = s
-        .allocated()
-        .checked_mul(2)
-        .and_then(|size| size.checked_add(16))
-    else {
-        return ret;
-    };
-    if buf_size > max_buf_size {
+    // ran out of room, reallocate more bytes (clamping to max_buf_size so the
+    // final retry still tries the full ceiling instead of stopping early).
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/6b36c7bb12648d3e54347d6b196cc0de0ea675be>
+    let old_size = s.allocated();
+    let buf_size = old_size
+        .saturating_mul(2)
+        .saturating_add(16)
+        .min(max_buf_size);
+    if buf_size <= old_size {
         return ret;
     }
     s.reset_size(buf_size)
@@ -2355,20 +2360,25 @@ pub fn estimate_subset_table_size(font: &FontRef, table_tag: Tag, plan: &Plan) -
 ///
 /// The buffer starts at the size estimate and grows whenever the table runs out of
 /// room, so without a bound a malformed font could make it grow until allocation
-/// fails. A table's subset shouldn't need more than twice the size of the whole
-/// font file, plus, for name, the records the caller added with overrides, which
-/// don't come from the font.
+/// fails. The base bound is twice the size of the whole font file, with a
+/// [`MAX_SUBSET_TABLE_SIZE_MIN`] floor so compact tables (such as a format-1
+/// `SingleSubst` expanding into format 2 under sparse glyph renumbering) still fit
+/// when the font is small. For `name`, the records the caller added with overrides
+/// are added on top because they don't come from the font.
 ///
 /// If the bound doesn't fit in `usize`, there is no bound beyond what can be
 /// allocated.
 fn max_subset_table_size(font: &FontRef, table_tag: Tag, plan: &Plan) -> usize {
-    let max = font.data().len().checked_mul(2);
-    let max = if table_tag == Name::TAG {
-        max.and_then(|max| max.checked_add(name_overrides_len(plan)))
+    let max = font
+        .data()
+        .len()
+        .saturating_mul(2)
+        .max(MAX_SUBSET_TABLE_SIZE_MIN);
+    if table_tag == Name::TAG {
+        max.saturating_add(name_overrides_len(plan))
     } else {
         max
-    };
-    max.unwrap_or(usize::MAX)
+    }
 }
 
 /// Bytes needed for the name records the caller added with overrides.
@@ -2655,37 +2665,106 @@ mod test {
         assert!(records[1].x_advance_device().is_none());
     }
 
-    /// A table's serializer buffer is bounded by twice the font file size, plus
-    /// the caller's overrides for name.
+    /// A table's serializer buffer is bounded by twice the font file size with a
+    /// `MAX_SUBSET_TABLE_SIZE_MIN` floor, plus the caller's overrides for name.
     #[test]
-    fn max_subset_table_size_is_twice_the_font() {
-        let bytes = std::fs::read("test-data/fonts/Roboto-Regular.ttf").unwrap();
-        let font = FontRef::new(&bytes).unwrap();
-        let mut plan = Plan::new(
-            &IntSet::empty(),
-            &parse_unicodes("*").unwrap(),
-            &font,
-            SubsetFlags::default(),
-            &IntSet::empty(),
-            &IntSet::all(),
-            &DEFAULT_LAYOUT_FEATURES.iter().copied().collect(),
-            &IntSet::empty(),
-            &IntSet::empty(),
+    fn max_subset_table_size_has_floor_and_scales_with_font() {
+        let small_bytes = std::fs::read("test-data/fonts/Roboto-Regular.ttf").unwrap();
+        assert!(small_bytes.len() * 2 < MAX_SUBSET_TABLE_SIZE_MIN);
+        let small_font = FontRef::new(&small_bytes).unwrap();
+        let mut plan = Plan::default();
+        assert_eq!(
+            max_subset_table_size(&small_font, Glyf::TAG, &plan),
+            MAX_SUBSET_TABLE_SIZE_MIN
         );
-        let twice_font = bytes.len() * 2;
-        assert_eq!(max_subset_table_size(&font, Glyf::TAG, &plan), twice_font);
-        assert_eq!(max_subset_table_size(&font, Name::TAG, &plan), twice_font);
+        assert_eq!(
+            max_subset_table_size(&small_font, Name::TAG, &plan),
+            MAX_SUBSET_TABLE_SIZE_MIN
+        );
+
+        let mut large_builder = FontBuilder::new();
+        large_builder.add_raw(
+            Tag::new(b"TEST"),
+            vec![0u8; MAX_SUBSET_TABLE_SIZE_MIN / 2 + 128],
+        );
+        let large_bytes = large_builder.build();
+        let twice_large = large_bytes.len() * 2;
+        assert!(twice_large > MAX_SUBSET_TABLE_SIZE_MIN);
+        let large_font = FontRef::new(&large_bytes).unwrap();
+        assert_eq!(
+            max_subset_table_size(&large_font, Glyf::TAG, &plan),
+            twice_large
+        );
+        assert_eq!(
+            max_subset_table_size(&large_font, Name::TAG, &plan),
+            twice_large
+        );
 
         plan.override_name_table(NameId::new(1), 3, 1, 0x409, Some(&"x".repeat(1000)))
             .unwrap();
         let overrides = name_overrides_len(&plan);
         assert!(overrides > 1000);
         assert_eq!(
-            max_subset_table_size(&font, Name::TAG, &plan),
-            twice_font + overrides
+            max_subset_table_size(&small_font, Name::TAG, &plan),
+            MAX_SUBSET_TABLE_SIZE_MIN + overrides
+        );
+        assert_eq!(
+            max_subset_table_size(&large_font, Name::TAG, &plan),
+            twice_large + overrides
         );
         // overrides only add room to name
-        assert_eq!(max_subset_table_size(&font, Glyf::TAG, &plan), twice_font);
+        assert_eq!(
+            max_subset_table_size(&small_font, Glyf::TAG, &plan),
+            MAX_SUBSET_TABLE_SIZE_MIN
+        );
+        assert_eq!(
+            max_subset_table_size(&large_font, Glyf::TAG, &plan),
+            twice_large
+        );
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/6b36c7bb12648d3e54347d6b196cc0de0ea675be>
+    #[test]
+    fn try_subset_clamps_final_retry_to_max_buf_size() {
+        let tag = Tag::new(b"TEST");
+        let payload = vec![0x5Au8; 100];
+        let mut src_builder = FontBuilder::new();
+        src_builder.add_raw(tag, payload.clone());
+        let font_bytes = src_builder.build();
+        let font = FontRef::new(&font_bytes).unwrap();
+
+        let mut plan = Plan::default();
+        plan.no_subset_tables.insert(tag);
+
+        // Doubling 60 to 136 overshoots max_buf_size = 100, so try_subset must
+        // clamp the retry to 100 and succeed instead of failing early.
+        let mut out_builder = FontBuilder::new();
+        let mut s = Serializer::new(60).unwrap();
+        let mut state = SubsetState {
+            has_gdef_varstore: false,
+            passthrough_budget: payload.len(),
+        };
+        assert!(try_subset(tag, &font, &plan, &mut out_builder, &mut s, 100, &mut state).is_ok());
+        assert!(!s.in_error());
+        assert_eq!(s.allocated(), 100);
+        assert_eq!(s.copy_bytes(), payload);
+        assert_eq!(state.passthrough_budget, 0);
+
+        // When the output genuinely exceeds max_buf_size (99 < 100), it still
+        // tries 99 once and then stops cleanly with OUT_OF_ROOM.
+        for initial in [60, 99] {
+            let mut s = Serializer::new(initial).unwrap();
+            let mut state = SubsetState {
+                has_gdef_varstore: false,
+                passthrough_budget: payload.len(),
+            };
+            assert!(
+                try_subset(tag, &font, &plan, &mut out_builder, &mut s, 99, &mut state).is_err()
+            );
+            assert!(s.ran_out_of_room());
+            assert_eq!(s.allocated(), 99);
+            assert_eq!(state.passthrough_budget, payload.len());
+        }
     }
 
     /// The glyf buffer estimate must cover the subset glyf table, so glyf is

@@ -10,7 +10,7 @@ use super::{
     source::{Cff1, CffFlavor, Source},
     Error, Result,
 };
-use crate::{FastHashMap, Plan, SubsetFlags};
+use crate::{FastHashMap, Plan, SubsetFlags, MAX_SUBSET_TABLE_SIZE_MIN};
 use read_fonts::{
     collections::IntSet,
     limits::{MAX_OPS_MAX, MAX_OPS_MIN},
@@ -131,7 +131,6 @@ pub(super) fn closure(source: &Source, glyphs: &mut IntSet<GlyphId>) -> Result<(
 pub(super) struct Budget(usize);
 
 const MAX_SUBSET_TABLE_SIZE_FACTOR: usize = 256;
-const MAX_SUBSET_TABLE_SIZE_MIN: usize = 1 << 20;
 
 impl Budget {
     /// A budget for the subset of a CFF or CFF2 table, given the whole table.
