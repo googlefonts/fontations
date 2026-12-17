@@ -642,12 +642,16 @@ impl<'a> BaseArray<'a> {
     }
 
     fn sanitize(&self, class_count: usize) -> bool {
-        if self.0.len() < Self::MIN_SIZE {
+        let Some(payload_len) = self.0.len().checked_sub(Self::MIN_SIZE) else {
             return false;
-        }
+        };
 
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/f9fcba7272b0606a985327361c0cb8747c861db9>
         let base_count = self.base_count() as usize;
-        self.0.len() >= Self::MIN_SIZE + base_count * class_count * Offset16::RAW_BYTE_LEN
+        base_count
+            .checked_mul(class_count)
+            .and_then(|n| n.checked_mul(Offset16::RAW_BYTE_LEN))
+            .is_some_and(|required| payload_len >= required)
     }
 
     fn base_count(&self) -> u16 {
@@ -819,5 +823,37 @@ mod test {
                 .collect();
             assert_eq!(actual, expected);
         }
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/f9fcba7272b0606a985327361c0cb8747c861db9>
+    #[test]
+    fn base_array_sanitize_rejects_overflowing_size() {
+        let check = |base_count: Option<u16>, payload_len: usize, class_count: usize| -> bool {
+            let mut graph = Graph::default();
+            let data = match base_count {
+                Some(count) => {
+                    let mut buf = Vec::with_capacity(BaseArray::MIN_SIZE + payload_len);
+                    buf.extend_from_slice(&count.to_be_bytes());
+                    buf.resize(BaseArray::MIN_SIZE + payload_len, 0);
+                    buf
+                }
+                None => vec![0u8; 1],
+            };
+            let idx = graph.new_vertex(data.len()).unwrap();
+            graph.update_vertex_data(idx, &data).unwrap();
+            BaseArray::from_graph(&mut graph, idx, class_count).is_ok()
+        };
+
+        // Truncated header.
+        assert!(!check(None, 0, 1));
+        // Empty matrix is valid for any class count.
+        assert!(check(Some(0), 0, usize::MAX));
+        // Exact size vs one byte short.
+        assert!(check(Some(2), 2 * 3 * Offset16::RAW_BYTE_LEN, 3));
+        assert!(!check(Some(2), 2 * 3 * Offset16::RAW_BYTE_LEN - 1, 3));
+        // 2 * 46341 * 46341 wraps in 32-bit arithmetic; 2 * (usize::MAX / 2) * 2 wraps on 64-bit too.
+        assert!(!check(Some(46341), 46341 * 2, 46341));
+        assert!(!check(Some(2), 0, usize::MAX / 2));
+        assert!(!check(Some(2), 16, usize::MAX));
     }
 }

@@ -459,7 +459,7 @@ impl Vertex {
         // the ones that overlap.
         // ref: <https://github.com/harfbuzz/harfbuzz/blob/3225861de73b08d656f11cf08508f95d90b918cf/src/graph/graph.hh#L193-L235>
         let mut ascending = true;
-        let mut next_free = 0_u32;
+        let mut next_free = 0_u64;
         for l in &self.real_links {
             if l.obj_idx() as usize >= num_objs {
                 return false;
@@ -470,14 +470,17 @@ impl Vertex {
                 return false;
             }
 
+            // ref: <https://github.com/harfbuzz/harfbuzz/commit/c8e9f14fd371f0ce97d4b5a49680087e13c627a5>
             let start = l.position();
-            let end = start + width as u32 - 1;
+            let Some(end) = start.checked_add(u32::from(width) - 1) else {
+                return false;
+            };
             if end as usize >= table_size {
                 return false;
             }
 
-            ascending &= start >= next_free;
-            next_free = end + 1;
+            ascending &= u64::from(start) >= next_free;
+            next_free = u64::from(end) + 1;
         }
         if ascending {
             return true;
@@ -486,7 +489,7 @@ impl Vertex {
         let mut ranges: Vec<(u32, u32)> = self
             .real_links
             .iter()
-            .map(|l| (l.position(), l.position() + l.link_width() as u32 - 1))
+            .map(|l| (l.position(), l.position() + (l.link_width() as u32 - 1)))
             .collect();
         ranges.sort_unstable();
         ranges.windows(2).all(|w| w[0].1 < w[1].0)
@@ -512,13 +515,15 @@ impl Vertex {
         let distance = if self.has_max_priority() {
             0
         } else {
+            // Use the full 45-bit non-negative range left above the 18-bit order field.
+            // ref: <https://github.com/harfbuzz/harfbuzz/commit/4cf1474dfa5ca73c985cb246d95d8214dac4e978>
             match self.priority {
                 0 => prev_dist,
                 1 => prev_dist - table_size / 2,
                 2 => prev_dist - table_size,
                 _ => 0,
             }
-            .clamp(0, 0x7FFFFFFFFFF_i64)
+            .clamp(0, i64::MAX >> 18)
         };
 
         (distance << 18) | (0x003FFFF & order as i64)
@@ -2183,10 +2188,19 @@ fn serialize_link(
     if link_width == 0 {
         return Ok(());
     }
-    assert!(link_pos + link_width <= obj_size);
+    // Compare without summing so a large position cannot wrap around.
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/c8e9f14fd371f0ce97d4b5a49680087e13c627a5>
+    if link_pos > obj_size || obj_size - link_pos < link_width {
+        return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER));
+    }
 
-    let offset_pos = start + link_pos;
-    let Some(offset_data) = s.get_mut_data(offset_pos..offset_pos + link_width) else {
+    let Some(offset_pos) = start.checked_add(link_pos) else {
+        return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER));
+    };
+    let Some(offset_end) = offset_pos.checked_add(link_width) else {
+        return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER));
+    };
+    let Some(offset_data) = s.get_mut_data(offset_pos..offset_end) else {
         return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER));
     };
 
@@ -2196,7 +2210,7 @@ fn serialize_link(
         .ok_or_else(|| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER))?;
 
     s.add_link(
-        offset_pos..offset_pos + link_width,
+        offset_pos..offset_end,
         *new_obj_idx,
         link.whence(),
         link.bias(),
@@ -3294,6 +3308,43 @@ pub(crate) mod test {
         // a link past the end of the object, or to an object that doesn't exist
         assert!(!valid(&[(0, Two), (11, Two)], 1));
         assert!(!valid(&[(0, Two)], 0));
+        // links whose position + width wraps past u32::MAX
+        assert!(!valid(&[(u32::MAX, Two)], 1));
+        assert!(!valid(&[(u32::MAX - 2, Four)], 1));
+        assert!(!valid(&[(u32::MAX - 1, Two)], 1));
+        // a link ending at u32::MAX must not wrap next_free to 0 and hide an overlap
+        #[cfg(target_pointer_width = "64")]
+        assert!(!Vertex::from_object(
+            0,
+            1_usize << 32,
+            vec![
+                Link::new(Two, 0, u32::MAX - 1),
+                Link::new(Two, 0, u32::MAX - 1)
+            ],
+            Vec::new(),
+        )
+        .link_positions_valid(1));
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/c8e9f14fd371f0ce97d4b5a49680087e13c627a5>
+    #[test]
+    fn serialize_link_rejects_wrapping_and_oob_positions() {
+        let link = Link::new(LinkWidth::Two, 0, u32::MAX);
+        for (link_pos, start, obj_size) in [
+            (usize::MAX, 0, 12),
+            (u32::MAX as usize, 0, 12),
+            (11, 0, 12),
+            (2, usize::MAX - 1, 12),
+            (2, usize::MAX - 2, 12),
+        ] {
+            let mut s = Serializer::new(32).unwrap();
+            s.start_serialize().unwrap();
+            assert_eq!(
+                serialize_link(&mut s, &link, link_pos, start, obj_size, &[0]),
+                Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)
+            );
+            assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_OTHER);
+        }
     }
 
     // The subtable splitters look up and move many links by position. A vertex built from the
@@ -3496,5 +3547,32 @@ pub(crate) mod test {
         );
         assert_eq!(visited.len(), 3);
         assert!(!visited.contains(cov2));
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/4cf1474dfa5ca73c985cb246d95d8214dac4e978>
+    #[test]
+    fn test_modified_distance_uses_full_45_bit_range() {
+        let old_max = 0x7FF_FFFF_FFFF_u64;
+        let max_dist = (i64::MAX >> 18) as u64;
+        let order = 0x3FFFF_u32;
+
+        let make = |distance: u64| Vertex {
+            distance,
+            ..Default::default()
+        };
+
+        // Distances above the old 43-bit clamp stay distinct up to 2^45 - 1,
+        // covering 32-bit link weights across all MAX_SPACES spaces.
+        assert!(make(old_max).modified_distance(order) < make(old_max + 1).modified_distance(0));
+        let space_a = (1_u64 << 32) * (MAX_SPACES as u64 - 1);
+        let space_b = (1_u64 << 32) * (MAX_SPACES as u64);
+        assert!(make(space_a).modified_distance(order) < make(space_b).modified_distance(0));
+        assert!(make(max_dist - 1).modified_distance(order) < make(max_dist).modified_distance(0));
+
+        // Values at and above the 45-bit limit clamp to i64::MAX without
+        // overflowing into the sign bit.
+        assert_eq!(make(max_dist).modified_distance(order), i64::MAX);
+        assert_eq!(make(max_dist + 1).modified_distance(order), i64::MAX);
+        assert_eq!(make(i64::MAX as u64).modified_distance(order), i64::MAX);
     }
 }

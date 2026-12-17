@@ -128,12 +128,10 @@ fn subset_with_offset_type<OffsetType: GvarOffset>(
     if gvar.shared_tuple_count() != 0 && gvar.shared_tuples_offset().is_null() {
         return Err(SubsetError::SubsetTableError(tag));
     }
-    let shared_tuples_offset =
-        if gvar.shared_tuple_count() == 0 || gvar.shared_tuples_offset().is_null() {
-            0_u32
-        } else {
-            header_size + glyph_var_data_offset_array_size
-        };
+    // Always point sharedTuplesOffset at the end of glyphVariationDataOffsets
+    // (even when sharedTupleCount is 0) instead of emitting a null offset.
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/bc678801ce4be8e83c5b7c013fca805ea71a38e4>
+    let shared_tuples_offset = header_size + glyph_var_data_offset_array_size;
 
     //update sharedTuplesOffset, which is of Offset32 type and byte position in gvar is 8..12
     s.copy_assign(8, shared_tuples_offset);
@@ -154,7 +152,7 @@ fn subset_with_offset_type<OffsetType: GvarOffset>(
         .map_err(|_| SubsetError::SubsetTableError(tag))?;
 
     // shared tuples array
-    if shared_tuples_offset > 0 {
+    if gvar.shared_tuple_count() != 0 {
         let offset = gvar.shared_tuples_offset().to_u32() as usize;
         let end = offset
             .checked_add(shared_tuples_size as usize)
