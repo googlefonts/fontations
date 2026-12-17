@@ -9,6 +9,11 @@ use crate::patchmap::{
 /// Checks whether an IFT-encoded font has any patches intersecting a [`SubsetDefinition`].
 #[derive(Clone, Debug, Default)]
 pub struct PatchIntersectionChecker {
+    /// Union of checked, childless, single-axis entries across both tables.
+    ///
+    /// Unlike [`entry_subset_intersects`], each dimension is checked with OR and an empty
+    /// dimension matches nothing (rather than AND with empty acting as a wildcard).
+    unconditional: SubsetDefinition,
     tables: [Vec<IntersectionEntry>; 2],
 }
 
@@ -21,6 +26,27 @@ impl PatchIntersectionChecker {
     /// Returns `true` if [`PatchMap::intersecting_patches`] would return any patches for
     /// `subset_definition`.
     pub fn has_intersecting_patches(&self, subset_definition: &SubsetDefinition) -> bool {
+        if self
+            .unconditional
+            .codepoints
+            .intersects_set(&subset_definition.codepoints)
+        {
+            return true;
+        }
+        if self
+            .unconditional
+            .feature_tags
+            .intersects(&subset_definition.feature_tags)
+        {
+            return true;
+        }
+        if self
+            .unconditional
+            .design_space
+            .intersects(&subset_definition.design_space)
+        {
+            return true;
+        }
         self.tables
             .iter()
             .any(|entries| has_intersecting_entries(entries, subset_definition))
@@ -29,19 +55,27 @@ impl PatchIntersectionChecker {
 
 impl From<PatchMap> for PatchIntersectionChecker {
     fn from(patch_map: PatchMap) -> Self {
-        fn entries_from_table(table: Option<IftTable>) -> Vec<IntersectionEntry> {
-            let mut entries: Vec<IntersectionEntry> = table
-                .map(|t| t.entries.into_iter().map(IntersectionEntry::from).collect())
-                .unwrap_or_default();
-            promote_disjunctive_children(&mut entries);
-            demote_covered_entries(&mut entries);
+        let mut unconditional = SubsetDefinition::empty();
+        let tables = patch_map.tables.map(|table| {
+            let mut entries = entries_from_table(table);
+            collect_unconditional_set(&mut entries, &mut unconditional);
             entries
-        }
+        });
 
         Self {
-            tables: patch_map.tables.map(entries_from_table),
+            unconditional,
+            tables,
         }
     }
+}
+
+fn entries_from_table(table: Option<IftTable>) -> Vec<IntersectionEntry> {
+    let mut entries: Vec<IntersectionEntry> = table
+        .map(|t| t.entries.into_iter().map(IntersectionEntry::from).collect())
+        .unwrap_or_default();
+    promote_disjunctive_children(&mut entries);
+    demote_covered_entries(&mut entries);
+    entries
 }
 
 /// Optimizes top-level checks on accept-all entries that have disjunctive children. Does this by
@@ -98,6 +132,38 @@ fn demote_covered_entries(entries: &mut [IntersectionEntry]) {
             entry.should_check = false;
         }
         is_covered.push(covered_by_children || entry.should_check);
+    }
+}
+
+/// Folds checked, childless, single-axis entries into `unconditional` and disables their top-level
+/// checks.
+fn collect_unconditional_set(
+    entries: &mut [IntersectionEntry],
+    unconditional: &mut SubsetDefinition,
+) {
+    for entry in entries {
+        if !entry.should_check {
+            continue;
+        }
+        if !entry.child_indices.is_empty() {
+            continue;
+        }
+        let has_codepoints = !entry.subset_definition.codepoints.is_empty();
+        let has_feature_tags = !entry.subset_definition.feature_tags.is_empty();
+        let has_design_space = !entry.subset_definition.design_space.is_empty();
+        match (has_codepoints, has_feature_tags, has_design_space) {
+            (true, false, false) => unconditional
+                .codepoints
+                .union(&entry.subset_definition.codepoints),
+            (false, true, false) => unconditional
+                .feature_tags
+                .union(&entry.subset_definition.feature_tags),
+            (false, false, true) => unconditional
+                .design_space
+                .union(&entry.subset_definition.design_space),
+            _ => continue,
+        }
+        entry.should_check = false;
     }
 }
 
