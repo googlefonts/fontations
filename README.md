@@ -5,15 +5,24 @@
 
 # Fontations
 
-This repo contains a number of foundational crates for reading and
-manipulating OpenType font files. It is motivated by a desire to have more
-robust and performant open tools for a variety of font engineering and
-production tasks. For an overview of the motivations, see
-[googlefonts/oxidize][oxidize].
+This repo contains a number of production-quality foundational crates
+for reading and manipulating OpenType font files. It is motivated by
+a desire to have more robust and performant open tools for a variety
+of font engineering and production tasks. For an overview of the
+motivations, see [googlefonts/oxidize][oxidize].
+
+Fontations is used in [Chromium](https://www.chromium.org), [Skia](https://skia.org),
+[Servo](https://github.com/servo/servo),
+[HarfRust](https://github.com/harfbuzz/harfrust),
+[Typst](https://github.com/typst/typst),
+[Slint](https://github.com/slint-ui/slint),
+[cosmic-text](https://github.com/pop-os/cosmic-text),
+[Resvg](https://github.com/linebender/resvg), and
+[egui](https://github.com/emilk/egui).
 
 ## Structure
 
-Currently, this repo contains five main crates: [`font-types`][], [`read-fonts`][],
+This repo contains five main crates: [`font-types`][], [`read-fonts`][],
 [`write-fonts`][], [`skrifa`][], and [`skera`][]:
 
 - [`font-types`][] [![Crates.io](https://img.shields.io/crates/v/font-types.svg)](https://crates.io/crates/font-types) contains common definitions of the core types used in the
@@ -101,28 +110,21 @@ overview of how to use the `font-codegen` crate, see the readme at
 
 ## Fuzzing
 
-* Coverage can be viewed at https://oss-fuzz.com/, and search for "fontations"
-* The `fuzz/` crate in this repo contains our fuzzers
-* fuzzers are implemented using the [`cargo-fuzz`](https://rust-fuzz.github.io/book/cargo-fuzz.html) crate
-* [oss-fuzz](https://github.com/google/oss-fuzz) configuration lives in https://github.com/google/oss-fuzz/tree/master/projects/fontations
-   * [build.sh](https://github.com/google/oss-fuzz/blob/master/projects/fontations/build.sh) looks for `target/x86_64-unknown-linux-gnu/release/fuzz_*`
-   * ^ is meant to mean we can add additional fuzzers to fontations without having to touch oss-fuzz every time
-   * `build.sh` also controls the test corpus, look for the `git clone` lines
-
-To reproduce a fuzzer issue:
-
-1. Download the file from the testcase, e.g. https://oss-fuzz.com/testcase-detail/6213391169945600
-1. Build the fuzzers
-   * `cargo +nightly  fuzz build -O --debug-assertions`
-1. Pass the repro file to the fuzzer
-   * `target/x86_64-unknown-linux-gnu/release/fuzz_skrifa_outline ~/Downloads/clusterfuzz-testcase-minimized-fuzz_skrifa_outline-6213391169945600`
+See [`fuzz/README.md`][fuzzing-docs] for fuzzing details and instructions on
+reproducing fuzzer issues.
 
 ## Performance
 
+Many of the crates provide benchmark suites under a `benches/` directory. Use
+them to guide optimization, but be aware of:
+
+- Noise due to background processes or non-deterministic CPU frequency scaling.
+- Duration: running an entire benchmark suite may take a while.
+
 ### Harfbuzz
 
-https://github.com/harfbuzz/harfbuzz/blob/main/perf/README.md has instructions on
-running harfbuzz benchmarks, including against Fontations.
+https://github.com/harfbuzz/harfbuzz/blob/main/perf/README.md has instructions
+on running harfbuzz benchmarks, including against Fontations.
 
 ## Contributing
 
@@ -147,30 +149,17 @@ See [docs/RELEASE.md][release-docs] for instructions on releasing crates.
 
 ### Chrome
 
-Given a Chrome version:
+Look through [commit history][chrome-fontations-rolls] for the latest
+Fontations roll.
 
-* Find the tag at https://chromium.googlesource.com/chromium/src/
-* Look at the version in `third_party/rust/chromium_crates_io/Cargo.lock`
-
-OR look through commit history for the latest Fontations roll.
-
-## Skia and Chromium builds
-
-An experimental `SkTypeface` implementation based on Fontations exists. This
-build is available in the Skia and Chromium repositories. The goal is to
-eventually use Fontations + Skia in Chromium as a memory-safe font
-backend. Tracking bugs: [Skia](https://crbug.com/skia/14259),
-[Chromium](https://crbug.com/1446251). To build the backends in Skia or Chromium
-follow the instructions below. This process is currently only tested on Linux.
-
-### Skia build
+## Skia build
 
 1. Download Skia https://skia.org/docs/user/download/, including bazelisk
 1. `$ bazelisk build --sandbox_base=/dev/shm --with_fontations //tools/viewer
    //tests:FontationsTest` (to build debug, add `-c dbg` after `build`)
    * You should now have executables at `bazel-bin/tests/FontationsTest` and `bazel-bin/tools/viewer/viewer`
 
-#### Skia Fontations unit tests
+### Skia Fontations unit tests
 
 Build as above, then run the executable to run tests:
 
@@ -180,7 +169,7 @@ OR compile and test in one command:
 
 `$ bazelisk  test --sandbox_base=/dev/shm --with_fontations //tests:FontationsTest`
 
-#### Skia Fontations GM
+### Skia Fontations GM
 
 Build as above then:
 
@@ -189,17 +178,6 @@ Build as above then:
 OR build and run in one command:
 
 `$ bazelisk run --sandbox_base=/dev/shm --with_fontations //tools/viewer -- --slide GM_typeface_fontations_roboto`
-
-### chromium build
-
-1. Follow the instructions for [getting and building
-   Chromium](https://chromium.googlesource.com/chromium/src/+/main/docs/linux/build_instructions.md)
-1. Add `use_typeface_fontations = true` to your `args.gn` using `$ gn args
-   out/<builddir>`
-1. Build Chromium using `autoninja -C out/<builddir> chrome`
-1. Run Chromium using `$ out/<builddir>/chrome`
-1. Go to chrome://flags/#enable-fontations-backend and activate the flag, restart Chrome.
-1. Navigate to any URL, observe web fonts being displayed with Fontations + Skia path rendering.
 
 [codegen-readme]: ./font-codegen/README.md
 [`read-fonts`]: ./read-fonts
@@ -213,3 +191,5 @@ OR build and run in one command:
 [oxidize]: https://github.com/googlefonts/oxidize
 [codegen-tour]: ./docs/codegen-tour.md
 [release-docs]: ./docs/RELEASE.md
+[fuzzing-docs]: ./fuzz/README.md
+[chrome-fontations-rolls]: https://chromium-review.googlesource.com/q/status:merged+project:chromium/src+f:Cargo.lock+%28f:read_fonts+OR+f:skrifa+OR+f:incremental_font_transfer+OR+f:skera+OR+f:font_types+OR+f:write_fonts+OR+f:shared_brotli_patch_decoder%29
