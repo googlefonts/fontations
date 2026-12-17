@@ -2,7 +2,7 @@
 use crate::{
     layout::OpsWalk,
     serialize::{ObjIdx, OffsetWhence, SerializeErrorFlags, SerializeResultEmpty, Serializer},
-    Plan, Subset, SubsetError, SubsetTable,
+    FastHashMap, Plan, Subset, SubsetError, SubsetTable,
 };
 use read_fonts::{
     collections::IntSet,
@@ -17,6 +17,7 @@ use read_fonts::{
     types::{FixedSize, GlyphId, Offset32},
     FontRef, MinByteRange, TableProvider, TopLevelTable,
 };
+use std::hash::BuildHasher;
 use write_fonts::FontBuilder;
 
 /// Bytes the CBDT subsetter may copy out of the source CBDT table, as a multiple of that
@@ -27,12 +28,37 @@ use write_fonts::FontBuilder;
 /// it too.
 const MAX_CBDT_COPY_FACTOR: usize = 64;
 
+struct CbdtDedupEntry {
+    base: usize,
+    len: usize,
+    lstart: usize,
+    lcount: usize,
+    image_format: u16,
+}
+
+// ref: <https://github.com/harfbuzz/harfbuzz/commit/bc1e757db1f62a0b3082f943def627bca3c41775>
+/// Best-effort deduplication cache for emitted CBDT subtable image blocks so
+/// identical subtables (for example across strikes) share one copy of their
+/// CBDT bytes. Cache allocation failures disable further caching rather than
+/// failing or dropping strikes. `Cblc::subset` aborts immediately on any
+/// non-empty strike error without truncating `cbdt_out`, so rollback is not
+/// needed.
+#[derive(Default)]
+struct CbdtDedup {
+    map: FastHashMap<u64, usize>,
+    entries: Vec<CbdtDedupEntry>,
+    lengths: Vec<u32>,
+    disabled: bool,
+}
+
 /// State shared by the subsetting of all strikes of a CBLC table.
 pub(crate) struct CblcSubsetContext {
     /// The CBDT table being written.
     cbdt_out: Vec<u8>,
     /// What is left of the bytes that may be copied out of the source CBDT table.
     cbdt_bytes_left: usize,
+    dedup: CbdtDedup,
+    lengths_scratch: Vec<u32>,
 }
 
 impl CblcSubsetContext {
@@ -45,6 +71,82 @@ impl CblcSubsetContext {
         self.cbdt_bytes_left = bytes_left;
         self.cbdt_out.extend_from_slice(data);
         Ok(())
+    }
+
+    fn disable_dedup(&mut self) {
+        self.dedup = CbdtDedup {
+            disabled: true,
+            ..Default::default()
+        };
+        self.lengths_scratch = Vec::new();
+    }
+
+    fn begin_block(&mut self) -> usize {
+        self.lengths_scratch.clear();
+        self.cbdt_out.len()
+    }
+
+    fn record_length(&mut self, len: u32) {
+        if self.dedup.disabled {
+            return;
+        }
+        if self.lengths_scratch.try_reserve(1).is_err() {
+            self.disable_dedup();
+            return;
+        }
+        self.lengths_scratch.push(len);
+    }
+
+    /// Reuses an earlier CBDT block matching the same `image_format`, per-glyph
+    /// lengths, and bytes appended since `base`, truncating `cbdt_out` back to
+    /// `base` on a hit (keeping `cbdt_bytes_left` charged so shared subtables
+    /// stay bounded by `MAX_CBDT_COPY_FACTOR`). Otherwise caches the block.
+    fn finish_block(&mut self, image_format: u16, base: usize) -> Option<u32> {
+        if self.dedup.disabled || self.cbdt_out.len() <= base {
+            return None;
+        }
+        let (prefix, block) = self.cbdt_out.split_at(base);
+        let lengths = self.lengths_scratch.as_slice();
+        let key = self
+            .dedup
+            .map
+            .hasher()
+            .hash_one((image_format, block, lengths));
+        if let Some(&idx) = self.dedup.map.get(&key) {
+            let entry = &self.dedup.entries[idx];
+            if entry.image_format == image_format
+                && entry.len == block.len()
+                && self.dedup.lengths[entry.lstart..entry.lstart + entry.lcount] == *lengths
+                && &prefix[entry.base..entry.base + entry.len] == block
+            {
+                let shared_base = entry.base as u32;
+                self.cbdt_out.truncate(base);
+                return Some(shared_base);
+            }
+            // Keep the existing entry on hash collision rather than appending
+            // unreachable entries/lengths under a deterministic seed.
+            return None;
+        }
+        let block_len = block.len();
+        if self.dedup.entries.try_reserve(1).is_err()
+            || self.dedup.lengths.try_reserve(lengths.len()).is_err()
+            || self.dedup.map.try_reserve(1).is_err()
+        {
+            self.disable_dedup();
+            return None;
+        }
+        let lstart = self.dedup.lengths.len();
+        self.dedup.lengths.extend_from_slice(lengths);
+        let idx = self.dedup.entries.len();
+        self.dedup.entries.push(CbdtDedupEntry {
+            base,
+            len: block_len,
+            lstart,
+            lcount: lengths.len(),
+            image_format,
+        });
+        self.dedup.map.insert(key, idx);
+        None
     }
 }
 
@@ -112,9 +214,18 @@ impl Subset for Cblc<'_> {
             .len()
             .saturating_mul(MAX_CBDT_COPY_FACTOR)
             .min((u32::MAX as usize).saturating_sub(cbdt_out.len()));
+        let single_subtable = bitmapsize_records.len() <= 1
+            && bitmapsize_records
+                .first()
+                .is_none_or(|b| b.number_of_index_subtables() <= 1);
         let mut context = CblcSubsetContext {
             cbdt_out,
             cbdt_bytes_left,
+            dedup: CbdtDedup {
+                disabled: single_subtable,
+                ..Default::default()
+            },
+            lengths_scratch: Vec::new(),
         };
         s.set_layout_walk(OpsWalk::new(self.offset_data()));
 
@@ -438,10 +549,11 @@ impl<'a> SubsetTable<'a> for IndexSubtable1<'a> {
 
         let init_len = s.length();
         s.embed(self.index_format())?;
-        s.embed(self.image_format())?;
+        let image_format = self.image_format();
+        s.embed(image_format)?;
 
-        let image_offset = context.cbdt_out.len() as u32;
-        s.embed(image_offset)?;
+        let image_offset = context.begin_block();
+        let image_offset_pos = s.embed(image_offset as u32)?;
 
         let mut start_glyph = None;
 
@@ -457,6 +569,7 @@ impl<'a> SubsetTable<'a> for IndexSubtable1<'a> {
             if start_glyph.is_some() {
                 while last < new_gid.to_u32() {
                     s.embed(cur_offset)?;
+                    context.record_length(0);
                     last += 1;
                 }
             }
@@ -467,6 +580,7 @@ impl<'a> SubsetTable<'a> for IndexSubtable1<'a> {
                 } else {
                     // add skip glyph that has no image data
                     s.embed(cur_offset)?;
+                    context.record_length(0);
                 }
             } else {
                 if start_glyph.is_none() {
@@ -489,6 +603,7 @@ impl<'a> SubsetTable<'a> for IndexSubtable1<'a> {
                 };
 
                 context.copy_image(s, glyph_data)?;
+                context.record_length(len);
                 // add offset for glyph
                 s.embed(cur_offset)?;
                 // the new CBDT table fits 32 bit offsets
@@ -503,6 +618,10 @@ impl<'a> SubsetTable<'a> for IndexSubtable1<'a> {
                 s.embed(cur_offset)?;
                 break;
             }
+        }
+
+        if let Some(shared_offset) = context.finish_block(image_format, image_offset) {
+            s.copy_assign(image_offset_pos, shared_offset);
         }
 
         let len = s.length() - init_len;
@@ -555,10 +674,11 @@ impl<'a> SubsetTable<'a> for IndexSubtable3<'a> {
 
         let init_len = s.length();
         s.embed(self.index_format())?;
-        s.embed(self.image_format())?;
+        let image_format = self.image_format();
+        s.embed(image_format)?;
 
-        let image_offset = context.cbdt_out.len() as u32;
-        s.embed(image_offset)?;
+        let image_offset = context.begin_block();
+        let image_offset_pos = s.embed(image_offset as u32)?;
 
         let mut start_glyph = None;
 
@@ -575,6 +695,7 @@ impl<'a> SubsetTable<'a> for IndexSubtable3<'a> {
             if start_glyph.is_some() {
                 while last < new_gid.to_u32() {
                     s.embed(cur_offset)?;
+                    context.record_length(0);
                     num_offsets += 1;
                     last += 1;
                 }
@@ -586,6 +707,7 @@ impl<'a> SubsetTable<'a> for IndexSubtable3<'a> {
                 } else {
                     // add skip glyph that has no image data
                     s.embed(cur_offset)?;
+                    context.record_length(0);
                     num_offsets += 1;
                 }
             } else {
@@ -606,6 +728,7 @@ impl<'a> SubsetTable<'a> for IndexSubtable3<'a> {
                 };
 
                 context.copy_image(s, glyph_data)?;
+                context.record_length(u32::from(len));
                 // add offset for glyph
                 s.embed(cur_offset)?;
                 // Ascending source offsets keep the images of a subtable within 16 bit
@@ -628,6 +751,10 @@ impl<'a> SubsetTable<'a> for IndexSubtable3<'a> {
         //pad for 32-bit alignment if needed
         if num_offsets % 2 == 1 {
             s.embed(0_u16)?;
+        }
+
+        if let Some(shared_offset) = context.finish_block(image_format, image_offset) {
+            s.copy_assign(image_offset_pos, shared_offset);
         }
 
         let len = s.length() - init_len;
@@ -901,8 +1028,10 @@ mod test {
         s.end_serialize();
 
         let subsetted_data = s.copy_bytes();
-        let expected_bytes: [u8; 208] = [
-            0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x9C, 0x00, 0x00,
+        // Both strikes have identical CBDT image blocks (at 0x0856 and 0x0004), so their
+        // image blocks and the 52-byte IndexSubtableList at offset 0x68 are shared.
+        let expected_bytes: [u8; 156] = [
+            0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x68, 0x00, 0x00,
             0x00, 0x34, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x65, 0xE5, 0x88, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0xE5, 0x88, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x03, 0xD2, 0xD2, 0x20, 0x01,
@@ -911,12 +1040,9 @@ mod test {
             0x65, 0xE5, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
             0x00, 0x03, 0x6D, 0x6D, 0x20, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x10,
             0x00, 0x03, 0x00, 0x03, 0x00, 0x00, 0x00, 0x24, 0x00, 0x01, 0x00, 0x11, 0x00, 0x00,
-            0x21, 0xB5, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xA6, 0x00, 0x00, 0x11, 0x0D,
-            0x00, 0x01, 0x00, 0x11, 0x00, 0x00, 0x19, 0x63, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x08, 0x52, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x10, 0x00, 0x03, 0x00, 0x03,
-            0x00, 0x00, 0x00, 0x24, 0x00, 0x01, 0x00, 0x11, 0x00, 0x00, 0x08, 0x56, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x03, 0xA6, 0x00, 0x00, 0x11, 0x0D, 0x00, 0x01, 0x00, 0x11,
-            0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x52,
+            0x08, 0x56, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xA6, 0x00, 0x00, 0x11, 0x0D,
+            0x00, 0x01, 0x00, 0x11, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x08, 0x52,
         ];
         assert_eq!(subsetted_data, expected_bytes);
     }
@@ -1384,5 +1510,77 @@ mod test {
             assert_eq!(cblc_bytes, [0x00, 0x03, 0x00, 0x00, 0, 0, 0, 0]);
             assert_eq!(cbdt_bytes, [0x00, 0x03, 0x00, 0x00]);
         }
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/bc1e757db1f62a0b3082f943def627bca3c41775>
+    #[test]
+    fn deduplicates_identical_cbdt_subtable_blocks() {
+        let mut ctx = CblcSubsetContext {
+            cbdt_out: vec![0x00, 0x03, 0x00, 0x00],
+            cbdt_bytes_left: 100,
+            dedup: CbdtDedup::default(),
+            lengths_scratch: Vec::new(),
+        };
+        let mut s = Serializer::new(64).unwrap();
+        s.start_serialize().unwrap();
+
+        let mut emit =
+            |ctx: &mut CblcSubsetContext, image_format: u16, images: &[&[u8]]| -> Option<u32> {
+                let base = ctx.begin_block();
+                for img in images {
+                    if !img.is_empty() {
+                        ctx.copy_image(&mut s, img).unwrap();
+                    }
+                    ctx.record_length(img.len() as u32);
+                }
+                ctx.finish_block(image_format, base)
+            };
+
+        // First block is appended at offset 4.
+        assert_eq!(emit(&mut ctx, 17, &[&[1, 2], &[3, 4]]), None);
+        assert_eq!(ctx.cbdt_out.len(), 8);
+        assert_eq!(ctx.cbdt_bytes_left, 96);
+
+        // Identical format, lengths, and bytes reuse offset 4 without growing cbdt_out,
+        // while keeping cbdt_bytes_left charged.
+        assert_eq!(emit(&mut ctx, 17, &[&[1, 2], &[3, 4]]), Some(4));
+        assert_eq!(ctx.cbdt_out.len(), 8);
+        assert_eq!(ctx.cbdt_bytes_left, 92);
+
+        // Same concatenated bytes with different per-glyph lengths are not shared.
+        assert_eq!(emit(&mut ctx, 17, &[&[1], &[2, 3, 4]]), None);
+        assert_eq!(ctx.cbdt_out.len(), 12);
+
+        // Same bytes and lengths with a different image format are not shared.
+        assert_eq!(emit(&mut ctx, 18, &[&[1, 2], &[3, 4]]), None);
+        assert_eq!(ctx.cbdt_out.len(), 16);
+
+        // A hash collision against a different cached block leaves the block
+        // unshared and does not append orphaned entries or lengths.
+        let colliding_key = ctx.dedup.map.hasher().hash_one((
+            17_u16,
+            [9_u8, 8, 7, 6].as_slice(),
+            [4_u32].as_slice(),
+        ));
+        ctx.dedup.map.insert(colliding_key, 0);
+        let entries_before = ctx.dedup.entries.len();
+        let lengths_before = ctx.dedup.lengths.len();
+        assert_eq!(emit(&mut ctx, 17, &[&[9, 8, 7, 6]]), None);
+        assert_eq!(ctx.cbdt_out.len(), 20);
+        assert_eq!(ctx.dedup.entries.len(), entries_before);
+        assert_eq!(ctx.dedup.lengths.len(), lengths_before);
+        assert_eq!(ctx.dedup.map.get(&colliding_key), Some(&0));
+
+        // Once disabled (e.g. after a cache allocation failure), buffers are
+        // released and subsequent blocks stay unshared.
+        ctx.disable_dedup();
+        assert!(ctx.dedup.disabled);
+        assert!(ctx.dedup.map.is_empty());
+        assert!(ctx.dedup.entries.is_empty());
+        assert!(ctx.dedup.lengths.is_empty());
+        assert!(ctx.lengths_scratch.is_empty());
+        assert_eq!(emit(&mut ctx, 17, &[&[1, 2], &[3, 4]]), None);
+        assert_eq!(ctx.cbdt_out.len(), 24);
+        assert!(!s.in_error());
     }
 }
