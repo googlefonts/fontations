@@ -114,23 +114,31 @@ impl<'a> SubsetTable<'a> for VariationRegionList<'a> {
         s: &mut Serializer,
         region_map: &IncBiMap,
     ) -> Result<(), SerializeErrorFlags> {
+        // VariationRegionList.regionCount must be less than 32,768.
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/a945625923036dc640158dc6828c2fd99eab384c>
+        let Some(region_count) = u16::try_from(region_map.len())
+            .ok()
+            .filter(|&n| n <= 0x7FFF)
+        else {
+            return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW));
+        };
+
         let axis_count = self.axis_count();
         s.embed(axis_count)?;
-
-        let region_count = region_map.len() as u16;
         s.embed(region_count)?;
 
         if region_count == 0 {
             return Ok(());
         }
-        //Fixed size of a VariationRegion
-        let var_region_size = 3 * axis_count as usize * F2Dot14::RAW_BYTE_LEN;
-        if var_region_size.checked_mul(region_count as usize).is_none() {
-            return Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER);
-        }
+        // Fixed size of a VariationRegion (at most 6 * 65,535 = 393,210 bytes).
+        let var_region_size = 3 * u32::from(axis_count) * F2Dot14::RAW_BYTE_LEN as u32;
+        let Some(subset_var_regions_size) = var_region_size.checked_mul(u32::from(region_count))
+        else {
+            return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW));
+        };
 
-        let subset_var_regions_size = var_region_size * region_count as usize;
-        let var_regions_pos = s.allocate_size(subset_var_regions_size, false)?;
+        let var_region_size = var_region_size as usize;
+        let var_regions_pos = s.allocate_size(subset_var_regions_size as usize, false)?;
 
         let src_region_count = self.region_count() as u32;
         let Some(src_var_regions_bytes) = self
@@ -216,7 +224,10 @@ impl<'a> SubsetTable<'a> for ItemVariationData<'_> {
         args: (&IncBiMap, &IncBiMap),
     ) -> Result<(), SerializeErrorFlags> {
         let (inner_map, region_map) = args;
-        let new_item_count = inner_map.len() as u16;
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/91085cd9904aaba9b529f3e3ffaa6da4bcb7f89f>
+        let Ok(new_item_count) = u16::try_from(inner_map.len()) else {
+            return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW));
+        };
         s.embed(new_item_count)?;
 
         // optimize word count
@@ -753,5 +764,105 @@ mod test {
         ];
 
         assert_eq!(subsetted_data, expected_bytes);
+    }
+
+    #[test]
+    fn rejects_var_region_list_count_above_max() {
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/a945625923036dc640158dc6828c2fd99eab384c>
+        let plan = Plan::default();
+        let region_map: IncBiMap = (0..0x7FFF_u32).collect();
+        let bytes = BeBuffer::new().extend([0_u16, 0x7FFF]).to_vec();
+        let region_list = VariationRegionList::read(FontData::new(&bytes)).unwrap();
+
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(region_list.subset(&plan, &mut s, &region_map), Ok(()));
+        assert!(!s.in_error());
+        s.end_serialize();
+        let out = s.copy_bytes();
+        let subset = VariationRegionList::read(FontData::new(&out)).unwrap();
+        assert_eq!(subset.region_count(), 0x7FFF);
+
+        let bytes = BeBuffer::new().extend([0_u16, 0x8000]).to_vec();
+        let region_list = VariationRegionList::read(FontData::new(&bytes)).unwrap();
+        let mut region_map = region_map;
+        region_map.add(0x7FFF);
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            region_list.subset(&plan, &mut s, &region_map),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW)
+        );
+        assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW);
+
+        // Also ensure counts above u16::MAX do not truncate into range.
+        region_map.extend(0x8000..=u16::MAX as u32);
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            region_list.subset(&plan, &mut s, &region_map),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW)
+        );
+        assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW);
+    }
+
+    #[test]
+    fn rejects_var_region_list_byte_size_overflow() {
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/a945625923036dc640158dc6828c2fd99eab384c>
+        // 65,535 * 6 = 393,210 bytes per region:
+        // 10,922 * 393,210 = 4,294,639,620 <= u32::MAX (hits OUT_OF_ROOM)
+        // 10,923 * 393,210 = 4,295,032,830 > u32::MAX (hits INT_OVERFLOW)
+        let plan = Plan::default();
+        let bytes = BeBuffer::new().extend([u16::MAX, 10_923]).to_vec();
+        let region_list = VariationRegionList::read(FontData::new(&bytes)).unwrap();
+        let mut region_map: IncBiMap = (0..10_922_u32).collect();
+
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            region_list.subset(&plan, &mut s, &region_map),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_OUT_OF_ROOM)
+        );
+        assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_OUT_OF_ROOM);
+
+        region_map.add(10_922);
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            region_list.subset(&plan, &mut s, &region_map),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW)
+        );
+        assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW);
+    }
+
+    #[test]
+    fn rejects_var_data_item_count_overflow() {
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/91085cd9904aaba9b529f3e3ffaa6da4bcb7f89f>
+        let plan = Plan::default();
+        let bytes = BeBuffer::new().extend([0_u16, 0, 0]).to_vec();
+        let var_data = ItemVariationData::read(FontData::new(&bytes)).unwrap();
+        let region_map = IncBiMap::default();
+        let mut inner_map: IncBiMap = (0..u16::MAX as u32).collect();
+
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            var_data.subset(&plan, &mut s, (&inner_map, &region_map)),
+            Ok(())
+        );
+        assert!(!s.in_error());
+        s.end_serialize();
+        let out = s.copy_bytes();
+        let subset = ItemVariationData::read(FontData::new(&out)).unwrap();
+        assert_eq!(subset.item_count(), u16::MAX);
+
+        inner_map.add(u16::MAX as u32);
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            var_data.subset(&plan, &mut s, (&inner_map, &region_map)),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW)
+        );
+        assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW);
     }
 }
