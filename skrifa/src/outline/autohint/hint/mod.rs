@@ -1,6 +1,7 @@
 //! Entry point to hinting algorithm.
 
 mod edges;
+mod separation;
 mod outline;
 
 use super::{
@@ -141,6 +142,11 @@ fn hint_outline_impl(
         outline::align_edge_points(outline, &axis, group, scale);
         outline::align_strong_points(outline, &mut axis, recorder.as_deref_mut());
         outline::align_weak_points(outline, dim);
+        if dim == Dimension::Vertical
+            && glyph_style.map(|style| style.is_dot_adjust()).unwrap_or(false)
+        {
+            separation::apply_dot_separation(outline, &scaled_metrics.axes[dim].blues);
+        }
         if dim == Dimension::Horizontal && axis.edges.len() > 1 {
             let left = axis.edges.first().unwrap();
             let right = axis.edges.last().unwrap();

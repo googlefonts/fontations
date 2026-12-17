@@ -20,6 +20,8 @@ impl GlyphStyle {
     // A non-base character, perhaps more commonly referred to as a "mark"
     const NON_BASE: u16 = 0x100;
     const DIGIT: u16 = 0x200;
+    /// Glyph is the dot of `i` or `j`, which may be separated from its stem.
+    const DOT_ADJUST: u16 = 0x400;
     // Used as intermediate state to mark when a glyph appears as GSUB output
     // for a given script
     const FROM_GSUB_OUTPUT: u16 = 0x8000;
@@ -44,6 +46,11 @@ impl GlyphStyle {
     /// Returns true if this glyph is a digit.
     pub const fn is_digit(self) -> bool {
         self.0 & Self::DIGIT != 0
+    }
+
+    /// Returns true if this glyph is `i` or `j`, whose dot may need separating.
+    pub const fn is_dot_adjust(self) -> bool {
+        self.0 & Self::DOT_ADJUST != 0
     }
 
     /// Returns the associated style class for this glyph.
@@ -248,6 +255,17 @@ impl GlyphStyleMap {
                 .and_then(|gid| map.styles.get_mut(gid.to_u32() as usize))
             {
                 style.0 |= GlyphStyle::DIGIT;
+            }
+        }
+        // Mark `i` and `j` so their dots can be separated from the stem, as
+        // FreeType's `af_adjustment_database` does for these two codepoints.
+        for dotted_char in ['i', 'j'] {
+            if let Some(style) = shaper
+                .context()
+                .map(dotted_char as u32)
+                .and_then(|gid| map.styles.get_mut(gid.to_u32() as usize))
+            {
+                style.0 |= GlyphStyle::DOT_ADJUST;
             }
         }
         map
