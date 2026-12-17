@@ -143,6 +143,28 @@ fn empty_shared_tuples_offset_points_after_glyph_offsets() {
     }
 }
 
+// ref: <https://github.com/harfbuzz/harfbuzz/commit/1c0a3a14d35ec6695e9b914ad04987536f40e9e2>
+#[test]
+fn short_offset_padding_uses_zero_byte() {
+    let odd_large = vec![0xABu8; 0x1FFFF];
+    for wide in [false, true] {
+        // Odd-length payload downgraded from long to short offsets gets one 0x00 pad byte.
+        let payload = [0x11u8, 0x22, 0x33];
+        let output = subset(&input(wide, 3, 1, 0, &payload), wide, 2, false).unwrap();
+        let table = read(&output, wide);
+        assert!(!table.flags().contains(GvarFlags::LONG_OFFSETS));
+        let data_start = table.glyph_variation_data_array_offset() as usize;
+        assert_eq!(&output[data_start..], &[0x11, 0x22, 0x33, 0x00]);
+
+        // Odd-length payload staying in long offsets is not padded.
+        let output = subset(&input(wide, 3, 1, 0, &odd_large), wide, 2, false).unwrap();
+        let table = read(&output, wide);
+        assert!(table.flags().contains(GvarFlags::LONG_OFFSETS));
+        let data_start = table.glyph_variation_data_array_offset() as usize;
+        assert_eq!(&output[data_start..], odd_large.as_slice());
+    }
+}
+
 #[test]
 fn extended_gvar_rejects_unrepresentable_output_counts() {
     for (wide, count) in [(false, 65536), (true, 0x1000000)] {
