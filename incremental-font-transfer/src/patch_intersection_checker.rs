@@ -2,9 +2,7 @@
 
 use read_fonts::{FontRef, ReadError};
 
-use crate::patchmap::{
-    entry_subset_intersects, ChildMatchMode, Entry, IftTable, PatchMap, SubsetDefinition,
-};
+use crate::patchmap::{entry_subset_intersects, ChildMatchMode, Entry, PatchMap, SubsetDefinition};
 
 /// Checks whether an IFT-encoded font has any patches intersecting a [`SubsetDefinition`].
 #[derive(Clone, Debug, Default)]
@@ -57,9 +55,8 @@ impl From<PatchMap> for PatchIntersectionChecker {
     fn from(patch_map: PatchMap) -> Self {
         let mut unconditional = SubsetDefinition::empty();
         let tables = patch_map.tables.map(|table| {
-            let mut entries = entries_from_table(table);
-            collect_unconditional_set(&mut entries, &mut unconditional);
-            entries
+            let entries: Vec<Entry> = table.map(|t| t.entries).unwrap_or_default();
+            EntryOptimizer::optimize(entries, &mut unconditional)
         });
 
         Self {
@@ -69,101 +66,117 @@ impl From<PatchMap> for PatchIntersectionChecker {
     }
 }
 
-fn entries_from_table(table: Option<IftTable>) -> Vec<IntersectionEntry> {
-    let mut entries: Vec<IntersectionEntry> = table
-        .map(|t| t.entries.into_iter().map(IntersectionEntry::from).collect())
-        .unwrap_or_default();
-    promote_disjunctive_children(&mut entries);
-    demote_covered_entries(&mut entries);
-    entries
+struct EntryOptimizer {
+    entries: Vec<IntersectionEntry>,
 }
 
-/// Optimizes top-level checks on accept-all entries that have disjunctive children. Does this by
-/// demoting the parent and promoting the children.
-fn promote_disjunctive_children(mut entries: &mut [IntersectionEntry]) {
-    fn should_promote(entry: &IntersectionEntry) -> bool {
-        entry.should_check
-            && entry.accepts_all_subsets()
-            && entry.child_match_mode == ChildMatchMode::Disjunctive
-            && !entry.child_indices.is_empty()
+impl EntryOptimizer {
+    fn optimize(
+        entries: Vec<Entry>,
+        unconditional: &mut SubsetDefinition,
+    ) -> Vec<IntersectionEntry> {
+        let mut optimizer = Self::new(entries);
+        optimizer.promote_disjunctive_children();
+        optimizer.demote_covered_entries();
+        optimizer.collect_unconditional_set(unconditional);
+        optimizer.into_entries()
     }
 
-    // Walk back to front via `split_last_mut`: children always have lower indices per
-    // `PatchMap::new`, so this gives disjoint mutable access to `prior` while collapsing chained
-    // disjunctive entries in a single pass.
-    while let Some((entry, prior)) = entries.split_last_mut() {
-        entries = prior;
-        if !should_promote(entry) {
-            continue;
+    fn new(entries: Vec<Entry>) -> Self {
+        Self {
+            entries: entries.into_iter().map(IntersectionEntry::from).collect(),
         }
-        entry.should_check = false;
-        for child_index in entry.child_indices.iter() {
-            if let Some(child) = entries.get_mut(*child_index) {
-                child.should_check = true;
+    }
+
+    fn into_entries(self) -> Vec<IntersectionEntry> {
+        self.entries
+    }
+
+    /// Optimizes top-level checks on accept-all entries that have disjunctive children. Does this by
+    /// demoting the parent and promoting the children.
+    fn promote_disjunctive_children(&mut self) {
+        fn should_promote(entry: &IntersectionEntry) -> bool {
+            entry.should_check
+                && entry.accepts_all_subsets()
+                && entry.child_match_mode == ChildMatchMode::Disjunctive
+                && !entry.child_indices.is_empty()
+        }
+
+        // Walk back to front via `split_last_mut`: children always have lower indices per
+        // `PatchMap::new`, so this gives disjoint mutable access to `prior` while collapsing chained
+        // disjunctive entries in a single pass.
+        let mut entries = self.entries.as_mut_slice();
+        while let Some((entry, prior)) = entries.split_last_mut() {
+            entries = prior;
+            if !should_promote(entry) {
+                continue;
+            }
+            entry.should_check = false;
+            for child_index in entry.child_indices.iter() {
+                if let Some(child) = entries.get_mut(*child_index) {
+                    child.should_check = true;
+                }
             }
         }
     }
-}
 
-/// Optimizes top-level checks on entries covered by their children.
-///
-/// Does this by demoting entries from top-level checks when they can only match if an earlier
-/// checked entry also matches.
-fn demote_covered_entries(entries: &mut [IntersectionEntry]) {
-    fn is_covered_by_children(entry: &IntersectionEntry, is_covered: &[bool]) -> bool {
-        if entry.child_indices.is_empty() {
-            return false;
+    /// Optimizes top-level checks on entries covered by their children.
+    ///
+    /// Does this by demoting entries from top-level checks when they can only match if an earlier
+    /// checked entry also matches.
+    fn demote_covered_entries(&mut self) {
+        fn is_covered_by_children(entry: &IntersectionEntry, is_covered: &[bool]) -> bool {
+            if entry.child_indices.is_empty() {
+                return false;
+            }
+            let child_covered = |&i: &usize| is_covered.get(i).copied().unwrap_or(false);
+            match entry.child_match_mode {
+                // All children must match, so matching on any covered child suffices.
+                ChildMatchMode::Conjunctive => entry.child_indices.iter().any(child_covered),
+                // Only one child needs to match, so all children must be covered.
+                ChildMatchMode::Disjunctive => entry.child_indices.iter().all(child_covered),
+            }
         }
-        let child_covered = |&i: &usize| is_covered.get(i).copied().unwrap_or(false);
-        match entry.child_match_mode {
-            // All children must match, so matching on any covered child suffices.
-            ChildMatchMode::Conjunctive => entry.child_indices.iter().any(child_covered),
-            // Only one child needs to match, so all children must be covered.
-            ChildMatchMode::Disjunctive => entry.child_indices.iter().all(child_covered),
+        // Walk front to back since children always have lower indices per `PatchMap::new`, so every
+        // child's coverage is finalized before its parent is visited (including disjunctive entries
+        // whose children were promoted).
+        let mut is_covered = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.iter_mut() {
+            let covered_by_children = is_covered_by_children(entry, &is_covered);
+            if covered_by_children {
+                entry.should_check = false;
+            }
+            is_covered.push(covered_by_children || entry.should_check);
         }
     }
-    // Walk front to back since children always have lower indices per `PatchMap::new`, so every
-    // child's coverage is finalized before its parent is visited (including disjunctive entries
-    // whose children were promoted).
-    let mut is_covered = Vec::with_capacity(entries.len());
-    for entry in entries.iter_mut() {
-        let covered_by_children = is_covered_by_children(entry, &is_covered);
-        if covered_by_children {
+
+    /// Folds checked, childless, single-axis entries into `unconditional` and disables their top-level
+    /// checks.
+    fn collect_unconditional_set(&mut self, unconditional: &mut SubsetDefinition) {
+        for entry in self.entries.iter_mut() {
+            if !entry.should_check {
+                continue;
+            }
+            if !entry.child_indices.is_empty() {
+                continue;
+            }
+            let has_codepoints = !entry.subset_definition.codepoints.is_empty();
+            let has_feature_tags = !entry.subset_definition.feature_tags.is_empty();
+            let has_design_space = !entry.subset_definition.design_space.is_empty();
+            match (has_codepoints, has_feature_tags, has_design_space) {
+                (true, false, false) => unconditional
+                    .codepoints
+                    .union(&entry.subset_definition.codepoints),
+                (false, true, false) => unconditional
+                    .feature_tags
+                    .union(&entry.subset_definition.feature_tags),
+                (false, false, true) => unconditional
+                    .design_space
+                    .union(&entry.subset_definition.design_space),
+                _ => continue,
+            }
             entry.should_check = false;
         }
-        is_covered.push(covered_by_children || entry.should_check);
-    }
-}
-
-/// Folds checked, childless, single-axis entries into `unconditional` and disables their top-level
-/// checks.
-fn collect_unconditional_set(
-    entries: &mut [IntersectionEntry],
-    unconditional: &mut SubsetDefinition,
-) {
-    for entry in entries {
-        if !entry.should_check {
-            continue;
-        }
-        if !entry.child_indices.is_empty() {
-            continue;
-        }
-        let has_codepoints = !entry.subset_definition.codepoints.is_empty();
-        let has_feature_tags = !entry.subset_definition.feature_tags.is_empty();
-        let has_design_space = !entry.subset_definition.design_space.is_empty();
-        match (has_codepoints, has_feature_tags, has_design_space) {
-            (true, false, false) => unconditional
-                .codepoints
-                .union(&entry.subset_definition.codepoints),
-            (false, true, false) => unconditional
-                .feature_tags
-                .union(&entry.subset_definition.feature_tags),
-            (false, false, true) => unconditional
-                .design_space
-                .union(&entry.subset_definition.design_space),
-            _ => continue,
-        }
-        entry.should_check = false;
     }
 }
 
