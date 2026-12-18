@@ -283,7 +283,7 @@ impl Engine<'_> {
             return Ok(());
         }
         if gs.zp1.is_twilight() {
-            *gs.zp1_mut().point_mut(point_ix)? = gs.zp0().original(gs.rp0)?;
+            *gs.zp1_mut().original_mut(point_ix)? = gs.zp0().original(gs.rp0)?;
             gs.move_original(gs.zp1, point_ix, distance)?;
             *gs.zp1_mut().point_mut(point_ix)? = gs.zp1().original(point_ix)?;
         }
@@ -1210,6 +1210,36 @@ mod tests {
         engine.value_stack.push(0).unwrap();
         engine.op_msirp(1).unwrap();
         assert_eq!(engine.graphics.rp0, 4);
+    }
+
+    #[test]
+    fn msirp_twilight_uses_reference_original() {
+        let mut mock = MockEngine::new();
+        let mut engine = mock.engine();
+        engine.graphics.zp0 = ZonePointer::Glyph;
+        engine.graphics.zp1 = ZonePointer::Twilight;
+        engine.graphics.rp0 = 2;
+        engine.op_svtca(0).unwrap(); // Move along y.
+        *engine.graphics.zp0_mut().original_mut(2).unwrap() =
+            Point::new(32, 128).map(F26Dot6::from_bits);
+        engine.set_point_f26dot6(1, 2, (32, 160));
+        *engine.graphics.zp1_mut().original_mut(1).unwrap() =
+            Point::new(7, 9).map(F26Dot6::from_bits);
+
+        engine.value_stack.push(1).unwrap();
+        engine.value_stack.push(64).unwrap();
+        engine.op_msirp(Opcode::MSIRP0 as _).unwrap();
+
+        // The original and current positions follow their respective reference positions.
+        let zone = engine.graphics.zp1();
+        assert_eq!(
+            zone.original(1).unwrap().map(F26Dot6::to_bits),
+            Point::new(32, 192)
+        );
+        assert_eq!(
+            zone.point(1).unwrap().map(F26Dot6::to_bits),
+            Point::new(32, 224)
+        );
     }
 
     #[test]
