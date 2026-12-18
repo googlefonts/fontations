@@ -1506,6 +1506,38 @@ mod tests {
         assert_eq!(outline.points, PHANTOM_POINT_COUNT);
     }
 
+    // Some subsetters write glyphs out of order, so that the offset after a
+    // glyph's own is lower. FreeType draws those glyphs.
+    #[test]
+    fn glyphs_with_descending_loca_offsets() {
+        use font_test_data::{bebuffer::BeBuffer, extended::simple_glyph};
+        let font = FontRef::new(font_test_data::GLYF_COMPONENTS).unwrap();
+        let triangle = simple_glyph(&[(0, 0, 1), (10, 0, 1), (10, 10, 1)]);
+        let composite = BeBuffer::new()
+            .push(-1i16) // negative signifies composite
+            .extend([0i16; 4]) // bbox
+            .push(CompositeGlyphFlags::ARGS_ARE_XY_VALUES)
+            .push(1u16) // component gid
+            .extend([0u8; 2]); // x/y offset
+                               // The composite is glyph 0 and its component glyph 1, stored in the
+                               // opposite order after a glyph that nothing refers to.
+        let component_start = triangle.len() as u32;
+        let composite_start = component_start * 2;
+        let glyf_buf = BeBuffer::new()
+            .extend(triangle.iter().copied())
+            .extend(triangle.iter().copied())
+            .extend(composite.data().iter().copied());
+        let loca_buf = BeBuffer::new().extend([composite_start, component_start, 0]);
+        let mut outlines = Outlines::new(&font).unwrap();
+        outlines.glyf = Glyf::read(glyf_buf.data().into()).unwrap();
+        outlines.loca = Loca::read(loca_buf.data().into(), true).unwrap();
+        for gid in [0, 1] {
+            let outline = outlines.outline(GlyphId::new(gid)).unwrap();
+            assert!(outline.glyph.is_some(), "glyph {gid}");
+            assert_eq!(outline.points, 3 + PHANTOM_POINT_COUNT, "glyph {gid}");
+        }
+    }
+
     // fuzzer overflow for composite glyph with too many components.
     // <https://issues.oss-fuzz.com/issues/391753684
     #[test]

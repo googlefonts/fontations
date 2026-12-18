@@ -68,7 +68,15 @@ impl<'a> Loca<'a> {
         if start == end {
             return Some(LocaGlyph::Empty);
         }
-        let data = glyf.offset_data().slice(start as usize..end as usize)?;
+        let glyf_data = glyf.offset_data();
+        let data = if end < start {
+            // The offsets should ascend, but some subsetters write glyphs out
+            // of order. The next offset then says nothing about this glyph's
+            // length, so bound it by the end of the table, as FreeType does.
+            glyf_data.split_off(start as usize)?
+        } else {
+            glyf_data.slice(start as usize..end as usize)?
+        };
         super::glyf::Glyph::read(data).ok().map(LocaGlyph::Glyph)
     }
 
@@ -141,7 +149,13 @@ mod tests {
     use font_test_data::bebuffer::BeBuffer;
     use types::Scalar;
 
-    use super::Loca;
+    use super::{Loca, LocaGlyph};
+    use crate::{
+        tables::glyf::{Glyf, Glyph},
+        FontRead,
+    };
+    use font_test_data::extended::simple_glyph;
+    use types::GlyphId;
 
     fn to_loca_bytes<T: Scalar + Copy>(values: &[T]) -> (BeBuffer, bool) {
         let value_num_bytes = std::mem::size_of::<T>();
@@ -187,5 +201,44 @@ mod tests {
         check_loca_sorting(&[1, 3, 2], false);
         check_loca_sorting(&[2, 1, 3], false);
         check_loca_sorting(&[1, 2, 3, 2, 7], false);
+    }
+
+    /// The number of points of a glyph, or `None` where it is unreadable.
+    fn point_count(loca: &Loca, glyf: &Glyf, gid: u32) -> Option<usize> {
+        match loca.get(GlyphId::new(gid), glyf)? {
+            LocaGlyph::Empty => Some(0),
+            LocaGlyph::Glyph(Glyph::Simple(glyph)) => Some(glyph.num_points()),
+            LocaGlyph::Glyph(Glyph::Composite(_)) => panic!("expected a simple glyph"),
+        }
+    }
+
+    #[test]
+    fn descending_offsets_are_bounded_by_glyf() {
+        let triangle = simple_glyph(&[(0, 0, 1), (10, 0, 1), (10, 10, 1)]);
+        let square = simple_glyph(&[(0, 0, 1), (10, 0, 1), (10, 10, 1), (0, 10, 1)]);
+        let second = triangle.len() as u16;
+        let end = second + square.len() as u16;
+        let past_end = end + 2;
+        let glyf_data = [triangle, square].concat();
+        let glyf = Glyf::read(glyf_data.as_slice().into()).unwrap();
+
+        // The square is glyph 0 although it is stored last, glyphs 1 and 2 are
+        // empty, and glyph 3 is the triangle. Glyph 4 ends past glyf in
+        // ascending order and glyph 5 starts past it; both stay unreadable.
+        let offsets = [second, 0, 0, 0, second, past_end, 0];
+        let expected = [Some(4), Some(0), Some(0), Some(3), None, None];
+
+        let (long, _) = to_loca_bytes(&offsets.map(u32::from));
+        let long = Loca::read(long.data().into(), true).unwrap();
+        let (short, _) = to_loca_bytes(&offsets.map(|offset| offset / 2));
+        let short = Loca::read(short.data().into(), false).unwrap();
+        for (gid, points) in (0..).zip(expected) {
+            assert_eq!(point_count(&long, &glyf, gid), points, "long, glyph {gid}");
+            assert_eq!(
+                point_count(&short, &glyf, gid),
+                points,
+                "short, glyph {gid}"
+            );
+        }
     }
 }
