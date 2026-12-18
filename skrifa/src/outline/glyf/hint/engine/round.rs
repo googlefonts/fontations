@@ -54,7 +54,7 @@ mod tests {
         engine.op_rtg().unwrap();
         engine.program.reset(Program::Glyph);
         engine.graphics.backward_compatibility = false;
-        engine.cleartype = ClearTypeState {
+        engine.graphics.cleartype = ClearTypeState {
             mode: ClearType::Enhanced,
             ..Default::default()
         };
@@ -71,7 +71,7 @@ mod tests {
         // And a font that needs hinting to produce correct contours keeps the
         // classic behavior.
         engine.graphics.backward_compatibility = false;
-        engine.cleartype.is_hint_reliant = true;
+        engine.graphics.cleartype.is_hint_reliant = true;
         engine.value_stack.push(32).unwrap();
         engine.op_round().unwrap();
         assert_eq!(engine.value_stack.pop().unwrap(), 64);

@@ -51,7 +51,6 @@ pub struct Engine<'a> {
     work_budget: WorkBudget,
     axis_count: u16,
     coords: &'a [F2Dot14],
-    cleartype: ClearTypeState,
 }
 
 impl<'a> Engine<'a> {
@@ -80,6 +79,7 @@ impl<'a> Engine<'a> {
             retained: graphics,
             zones: [twilight, glyph],
             is_composite,
+            cleartype,
             ..Default::default()
         };
         Self {
@@ -92,7 +92,6 @@ impl<'a> Engine<'a> {
             work_budget: WorkBudget::new(cvt_len, point_count),
             axis_count,
             coords,
-            cleartype,
         }
     }
 
@@ -106,7 +105,7 @@ impl<'a> Engine<'a> {
     /// take effect immediately.
     #[inline]
     fn native_cleartype_x(&self) -> bool {
-        self.cleartype.is_native_enhanced()
+        self.graphics.cleartype.is_native_enhanced()
             && self.program.initial == Program::Glyph
             && self.graphics.target.is_smooth()
             && !self.graphics.backward_compatibility
@@ -279,7 +278,6 @@ mod mock {
                 definitions: definition,
                 axis_count: 0,
                 coords: &[],
-                cleartype: Default::default(),
             }
         }
     }
