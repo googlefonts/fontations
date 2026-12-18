@@ -3213,6 +3213,104 @@ mod tests {
     }
 
     #[test]
+    fn has_intersecting_patches_ift_and_iftx_with_child_indices() {
+        let base = FontRef::new(test_data::ift::IFT_BASE).unwrap();
+
+        // IFT table (3 live entries):
+        // entries[0]: ignored, codepoints [0..17]
+        // entries[1]: ignored, feature `liga`
+        // entries[2]: non-ignored, feature `dlig`, conjunctive children [0, 1]
+        let ift = format2_table_header(3)
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::CODEPOINTS_BIT_1).bits())
+            .extend([0b00001101u8, 0b00000011, 0b00110001])
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::FEATURES_AND_DESIGN_SPACE).bits())
+            .push(1u8)
+            .push(Tag::new(b"liga"))
+            .push(0u16)
+            .push(
+                (EntryFormatFlags::FEATURES_AND_DESIGN_SPACE | EntryFormatFlags::CHILD_INDICES)
+                    .bits(),
+            )
+            .push(1u8)
+            .push(Tag::new(b"dlig"))
+            .push(0u16)
+            .push(0b10000000u8 | 2u8)
+            .push(Uint24::new(0))
+            .push(Uint24::new(1));
+
+        // IFTX table (3 live entries, local child indices [0, 1] must be shifted past IFT):
+        // entries[0]: ignored, codepoints [50..67]
+        // entries[1]: ignored, feature `smcp`
+        // entries[2]: non-ignored, conjunctive children [0, 1]
+        let iftx = format2_table_header(3)
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::CODEPOINTS_BIT_2).bits())
+            .push(50u16)
+            .extend([0b00001101u8, 0b00000011, 0b00110001])
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::FEATURES_AND_DESIGN_SPACE).bits())
+            .push(1u8)
+            .push(Tag::new(b"smcp"))
+            .push(0u16)
+            .push(EntryFormatFlags::CHILD_INDICES.bits())
+            .push(0b10000000u8 | 2u8)
+            .push(Uint24::new(0))
+            .push(Uint24::new(1));
+
+        let font_bytes = create_ift_font(base, Some(&ift), Some(&iftx));
+        let font = FontRef::new(&font_bytes).unwrap();
+
+        // IFTX matches via its own offset children (catches false negative if offset is missing).
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::new(
+                IntSet::from([52]),
+                FeatureSet::from([Tag::new(b"smcp")]),
+                DesignSpace::empty(),
+            ),
+            true,
+        );
+        // Satisfies IFT's children [0, 1] but not IFT's own `dlig` feature and not IFTX
+        // (catches false positive if IFTX's child indices [0, 1] are not offset).
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::new(
+                IntSet::from([0x02]),
+                FeatureSet::from([Tag::new(b"liga")]),
+                DesignSpace::empty(),
+            ),
+            false,
+        );
+        // IFT matches when its own feature and children all match.
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::new(
+                IntSet::from([0x02]),
+                FeatureSet::from([Tag::new(b"liga"), Tag::new(b"dlig")]),
+                DesignSpace::empty(),
+            ),
+            true,
+        );
+        // Cross-table combinations do not match.
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::new(
+                IntSet::from([0x02]),
+                FeatureSet::from([Tag::new(b"smcp")]),
+                DesignSpace::empty(),
+            ),
+            false,
+        );
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::new(
+                IntSet::from([52]),
+                FeatureSet::from([Tag::new(b"liga")]),
+                DesignSpace::empty(),
+            ),
+            false,
+        );
+    }
+
+    #[test]
     fn has_intersecting_patches_no_tables_and_all_ignored() {
         let base = FontRef::new(test_data::ift::IFT_BASE).unwrap();
 
