@@ -40,6 +40,12 @@ const STORAGE_SIZE: usize = 32;
 /// held inline. A font that declares a longer array has it on the heap.
 const INLINE_BUILD_CHAR_LEN: usize = 32;
 
+/// The number of arguments of an unknown othersubr kept for the `pop`s
+/// that follow it.
+///
+/// <https://gitlab.freedesktop.org/freetype/freetype/-/blob/80a507a6b8e3d2906ad2c8ba69329bd2fb2a85ef/src/psaux/psintrp.c#L497>
+const OTHERSUBR_RESULTS_LEN: usize = 3;
+
 /// The type of a PostScript charstring.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum CharstringKind {
@@ -365,6 +371,10 @@ struct Evaluator<'a> {
     storage: [Fixed; STORAGE_SIZE],
     /// The `BuildCharArray` of a multiple master font, sized on first use.
     build_char: smallvec::SmallVec<[Fixed; INLINE_BUILD_CHAR_LEN]>,
+    /// Arguments of the last unknown othersubr, which `pop` moves back to
+    /// the stack, last one first.
+    othersubr_results: [Fixed; OTHERSUBR_RESULTS_LEN],
+    othersubr_results_len: usize,
 }
 
 impl<'a> Evaluator<'a> {
@@ -395,6 +405,8 @@ impl<'a> Evaluator<'a> {
             ops_done: 0,
             storage: [Fixed::ZERO; STORAGE_SIZE],
             build_char: smallvec::SmallVec::new(),
+            othersubr_results: [Fixed::ZERO; OTHERSUBR_RESULTS_LEN],
+            othersubr_results_len: 0,
         }
     }
 
@@ -990,6 +1002,7 @@ impl<'a> Evaluator<'a> {
                 let subr_idx = self.stack.pop_i32()?;
                 let num_args = self.stack.pop_i32()? as usize;
                 let weight_vector = self.context.weight_vector();
+                self.othersubr_results_len = 0;
                 match (subr_idx, num_args) {
                     // End flex. Emit curves from accumulated vectors on the
                     // stack.
@@ -1002,6 +1015,11 @@ impl<'a> Evaluator<'a> {
                     (1, 0) => {
                         self.is_flexing = true;
                     }
+                    // Hint replacement. The othersubr returns its argument,
+                    // the subroutine with the new hints, so leave it on the
+                    // stack for the `pop callsubr` that follows.
+                    // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/80a507a6b8e3d2906ad2c8ba69329bd2fb2a85ef/src/psaux/psintrp.c#L1798>
+                    (3, 1) => {}
                     // Counter control hints.
                     // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/80a507a6b8e3d2906ad2c8ba69329bd2fb2a85ef/src/psaux/psintrp.c#L1817>
                     (12 | 13, _) => {
@@ -1021,19 +1039,31 @@ impl<'a> Evaluator<'a> {
                         self.handle_build_char(subr_idx, num_args)?;
                     }
                     _ => {
-                        // Unknown othersubr, so simply drop the arguments
-                        // from the stack and hopefully we can keep going
-                        self.stack.drop(num_args);
+                        // Unknown othersubr. Its arguments stay on the
+                        // PostScript stack, so move them off ours and keep
+                        // them for any `pop`s that follow.
+                        // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/80a507a6b8e3d2906ad2c8ba69329bd2fb2a85ef/src/psaux/psintrp.c#L2115>
+                        let len = num_args.min(OTHERSUBR_RESULTS_LEN).min(self.stack.len());
+                        for i in (0..len).rev() {
+                            self.othersubr_results[i] = self.stack.pop_fixed()?;
+                        }
+                        self.othersubr_results_len = len;
+                        self.stack.drop(num_args - len);
                     }
                 }
             }
             // Removes a number from the PostScript interpreter stack and
-            // pushes that number to the BuildChar stack. Only used to
-            // retrieve results from OtherSubrs procedures and those are
-            // handled explicitly so this is a nop.
+            // pushes that number to the BuildChar stack. The othersubrs we
+            // handle leave their results on the BuildChar stack already, so
+            // this only brings back the arguments of an unknown one.
             // Spec: <https://adobe-type-tools.github.io/font-tech-notes/pdfs/T1_SPEC.pdf#page=61>
+            // FT: <https://gitlab.freedesktop.org/freetype/freetype/-/blob/80a507a6b8e3d2906ad2c8ba69329bd2fb2a85ef/src/psaux/psintrp.c#L2151>
             Pop => {
-                // Nothing to do.
+                if self.othersubr_results_len > 0 {
+                    self.othersubr_results_len -= 1;
+                    self.stack
+                        .push(self.othersubr_results[self.othersubr_results_len])?;
+                }
             }
             // Sets the current point without performing a move command.
             // Spec: <https://adobe-type-tools.github.io/font-tech-notes/pdfs/T1_SPEC.pdf#page=62>
@@ -2777,6 +2807,108 @@ mod tests {
         let mut commands = CaptureCommandSink::default();
         let mut eval = Evaluator::new(&Plain, None, &mut commands);
         assert_eq!(othersubr(&mut eval, &[7.0, 2.0, 2.0, 20.0]).unwrap(), [9.0]);
+    }
+
+    struct SubrsContext(Vec<Vec<u8>>);
+
+    impl CharstringContext for SubrsContext {
+        fn kind(&self) -> CharstringKind {
+            CharstringKind::Type1
+        }
+
+        fn seac_components(&self, _base_code: i32, _accent_code: i32) -> Result<[&[u8]; 2], Error> {
+            Err(Error::InvalidOperation)
+        }
+
+        fn global_subr(&self, _index: i32) -> Result<&[u8], Error> {
+            Err(Error::MissingResource)
+        }
+
+        fn subr(&self, index: i32) -> Result<&[u8], Error> {
+            usize::try_from(index)
+                .ok()
+                .and_then(|index| self.0.get(index))
+                .map(Vec::as_slice)
+                .ok_or(Error::MissingResource)
+        }
+    }
+
+    fn draw_type1(subrs: Vec<Vec<u8>>, charstring: &[u8]) -> Vec<Command> {
+        let mut commands = CaptureCommandSink::default();
+        evaluate(&SubrsContext(subrs), None, charstring, &mut commands).unwrap();
+        commands.0
+    }
+
+    // `subr# 1 3 callothersubr pop callsubr` calls `subr#` and leaves what
+    // was below it on the stack.
+    // See <https://github.com/googlefonts/fontations/issues/2493>
+    #[test]
+    fn hint_replacement_keeps_operands_below_subr_number() {
+        use Command::*;
+        let f = Fixed::from_i32;
+        // Every subroutine just returns, except 5, which draws a line.
+        let mut subrs = vec![vec![11]; 8];
+        subrs[5] = [n(50), n(50), vec![5, 11]].concat();
+        let charstring = [
+            n(0),
+            n(100),
+            vec![13], // hsbw
+            n(0),
+            n(0),
+            vec![21], // rmoveto
+            n(5),
+            n(7),
+            n(1),
+            n(3),
+            esc(16),  // callothersubr
+            esc(17),  // pop
+            vec![10], // callsubr
+            n(0),
+            vec![5], // rlineto
+            n(0),
+            n(100),
+            vec![5],  // rlineto
+            vec![14], // endchar
+        ]
+        .concat();
+        assert_eq!(
+            draw_type1(subrs, &charstring),
+            [
+                MoveTo(f(0), f(0)),
+                LineTo(f(5), f(0)),
+                LineTo(f(5), f(100)),
+                LineTo(f(0), f(0)),
+            ]
+        );
+    }
+
+    // `pop` returns the arguments of an unknown othersubr, last one first.
+    #[test]
+    fn pop_returns_unknown_othersubr_arguments() {
+        use Command::*;
+        let f = Fixed::from_i32;
+        let charstring = [
+            n(0),
+            n(100),
+            vec![13], // hsbw
+            n(0),
+            n(0),
+            vec![21], // rmoveto
+            n(5),
+            n(1),
+            n(2),
+            n(9),
+            esc(16),  // callothersubr
+            esc(17),  // pop
+            esc(17),  // pop
+            vec![5],  // rlineto
+            vec![14], // endchar
+        ]
+        .concat();
+        assert_eq!(
+            draw_type1(Vec::new(), &charstring),
+            [MoveTo(f(0), f(0)), LineTo(f(1), f(5)), LineTo(f(0), f(0))]
+        );
     }
 
     /// Builds a Type 2 charstring from `ops`, then moves by whatever the
