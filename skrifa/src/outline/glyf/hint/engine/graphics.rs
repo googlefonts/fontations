@@ -5,7 +5,7 @@
 //! See <https://learn.microsoft.com/en-us/typography/opentype/spec/tt_instructions#managing-the-graphics-state>
 
 use super::{
-    super::{math, program::Program, round::RoundMode},
+    super::{math, program::Program, round::RoundMode, zone::ZonePointer},
     Engine, F26Dot6, HintErrorKind, OpResult, Point,
 };
 
@@ -80,6 +80,10 @@ impl Engine<'_> {
     pub(super) fn op_svtl(&mut self, opcode: u8) -> OpResult {
         let index1 = self.value_stack.pop_usize()?;
         let index2 = self.value_stack.pop_usize()?;
+        let gs = &self.graphics;
+        if !gs.is_pedantic && !gs.in_bounds([(gs.zp1, index2), (gs.zp2, index1)]) {
+            return Ok(());
+        }
         let is_parallel = opcode & 1 == 0;
         let p1 = self.graphics.zp1().point(index2)?;
         let p2 = self.graphics.zp2().point(index1)?;
@@ -122,6 +126,10 @@ impl Engine<'_> {
     pub(super) fn op_sdpvtl(&mut self, opcode: u8) -> OpResult {
         let index1 = self.value_stack.pop_usize()?;
         let index2 = self.value_stack.pop_usize()?;
+        let gs = &self.graphics;
+        if !gs.is_pedantic && !gs.in_bounds([(gs.zp1, index2), (gs.zp2, index1)]) {
+            return Ok(());
+        }
         let is_parallel = opcode & 1 == 0;
         // First set the dual projection vector from *original* points.
         let p1 = self.graphics.zp1().original(index2)?;
@@ -283,8 +291,9 @@ impl Engine<'_> {
     /// See <https://learn.microsoft.com/en-us/typography/opentype/spec/tt_instructions#set-zone-pointer-0>
     /// and <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L4746>
     pub(super) fn op_szp0(&mut self) -> OpResult {
-        let n = self.value_stack.pop()?;
-        self.graphics.zp0 = n.try_into()?;
+        if let Some(zone) = self.pop_zone()? {
+            self.graphics.zp0 = zone;
+        }
         Ok(())
     }
 
@@ -301,8 +310,9 @@ impl Engine<'_> {
     /// See <https://learn.microsoft.com/en-us/typography/opentype/spec/tt_instructions#set-zone-pointer-1>
     /// and <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L4776>
     pub(super) fn op_szp1(&mut self) -> OpResult {
-        let n = self.value_stack.pop()?;
-        self.graphics.zp1 = n.try_into()?;
+        if let Some(zone) = self.pop_zone()? {
+            self.graphics.zp1 = zone;
+        }
         Ok(())
     }
 
@@ -319,8 +329,9 @@ impl Engine<'_> {
     /// See <https://learn.microsoft.com/en-us/typography/opentype/spec/tt_instructions#set-zone-pointer-2>
     /// and <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L4806>
     pub(super) fn op_szp2(&mut self) -> OpResult {
-        let n = self.value_stack.pop()?;
-        self.graphics.zp2 = n.try_into()?;
+        if let Some(zone) = self.pop_zone()? {
+            self.graphics.zp2 = zone;
+        }
         Ok(())
     }
 
@@ -338,12 +349,20 @@ impl Engine<'_> {
     /// See <https://learn.microsoft.com/en-us/typography/opentype/spec/tt_instructions#set-zone-pointers>
     /// and <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L4836>
     pub(super) fn op_szps(&mut self) -> OpResult {
-        let n = self.value_stack.pop()?;
-        let zp = n.try_into()?;
-        self.graphics.zp0 = zp;
-        self.graphics.zp1 = zp;
-        self.graphics.zp2 = zp;
+        if let Some(zone) = self.pop_zone()? {
+            self.graphics.zp0 = zone;
+            self.graphics.zp1 = zone;
+            self.graphics.zp2 = zone;
+        }
         Ok(())
+    }
+
+    pub(super) fn pop_zone(&mut self) -> Result<Option<ZonePointer>, HintErrorKind> {
+        match ZonePointer::try_from(self.value_stack.pop()?) {
+            Ok(zone) => Ok(Some(zone)),
+            Err(err) if self.graphics.is_pedantic => Err(err),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Round to half grid.
@@ -855,6 +874,21 @@ mod tests {
     const Y_AXIS: Point<i32> = Point::new(0, ONE);
 
     #[test]
+    fn invalid_vector_and_zone_references() {
+        use raw::tables::glyf::bytecode::Opcode::*;
+        use HintErrorKind::*;
+        MockEngine::check_invalid_references(&[
+            (SPVTL0, &[0, 32], InvalidPointIndex(32)),
+            (SFVTL1, &[32, 0], InvalidPointIndex(32)),
+            (SDPVTL0, &[32, 0], InvalidPointIndex(32)),
+            (SZP0, &[2], InvalidZoneIndex(2)),
+            (SZP1, &[2], InvalidZoneIndex(2)),
+            (SZP2, &[2], InvalidZoneIndex(2)),
+            (SZPS, &[2], InvalidZoneIndex(2)),
+        ]);
+    }
+
+    #[test]
     fn set_vectors_to_coord_axis() {
         let mut mock = MockEngine::new();
         let mut engine = mock.engine();
@@ -998,10 +1032,12 @@ mod tests {
         );
         // zp failure
         engine.value_stack.push(2).unwrap();
-        assert!(matches!(
-            engine.op_szps(),
-            Err(HintErrorKind::InvalidZoneIndex(2))
-        ));
+        engine.op_szps().unwrap();
+        assert_eq!(engine.graphics.zp0, ZonePointer::Twilight);
+        engine.graphics.is_pedantic = true;
+        engine.value_stack.push(2).unwrap();
+        assert_eq!(engine.op_szps(), Err(HintErrorKind::InvalidZoneIndex(2)));
+        engine.graphics.is_pedantic = false;
         // rtg
         engine.op_rtg().unwrap();
         assert_eq!(engine.graphics.round_state.mode, RoundMode::Grid);

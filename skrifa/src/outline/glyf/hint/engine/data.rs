@@ -6,7 +6,7 @@
 
 use super::{
     super::{math, zone::ZonePointer},
-    Engine, OpResult,
+    Engine, HintErrorKind, OpResult,
 };
 
 impl Engine<'_> {
@@ -59,6 +59,9 @@ impl Engine<'_> {
         let value = self.value_stack.pop_f26dot6()?;
         let p = self.value_stack.pop_usize()?;
         let gs = &mut self.graphics;
+        if !gs.is_pedantic && !gs.in_bounds([(gs.zp2, p)]) {
+            return Ok(());
+        }
         let projection = gs.project(gs.zp2().point(p)?, Default::default());
         gs.move_point(gs.zp2, p, value.wrapping_sub(projection))?;
         if gs.zp2.is_twilight() {
@@ -90,9 +93,14 @@ impl Engine<'_> {
         let p1 = self.value_stack.pop_usize()?;
         let p2 = self.value_stack.pop_usize()?;
         let gs = &self.graphics;
-        if !gs.is_pedantic && !gs.in_bounds([(gs.zp0, p2), (gs.zp1, p1)]) {
-            self.value_stack.push(0)?;
-            return Ok(());
+        // Check both points here because unscaled() returns zero for missing points.
+        for (zone, index) in [(gs.zp0(), p2), (gs.zp1(), p1)] {
+            if index >= zone.points.len() {
+                if gs.is_pedantic {
+                    return Err(HintErrorKind::InvalidPointIndex(index));
+                }
+                return self.value_stack.push(0);
+            }
         }
         let distance = if (opcode & 1) != 0 {
             // measure in grid fitted outline
@@ -152,8 +160,8 @@ impl Engine<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{super::zone::ZonePointer, math, Engine, MockEngine};
-    use raw::types::F26Dot6;
+    use super::super::{super::zone::ZonePointer, math, Engine, HintErrorKind, MockEngine};
+    use raw::{tables::glyf::bytecode::Opcode, types::F26Dot6};
 
     #[test]
     fn measure_ppem_and_point_size() {
@@ -198,6 +206,15 @@ mod tests {
     }
 
     #[test]
+    fn scfs_invalid_point() {
+        MockEngine::check_invalid_references(&[(
+            Opcode::SCFS,
+            &[32, 64],
+            HintErrorKind::InvalidPointIndex(32),
+        )]);
+    }
+
+    #[test]
     fn scfs() {
         let mut mock = MockEngine::new();
         let mut engine = mock.engine();
@@ -228,6 +245,30 @@ mod tests {
         assert_eq!(point.y.to_bits(), -239);
         // ensure that we set original = point
         assert_eq!(point, engine.graphics.zones[0].original(1).unwrap());
+    }
+
+    #[test]
+    fn md_invalid_point() {
+        for opcode in [Opcode::MD1, Opcode::MD0] {
+            for args in [[32, 1], [1, 32]] {
+                let mut mock = MockEngine::new();
+                let mut engine = mock.engine();
+                for pedantic in [false, true] {
+                    engine.graphics.is_pedantic = pedantic;
+                    for arg in args {
+                        engine.value_stack.push(arg).unwrap();
+                    }
+                    let result = engine.op_md(opcode as u8);
+                    if pedantic {
+                        assert_eq!(result, Err(HintErrorKind::InvalidPointIndex(32)));
+                    } else {
+                        result.unwrap();
+                        assert_eq!(engine.value_stack.pop().unwrap(), 0);
+                    }
+                    assert_eq!(engine.value_stack.len(), 0);
+                }
+            }
+        }
     }
 
     #[test]
