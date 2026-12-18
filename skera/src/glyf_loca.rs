@@ -97,7 +97,7 @@ fn subset_glyf_inner(
                     subset_glyphs.push(SubsetGlyph::Empty);
                     continue;
                 };
-                let subset_glyph = SubsetGlyph::new(&glyph, plan);
+                let subset_glyph = SubsetGlyph::new(&glyph, plan, extended);
                 let trimmed_len = subset_glyph.len();
                 max_offset = max_offset
                     .checked_add(
@@ -220,17 +220,17 @@ fn write_glyf_loca(
 enum SubsetGlyph<'a> {
     Empty,
     Simple(SimpleSubsetGlyph<'a>),
-    Composite(&'a [u8]),
+    Composite(&'a [u8], bool),
 }
 
 impl<'a> SubsetGlyph<'a> {
-    fn new(glyph: &Glyph<'a>, plan: &Plan) -> Self {
+    fn new(glyph: &Glyph<'a>, plan: &Plan, extended: bool) -> Self {
         match glyph {
             Simple(glyph) => SimpleSubsetGlyph::new(glyph, plan)
                 .map(Self::Simple)
                 .unwrap_or(Self::Empty),
-            Composite(glyph) => trim_composite_glyph(glyph, plan)
-                .map(Self::Composite)
+            Composite(glyph) => trim_composite_glyph(glyph, plan, extended)
+                .map(|bytes| Self::Composite(bytes, extended))
                 .unwrap_or(Self::Empty),
         }
     }
@@ -239,7 +239,7 @@ impl<'a> SubsetGlyph<'a> {
         match self {
             Self::Empty => 0,
             Self::Simple(glyph) => glyph.len(),
-            Self::Composite(bytes) => bytes.len(),
+            Self::Composite(bytes, _) => bytes.len(),
         }
     }
 
@@ -247,7 +247,9 @@ impl<'a> SubsetGlyph<'a> {
         match self {
             Self::Empty => Ok(()),
             Self::Simple(glyph) => glyph.serialize(s),
-            Self::Composite(bytes) => serialize_composite_glyph(s, bytes, plan),
+            Self::Composite(bytes, extended) => {
+                serialize_composite_glyph(s, bytes, plan, *extended)
+            }
         }
     }
 }
@@ -330,7 +332,11 @@ impl<'a> SimpleSubsetGlyph<'a> {
     }
 }
 
-fn trim_composite_glyph<'a>(g: &CompositeGlyph<'a>, plan: &Plan) -> Option<&'a [u8]> {
+fn trim_composite_glyph<'a>(
+    g: &CompositeGlyph<'a>,
+    plan: &Plan,
+    extended: bool,
+) -> Option<&'a [u8]> {
     let glyph_bytes = g.offset_data().as_bytes();
     let len = glyph_bytes.len();
     if len < 10 {
@@ -357,23 +363,9 @@ fn trim_composite_glyph<'a>(g: &CompositeGlyph<'a>, plan: &Plan) -> Option<&'a [
         // Leave unmapped component GIDs for serialize_composite_glyph to reject
         // rather than turning the composite into an empty glyph.
         // ref: <https://github.com/harfbuzz/harfbuzz/commit/491068d61dda1afbba60f7878a5c79b9897fb5da>
-        let (_, gid_len) = component_gid(glyph_bytes.get(i + 2..)?, flags)?;
+        let (_, gid_len) = component_gid(glyph_bytes.get(i + 2..)?, flags, extended)?;
 
-        i += 2 + gid_len;
-
-        if flags.contains(CompositeGlyphFlags::ARG_1_AND_2_ARE_WORDS) {
-            i += 4;
-        } else {
-            i += 2;
-        }
-
-        if flags.contains(CompositeGlyphFlags::WE_HAVE_A_SCALE) {
-            i += 2;
-        } else if flags.contains(CompositeGlyphFlags::WE_HAVE_AN_X_AND_Y_SCALE) {
-            i += 4;
-        } else if flags.contains(CompositeGlyphFlags::WE_HAVE_A_TWO_BY_TWO) {
-            i += 8;
-        }
+        i += 2 + gid_len + component_args_len(flags);
 
         more = flags.contains(CompositeGlyphFlags::MORE_COMPONENTS);
     }
@@ -401,6 +393,7 @@ fn serialize_composite_glyph(
     s: &mut Serializer,
     bytes: &[u8],
     plan: &Plan,
+    extended: bool,
 ) -> Result<(), SubsetError> {
     let map_err = |_| SubsetTableError(Glyf::TAG);
     let start = s.embed_bytes(bytes).map_err(map_err)?;
@@ -440,8 +433,8 @@ fn serialize_composite_glyph(
         }
 
         let comp_flags = CompositeGlyphFlags::from_bits_truncate(orig_flags);
-        let (old_gid, gid_len) =
-            component_gid(&out[i + 2..], comp_flags).ok_or(SubsetTableError(Glyf::TAG))?;
+        let (old_gid, gid_len) = component_gid(&out[i + 2..], comp_flags, extended)
+            .ok_or(SubsetTableError(Glyf::TAG))?;
         let new_gid = plan
             .glyph_map
             .get(&old_gid)
@@ -456,21 +449,7 @@ fn serialize_composite_glyph(
             out[i + 2..i + 4].copy_from_slice(&new_gid.to_be_bytes());
         }
 
-        i += 2 + gid_len;
-
-        if comp_flags.contains(CompositeGlyphFlags::ARG_1_AND_2_ARE_WORDS) {
-            i += 4;
-        } else {
-            i += 2;
-        }
-
-        if comp_flags.contains(CompositeGlyphFlags::WE_HAVE_A_SCALE) {
-            i += 2;
-        } else if comp_flags.contains(CompositeGlyphFlags::WE_HAVE_AN_X_AND_Y_SCALE) {
-            i += 4;
-        } else if comp_flags.contains(CompositeGlyphFlags::WE_HAVE_A_TWO_BY_TWO) {
-            i += 8;
-        }
+        i += 2 + gid_len + component_args_len(comp_flags);
 
         more = comp_flags.contains(CompositeGlyphFlags::MORE_COMPONENTS);
     }
@@ -478,8 +457,56 @@ fn serialize_composite_glyph(
     Ok(())
 }
 
-fn component_gid(bytes: &[u8], flags: CompositeGlyphFlags) -> Option<(GlyphId, usize)> {
-    if flags.contains(CompositeGlyphFlags::GID_IS_24_BIT) {
+/// Iterates component glyph IDs of a composite glyph, honoring
+/// `GID_IS_24_BIT` only when `extended` is true (uppercase `GLYF`).
+// ref: <https://github.com/harfbuzz/harfbuzz/commit/5864b07dcf021e62e5686666c73c1839f62edc82>
+pub(crate) fn composite_component_gids<'a>(
+    g: &CompositeGlyph<'a>,
+    extended: bool,
+) -> impl Iterator<Item = GlyphId> + 'a {
+    let mut rest = g.component_data();
+    core::iter::from_fn(move || {
+        let flags_bytes = rest.get(..2)?;
+        let flags = CompositeGlyphFlags::from_bits_truncate(u16::from_be_bytes([
+            flags_bytes[0],
+            flags_bytes[1],
+        ]));
+        let (gid, gid_len) = component_gid(&rest[2..], flags, extended)?;
+        let step = 2 + gid_len + component_args_len(flags);
+        rest = rest.get(step..)?;
+        if !flags.contains(CompositeGlyphFlags::MORE_COMPONENTS) {
+            rest = &[];
+        }
+        Some(gid)
+    })
+}
+
+fn component_args_len(flags: CompositeGlyphFlags) -> usize {
+    let args = if flags.contains(CompositeGlyphFlags::ARG_1_AND_2_ARE_WORDS) {
+        4
+    } else {
+        2
+    };
+    let transform = if flags.contains(CompositeGlyphFlags::WE_HAVE_A_SCALE) {
+        2
+    } else if flags.contains(CompositeGlyphFlags::WE_HAVE_AN_X_AND_Y_SCALE) {
+        4
+    } else if flags.contains(CompositeGlyphFlags::WE_HAVE_A_TWO_BY_TWO) {
+        8
+    } else {
+        0
+    };
+    args + transform
+}
+
+// GID_IS_24_BIT is only defined in uppercase GLYF; bit 13 is reserved in glyf.
+// ref: <https://github.com/harfbuzz/harfbuzz/commit/5864b07dcf021e62e5686666c73c1839f62edc82>
+fn component_gid(
+    bytes: &[u8],
+    flags: CompositeGlyphFlags,
+    extended: bool,
+) -> Option<(GlyphId, usize)> {
+    if extended && flags.contains(CompositeGlyphFlags::GID_IS_24_BIT) {
         Some((GlyphId::new(Uint24::read(bytes.get(..3)?)?.to_u32()), 3))
     } else {
         Some((GlyphId::new(u32::from(u16::read(bytes.get(..2)?)?)), 2))
@@ -753,7 +780,7 @@ mod test {
             .and_then(|g| g.into_glyph())
             .unwrap();
 
-        let subset_glyph = SubsetGlyph::new(&glyph, &plan);
+        let subset_glyph = SubsetGlyph::new(&glyph, &plan, false);
         assert_eq!(subset_glyph.len(), 23);
         let mut s = Serializer::new(1024).unwrap();
         subset_glyph.serialize(&mut s, &plan).unwrap();
@@ -782,7 +809,7 @@ mod test {
             0x01, 0x00, // truncated flags/coords
         ];
         let glyph = Glyph::Simple(SimpleGlyph::read(FontData::new(&truncated)).unwrap());
-        assert_eq!(SubsetGlyph::new(&glyph, &plan).len(), 0);
+        assert_eq!(SubsetGlyph::new(&glyph, &plan, false).len(), 0);
 
         // Complete 65536-point simple glyph (256 repeat runs of 256 zero-byte points)
         // followed by 3 trailing padding bytes: padding is trimmed and the glyph is kept.
@@ -797,7 +824,7 @@ mod test {
         let expected_len = full.len();
         full.extend([0x00, 0x00, 0x00]); // trailing padding
         let glyph = Glyph::Simple(SimpleGlyph::read(FontData::new(&full)).unwrap());
-        assert_eq!(SubsetGlyph::new(&glyph, &plan).len(), expected_len);
+        assert_eq!(SubsetGlyph::new(&glyph, &plan, false).len(), expected_len);
     }
 
     #[test]
@@ -814,7 +841,7 @@ mod test {
         plan.glyph_map
             .insert(GlyphId::from(1_u16), GlyphId::from(2_u16));
 
-        let subset_glyph = SubsetGlyph::new(&glyph, &plan);
+        let subset_glyph = SubsetGlyph::new(&glyph, &plan, false);
         assert_eq!(subset_glyph.len(), 20);
         let mut s = Serializer::new(1024).unwrap();
         subset_glyph.serialize(&mut s, &plan).unwrap();
@@ -844,7 +871,7 @@ mod test {
         plan.glyph_map
             .insert(GlyphId::from(1_u16), GlyphId::from(2_u16));
 
-        let subset_glyph = SubsetGlyph::new(&glyph, &plan);
+        let subset_glyph = SubsetGlyph::new(&glyph, &plan, false);
         assert_eq!(subset_glyph.len(), 20);
         let mut s = Serializer::new(1024).unwrap();
         subset_glyph.serialize(&mut s, &plan).unwrap();
@@ -882,7 +909,7 @@ mod test {
             .insert(GlyphId::from(1_u16), GlyphId::from(5_u16));
 
         // When hinting is retained, instructions are kept and padding is trimmed:
-        let subset_retained = SubsetGlyph::new(&glyph, &plan);
+        let subset_retained = SubsetGlyph::new(&glyph, &plan, false);
         assert_eq!(subset_retained.len(), 22);
         let mut s = Serializer::new(1024).unwrap();
         subset_retained.serialize(&mut s, &plan).unwrap();
@@ -898,7 +925,7 @@ mod test {
 
         // When SUBSET_FLAGS_NO_HINTING is set, instructions are dropped and flag cleared:
         plan.subset_flags = SubsetFlags::SUBSET_FLAGS_NO_HINTING;
-        let subset_dropped = SubsetGlyph::new(&glyph, &plan);
+        let subset_dropped = SubsetGlyph::new(&glyph, &plan, false);
         assert_eq!(subset_dropped.len(), 18);
         let mut s = Serializer::new(1024).unwrap();
         subset_dropped.serialize(&mut s, &plan).unwrap();
@@ -929,7 +956,7 @@ mod test {
             .and_then(|g| g.into_glyph())
             .unwrap();
         let plan = Plan::default();
-        let subset_glyph = SubsetGlyph::new(&glyph, &plan);
+        let subset_glyph = SubsetGlyph::new(&glyph, &plan, false);
         assert!(subset_glyph.len() > 0);
         let mut s = Serializer::new(1024).unwrap();
         assert!(matches!(

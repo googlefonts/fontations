@@ -98,7 +98,7 @@ fn extended_composites_remap_mixed_width_ids_and_keep_instructions() {
             },
             ..Default::default()
         };
-        let subset = SubsetGlyph::new(&glyph, &plan);
+        let subset = SubsetGlyph::new(&glyph, &plan, true);
         assert!(subset.len() > 0);
         let mut s = Serializer::new(1024).unwrap();
         s.start_serialize().unwrap();
@@ -233,7 +233,7 @@ fn extended_composites_reject_unrepresentable_remapped_ids() {
             .collect(),
             ..Default::default()
         };
-        let subset = SubsetGlyph::new(&glyph, &plan);
+        let subset = SubsetGlyph::new(&glyph, &plan, true);
         let mut s = Serializer::new(1024).unwrap();
         s.start_serialize().unwrap();
         assert!(subset.serialize(&mut s, &plan).is_err());
@@ -272,4 +272,207 @@ fn extended_outlines_require_their_own_location_table() {
             Err(SubsetError::SubsetTableError(GLYF))
         ));
     }
+}
+
+#[test]
+fn lowercase_glyf_ignores_gid_is_24_bit_flag() {
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/5864b07dcf021e62e5686666c73c1839f62edc82>
+    // In lowercase glyf, bit 13 (GID_IS_24_BIT) is reserved so component IDs
+    // stay 16-bit. Treating it as 24-bit would read gid 0x000205 (517) and
+    // desynchronize the second component and trailing instructions.
+    let comp = BeBuffer::new()
+        .push(-1_i16)
+        .extend([0_i16; 4])
+        .push(
+            (CompositeGlyphFlags::GID_IS_24_BIT
+                | CompositeGlyphFlags::MORE_COMPONENTS
+                | CompositeGlyphFlags::ARGS_ARE_XY_VALUES
+                | CompositeGlyphFlags::WE_HAVE_INSTRUCTIONS)
+                .bits(),
+        )
+        .push(2_u16)
+        .extend([5_i8, 6])
+        .push(CompositeGlyphFlags::ARGS_ARE_XY_VALUES.bits())
+        .push(4_u16)
+        .extend([7_i8, 8])
+        .push(2_u16)
+        .extend([0xaa_u8, 0xbb])
+        .to_vec();
+    let simple = simple();
+    let mut glyf = Vec::new();
+    let mut offsets = [0_u32; 7];
+    // gid 0, 1, 3 empty; gid 2 and 4 simple; gid 5 composite
+    offsets[2] = glyf.len() as u32;
+    glyf.extend(&simple);
+    offsets[3] = glyf.len() as u32;
+    offsets[4] = glyf.len() as u32;
+    glyf.extend(&simple);
+    offsets[5] = glyf.len() as u32;
+    glyf.extend(&comp);
+    offsets[6] = glyf.len() as u32;
+
+    let fixture = FontRef::new(font_test_data::GLYF_COMPONENTS).unwrap();
+    let mut head = fixture.head().unwrap().offset_data().as_bytes().to_vec();
+    head[50..52].copy_from_slice(&1_i16.to_be_bytes());
+
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Glyf::TAG, &glyf);
+    builder.add_raw(
+        Loca::TAG,
+        offsets
+            .iter()
+            .flat_map(|o| o.to_be_bytes())
+            .collect::<Vec<_>>(),
+    );
+    builder.add_raw(
+        Tag::new(b"maxp"),
+        BeBuffer::new().push(0x0000_5000_u32).push(6_u16).to_vec(),
+    );
+    builder.add_raw(Head::TAG, head);
+    let data = builder.build();
+    let font = FontRef::new(&data).unwrap();
+
+    for no_hinting in [false, true] {
+        let flags = if no_hinting {
+            SubsetFlags::SUBSET_FLAGS_NO_HINTING
+        } else {
+            SubsetFlags::SUBSET_FLAGS_DEFAULT
+        };
+        let plan = Plan::new(
+            &[GlyphId::new(5)].into_iter().collect(),
+            &IntSet::empty(),
+            &font,
+            flags,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        assert_eq!(
+            plan.glyphset
+                .iter()
+                .map(GlyphId::to_u32)
+                .collect::<Vec<_>>(),
+            [0, 2, 4, 5]
+        );
+
+        let out = subset_font(&font, &plan).unwrap();
+        let out_font = FontRef::new(&out).unwrap();
+        let out_glyf = out_font.glyf().unwrap();
+        let out_loca = out_font.loca(None).unwrap();
+        let out_comp = out_loca
+            .get(GlyphId::new(3), &out_glyf)
+            .unwrap()
+            .into_glyph()
+            .unwrap();
+        // Component IDs remap 2 -> 1 and 4 -> 2 as 16-bit values; the reserved
+        // 0x2000 flag bit and component arguments remain intact.
+        let mut expected = comp.clone();
+        if no_hinting {
+            let cleared = u16::from_be_bytes([expected[10], expected[11]])
+                & !CompositeGlyphFlags::WE_HAVE_INSTRUCTIONS.bits();
+            expected[10..12].copy_from_slice(&cleared.to_be_bytes());
+            expected.truncate(22);
+        }
+        expected[12..14].copy_from_slice(&1_u16.to_be_bytes());
+        expected[18..20].copy_from_slice(&2_u16.to_be_bytes());
+        assert_eq!(out_comp.offset_data().as_bytes(), expected.as_slice());
+    }
+}
+
+#[test]
+fn gid_is_24_bit_closure_differs_between_glyf_and_extended_glyf() {
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/5864b07dcf021e62e5686666c73c1839f62edc82>
+    // Identical bytes encode component gid 1 (24-bit) in GLYF, or gid 0
+    // (16-bit) with args (1, 0) and 1 trailing pad byte in lowercase glyf.
+    let comp = BeBuffer::new()
+        .push(-1_i16)
+        .extend([0_i16; 4])
+        .push((CompositeGlyphFlags::GID_IS_24_BIT | CompositeGlyphFlags::ARGS_ARE_XY_VALUES).bits())
+        .push(Uint24::new(1))
+        .extend([0_i8, 0])
+        .to_vec();
+    let simple = simple();
+    let mut glyf = Vec::new();
+    let mut offsets = [0_u32; 4];
+    offsets[1] = glyf.len() as u32;
+    glyf.extend(&simple);
+    offsets[2] = glyf.len() as u32;
+    glyf.extend(&comp);
+    offsets[3] = glyf.len() as u32;
+    let loca = offsets
+        .iter()
+        .flat_map(|o| o.to_be_bytes())
+        .collect::<Vec<_>>();
+
+    let fixture = FontRef::new(font_test_data::GLYF_COMPONENTS).unwrap();
+    let mut head = fixture.head().unwrap().offset_data().as_bytes().to_vec();
+    head[50..52].copy_from_slice(&1_i16.to_be_bytes());
+
+    for extended in [false, true] {
+        let mut builder = FontBuilder::new();
+        builder.add_raw(if extended { GLYF } else { Glyf::TAG }, &glyf);
+        builder.add_raw(if extended { LOCA } else { Loca::TAG }, &loca);
+        builder.add_raw(
+            Tag::new(b"maxp"),
+            BeBuffer::new().push(0x0000_5000_u32).push(3_u16).to_vec(),
+        );
+        builder.add_raw(Head::TAG, &head);
+        let data = builder.build();
+        let font = FontRef::new(&data).unwrap();
+        let plan = Plan::new(
+            &[GlyphId::new(2)].into_iter().collect(),
+            &IntSet::empty(),
+            &font,
+            SubsetFlags::SUBSET_FLAGS_DEFAULT,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        let retained = plan
+            .glyphset
+            .iter()
+            .map(GlyphId::to_u32)
+            .collect::<Vec<_>>();
+        assert_eq!(retained, if extended { vec![0, 1, 2] } else { vec![0, 2] });
+        let out = subset_font(&font, &plan).unwrap();
+        let out_font = FontRef::new(&out).unwrap();
+        let (out_glyf, out_loca) = out_font.selected_glyf_loca(None).unwrap();
+        let out_comp_gid = GlyphId::new(if extended { 2 } else { 1 });
+        let out_comp = out_loca
+            .get(out_comp_gid, &out_glyf)
+            .unwrap()
+            .into_glyph()
+            .unwrap();
+        assert_eq!(out_font.data_for_tag(GLYF).is_some(), extended);
+        // Short loca pads the 17-byte GLYF composite to 18 bytes with 0x00,
+        // while lowercase glyf trims the 17th byte as trailing padding.
+        let expected = if extended {
+            let mut b = comp.clone();
+            b.push(0);
+            b
+        } else {
+            comp[..16].to_vec()
+        };
+        assert_eq!(out_comp.offset_data().as_bytes(), expected.as_slice());
+    }
+
+    // Truncated to 16 bytes: valid as a 16-bit component in lowercase glyf,
+    // but 1 byte short of a 24-bit component in GLYF.
+    let short = Glyph::read(FontData::new(&comp[..16])).unwrap();
+    let Glyph::Composite(short_comp) = &short else {
+        panic!()
+    };
+    let mut ext_iter = composite_component_gids(short_comp, true);
+    assert_eq!(ext_iter.next(), None);
+    assert_eq!(ext_iter.next(), None);
+    assert_eq!(SubsetGlyph::new(&short, &Plan::default(), true).len(), 0);
+    assert_eq!(
+        composite_component_gids(short_comp, false).collect::<Vec<_>>(),
+        [GlyphId::NOTDEF]
+    );
+    assert_eq!(SubsetGlyph::new(&short, &Plan::default(), false).len(), 16);
 }

@@ -969,6 +969,9 @@ impl Plan {
 
         /* Populate a full set of glyphs to retain by adding all referenced composite glyphs. */
         if let Ok((glyf, loca)) = font.selected_glyf_loca(None) {
+            // `selected_glyf_loca` never falls back to `glyf` when `GLYF` is
+            // present (`prefer_extended`), so tag presence identifies it.
+            let extended = font.data_for_tag(glyf_loca::GLYF).is_some();
             let operation_count =
                 self.glyphset_mathed.len() * (MAX_COMPOSITE_OPERATIONS_PER_GLYPH as u64);
             let mut bytes_budget =
@@ -982,6 +985,7 @@ impl Plan {
                     operation_count as i32,
                     &mut bytes_budget,
                     0,
+                    extended,
                 );
             }
             if bytes_budget < 0 {
@@ -1524,6 +1528,7 @@ fn remap_delta_set_indices(
 /// `bytes_budget` is what is left of [`MAX_GLYF_BYTES_FACTOR`], and is
 /// negative once the retained glyphs exceed it.
 // ref: <https://github.com/harfbuzz/harfbuzz/blob/3225861de/src/hb-subset-plan.cc#L395>
+#[allow(clippy::too_many_arguments)]
 fn glyf_closure_glyphs(
     loca: &Loca,
     glyf: &Glyf,
@@ -1532,6 +1537,7 @@ fn glyf_closure_glyphs(
     operation_count: i32,
     bytes_budget: &mut i64,
     depth: usize,
+    extended: bool,
 ) -> i32 {
     if gids_to_retain.contains(gid) {
         return operation_count;
@@ -1560,15 +1566,16 @@ fn glyf_closure_glyphs(
     }
 
     if let Some(Glyph::Composite(glyph)) = glyph {
-        for child in glyph.components() {
+        for child in glyf_loca::composite_component_gids(&glyph, extended) {
             operation_count = glyf_closure_glyphs(
                 loca,
                 glyf,
-                child.glyph,
+                child,
                 gids_to_retain,
                 operation_count,
                 bytes_budget,
                 depth,
+                extended,
             );
         }
     }
@@ -3089,6 +3096,7 @@ mod test {
             64,
             &mut bytes_budget,
             0,
+            false,
         );
         assert_eq!(gids.len(), 2);
         assert!(gids.contains(GlyphId::new(5)));
@@ -3117,6 +3125,7 @@ mod test {
             64,
             &mut bytes_budget,
             0,
+            false,
         );
         assert_eq!(bytes_budget, 0);
         assert_eq!(gids.len(), 2);
@@ -3132,6 +3141,7 @@ mod test {
             64,
             &mut bytes_budget,
             0,
+            false,
         );
         assert!(bytes_budget < 0);
 
@@ -3146,6 +3156,7 @@ mod test {
             64,
             &mut bytes_budget,
             0,
+            false,
         );
         assert!(bytes_budget < 0);
         assert_eq!(gids.len(), 1);
