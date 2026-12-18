@@ -4,7 +4,7 @@
 //!
 //! See <https://learn.microsoft.com/en-us/typography/opentype/spec/tt_instructions#managing-exceptions>
 
-use super::{super::graphics::CoordAxis, Engine, F26Dot6, OpResult};
+use super::{super::graphics::CoordAxis, Engine, F26Dot6, HintErrorKind, OpResult};
 use read_fonts::tables::glyf::bytecode::Opcode;
 
 impl Engine<'_> {
@@ -29,40 +29,24 @@ impl Engine<'_> {
     /// and <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L6509>
     pub(super) fn op_deltap(&mut self, opcode: Opcode) -> OpResult {
         let gs = &mut self.graphics;
-        let ppem = gs.ppem as u32;
+        let pairs = self.value_stack.pop_delta_pairs()?;
+        let Some(target) = delta_target(opcode, gs.ppem, gs.delta_base) else {
+            return Ok(());
+        };
         let point_count = gs.zp0().points.len();
-        let n = self.value_stack.pop_count_checked()?;
-        // Each exception requires two values on the stack so limit our
-        // count to prevent looping in non-pedantic mode (where the stack ops
-        // will produce 0 instead of an underflow error)
-        let n = n.min(self.value_stack.len() / 2);
-        let bias = match opcode {
-            Opcode::DELTAP2 => 16,
-            Opcode::DELTAP3 => 32,
-            _ => 0,
-        } + gs.delta_base as u32;
         let back_compat = gs.backward_compatibility;
         let did_iup = gs.did_iup_x && gs.did_iup_y;
-        for _ in 0..n {
-            let point_ix = self.value_stack.pop_usize()?;
-            let mut b = self.value_stack.pop()?;
-            // FreeType notes that some popular fonts contain invalid DELTAP
-            // instructions so out of bounds points are ignored.
-            // See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L6537>
+        for (point_ix, arg) in pairs {
+            // Some fonts contain invalid DELTAP references. Ignore just
+            // that pair unless the caller requested pedantic hinting.
             if point_ix >= point_count {
+                if gs.is_pedantic {
+                    return Err(HintErrorKind::InvalidPointIndex(point_ix));
+                }
                 continue;
             }
-            let mut c = (b as u32 & 0xF0) >> 4;
-            c += bias;
-            if ppem == c {
-                // Blindly copying FreeType here
-                // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L6565>
-                b = (b & 0xF) - 8;
-                if b >= 0 {
-                    b += 1;
-                }
-                b *= 1 << (6 - gs.delta_shift as i32);
-                let distance = F26Dot6::from_bits(b);
+            if arg & 0xf0 == target {
+                let distance = delta_distance(arg, gs.delta_shift);
                 if back_compat {
                     if !did_iup
                         && ((gs.is_composite && gs.freedom_vector.y != 0)
@@ -97,35 +81,47 @@ impl Engine<'_> {
     /// and <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L6604>
     pub(super) fn op_deltac(&mut self, opcode: Opcode) -> OpResult {
         let gs = &mut self.graphics;
-        let ppem = gs.ppem as u32;
-        let n = self.value_stack.pop_count_checked()?;
-        // Each exception requires two values on the stack so limit our
-        // count to prevent looping in non-pedantic mode (where the stack ops
-        // will produce 0 instead of an underflow error)
-        let n = n.min(self.value_stack.len() / 2);
-        let bias = match opcode {
-            Opcode::DELTAC2 => 16,
-            Opcode::DELTAC3 => 32,
-            _ => 0,
-        } + gs.delta_base as u32;
-        for _ in 0..n {
-            let cvt_ix = self.value_stack.pop_usize()?;
-            let mut b = self.value_stack.pop()?;
-            let mut c = (b as u32 & 0xF0) >> 4;
-            c += bias;
-            if ppem == c {
-                // See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L6660>
-                b = (b & 0xF) - 8;
-                if b >= 0 {
-                    b += 1;
+        let pairs = self.value_stack.pop_delta_pairs()?;
+        let Some(target) = delta_target(opcode, gs.ppem, gs.delta_base) else {
+            return Ok(());
+        };
+        for (cvt_ix, arg) in pairs {
+            if cvt_ix >= self.cvt.len() {
+                if gs.is_pedantic {
+                    return Err(HintErrorKind::InvalidCvtIndex(cvt_ix));
                 }
-                b *= 1 << (6 - gs.delta_shift as i32);
-                let cvt_val = self.cvt.get(cvt_ix)?;
-                self.cvt.set(cvt_ix, cvt_val + F26Dot6::from_bits(b))?;
+                continue;
+            }
+            if arg & 0xf0 == target {
+                let distance = delta_distance(arg, gs.delta_shift);
+                self.cvt.set(cvt_ix, self.cvt.get(cvt_ix)? + distance)?;
             }
         }
         Ok(())
     }
+}
+
+// FreeType consumes the pairs at every size but checks indices only in
+// the opcode's 16-ppem range, before matching each argument's high nibble.
+// <https://github.com/freetype/freetype/blob/VER-2-14-3/src/truetype/ttinterp.c#L5931-L6078>
+fn delta_target(opcode: Opcode, ppem: i32, base: u16) -> Option<i32> {
+    let start = i32::from(base)
+        + match opcode {
+            Opcode::DELTAP2 | Opcode::DELTAC2 => 16,
+            Opcode::DELTAP3 | Opcode::DELTAC3 => 32,
+            _ => 0,
+        };
+    (start..start + 16)
+        .contains(&ppem)
+        .then(|| (ppem - start) << 4)
+}
+
+fn delta_distance(arg: i32, shift: u16) -> F26Dot6 {
+    let mut steps = (arg & 0xf) - 8;
+    if steps >= 0 {
+        steps += 1;
+    }
+    F26Dot6::from_bits(steps << (6 - shift))
 }
 
 #[cfg(test)]
@@ -202,57 +198,83 @@ mod tests {
         }
     }
 
-    /// Fuzzer detected timeout when the count supplied for deltap was
-    /// negative. Converting to unsigned resulted in an absurdly high
-    /// number leading to timeout.
-    /// See <https://issues.oss-fuzz.com/issues/42538387>
-    /// and <https://github.com/googlefonts/fontations/issues/1290>
-    #[test]
-    fn deltap_negative_count() {
-        let mut mock = MockEngine::new();
-        let mut engine = mock.engine();
-        // We don't care about the parameters to the instruction except
-        // for the count which is set to -1
-        let stack = [0, 0, -1];
-        // Non-pedantic mode: we end up with a count of 0 so do nothing
-        for value in &stack {
-            engine.value_stack.push(*value).unwrap();
+    fn run_delta(engine: &mut super::Engine<'_>, opcode: Opcode, stack: &[i32]) -> super::OpResult {
+        for &value in stack {
+            engine.value_stack.push(value).unwrap();
         }
-        // This just shouldn't hang the tests
-        engine.op_deltap(Opcode::DELTAP3).unwrap();
-        // Pedantic mode: raise an error
-        engine.value_stack.is_pedantic = true;
-        for value in &stack {
-            engine.value_stack.push(*value).unwrap();
+        match opcode {
+            Opcode::DELTAP1 => engine.op_deltap(opcode),
+            Opcode::DELTAC1 => engine.op_deltac(opcode),
+            _ => unreachable!(),
         }
-        assert!(matches!(
-            engine.op_deltap(Opcode::DELTAP3),
-            Err(HintErrorKind::InvalidStackValue(-1))
-        ));
     }
 
-    /// Copy of the above test for DELTAC
+    // Negative counts once caused an unbounded loop.
+    // <https://github.com/googlefonts/fontations/issues/1290>
     #[test]
-    fn deltac_negative_count() {
-        let mut mock = MockEngine::new();
-        let mut engine = mock.engine();
-        // We don't care about the parameters to the instruction except
-        // for the count which is set to -1
-        let stack = [0, 0, -1];
-        // Non-pedantic mode: we end up with a count of 0 so do nothing
-        for value in &stack {
-            engine.value_stack.push(*value).unwrap();
+    fn invalid_delta_counts() {
+        for opcode in [Opcode::DELTAP1, Opcode::DELTAC1] {
+            for count in [i32::MIN, -1, 2, i32::MAX] {
+                let mut mock = MockEngine::new();
+                let mut engine = mock.engine();
+                engine.graphics.ppem = 16;
+                engine.graphics.backward_compatibility = false;
+                engine.graphics.zp0 = ZonePointer::Glyph;
+                // One complete pair and a value below it.
+                let stack = [42, 0x77, 0, count];
+                run_delta(&mut engine, opcode, &stack).unwrap();
+                assert_eq!(engine.value_stack.values(), &[42]);
+                let adjusted = if opcode == Opcode::DELTAP1 {
+                    engine.graphics.zp0().point(0).unwrap().x
+                } else {
+                    engine.cvt.get(0).unwrap()
+                };
+                assert_eq!(adjusted.to_bits(), -8);
+
+                engine.value_stack.clear();
+                engine.graphics.is_pedantic = true;
+                engine.value_stack.is_pedantic = true;
+                assert_eq!(
+                    run_delta(&mut engine, opcode, &stack),
+                    Err(HintErrorKind::ValueStackUnderflow)
+                );
+            }
         }
-        // This just shouldn't hang the tests
-        engine.op_deltac(Opcode::DELTAC3).unwrap();
-        // Pedantic mode: raise an error
-        engine.value_stack.is_pedantic = true;
-        for value in &stack {
-            engine.value_stack.push(*value).unwrap();
+    }
+
+    #[test]
+    fn invalid_delta_indices() {
+        for opcode in [Opcode::DELTAP1, Opcode::DELTAC1] {
+            let mut mock = MockEngine::new();
+            let mut engine = mock.engine();
+            engine.graphics.ppem = 16;
+            engine.graphics.backward_compatibility = false;
+            engine.graphics.zp0 = ZonePointer::Glyph;
+            let (index, error) = if opcode == Opcode::DELTAP1 {
+                let len = engine.graphics.zp0().points.len();
+                (len as i32, HintErrorKind::InvalidPointIndex(len))
+            } else {
+                let len = engine.cvt.len();
+                (len as i32, HintErrorKind::InvalidCvtIndex(len))
+            };
+            // An invalid pair must not prevent a later valid adjustment.
+            run_delta(&mut engine, opcode, &[0x77, 0, 0x77, index, 2]).unwrap();
+            let adjusted = if opcode == Opcode::DELTAP1 {
+                engine.graphics.zp0().point(0).unwrap().x
+            } else {
+                engine.cvt.get(0).unwrap()
+            };
+            assert_eq!(adjusted.to_bits(), -8);
+            engine.graphics.is_pedantic = true;
+            engine.value_stack.is_pedantic = true;
+            // In range, check even a pair targeting another size.
+            assert_eq!(
+                run_delta(&mut engine, opcode, &[0x67, index, 1]),
+                Err(error)
+            );
+            engine.graphics.ppem = 25;
+            run_delta(&mut engine, opcode, &[0x77, index, 1]).unwrap();
+            assert_eq!(engine.value_stack.len(), 0);
         }
-        assert!(matches!(
-            engine.op_deltac(Opcode::DELTAC3),
-            Err(HintErrorKind::InvalidStackValue(-1))
-        ));
     }
 }

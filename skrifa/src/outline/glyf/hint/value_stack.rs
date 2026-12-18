@@ -112,17 +112,27 @@ impl<'a> ValueStack<'a> {
         Ok(self.pop()? as usize)
     }
 
-    /// Convenience method for popping a value intended as a count.
-    ///
-    /// When a negative value is encountered, returns an error in pedantic mode
-    /// or 0 otherwise.
-    pub fn pop_count_checked(&mut self) -> Result<usize, HintErrorKind> {
-        let value = self.pop()?;
-        if value < 0 && self.is_pedantic {
-            Err(HintErrorKind::InvalidStackValue(value))
+    /// Pop the count and all complete DELTAP or DELTAC pairs, in stack order.
+    /// Bound invalid counts by the available pairs before doing any arithmetic
+    /// or iteration, even when a non-pedantic pop would return zero.
+    pub fn pop_delta_pairs(
+        &mut self,
+    ) -> Result<impl Iterator<Item = (usize, i32)> + '_, HintErrorKind> {
+        let count = self.pop()?;
+        let available = self.len / 2;
+        let count = if count < 0 || count as usize > available {
+            if self.is_pedantic {
+                return Err(ValueStackUnderflow);
+            }
+            available
         } else {
-            Ok(value.max(0) as usize)
-        }
+            count as usize
+        };
+        let end = self.len;
+        self.len -= count * 2;
+        Ok(self.values[self.len..end]
+            .rchunks_exact(2)
+            .map(|pair| (pair[1] as usize, pair[0])))
     }
 
     /// Applies a unary operation.
@@ -414,18 +424,14 @@ mod tests {
     }
 
     #[test]
-    fn pop_count_checked() {
-        let mut stack = make_stack!(&mut [-1, 128, -1, 128]);
-        stack.is_pedantic = true;
-        assert_eq!(stack.pop_count_checked(), Ok(128));
-        // In pedantic mode, return an error for negative values
-        assert!(matches!(
-            stack.pop_count_checked(),
-            Err(HintErrorKind::InvalidStackValue(-1))
-        ));
-        stack.is_pedantic = false;
-        assert_eq!(stack.pop_count_checked(), Ok(128));
-        // In non-pedantic mode, return 0 instead of error
-        assert_eq!(stack.pop_count_checked(), Ok(0));
+    fn pop_delta_pairs() {
+        let mut stack = make_stack!(&mut [42, 10, 1, 20, 2, 2]);
+        {
+            let mut pairs = stack.pop_delta_pairs().unwrap();
+            assert_eq!(pairs.next(), Some((2, 20)));
+            assert_eq!(pairs.next(), Some((1, 10)));
+            assert_eq!(pairs.next(), None);
+        }
+        assert_eq!(stack.values(), &[42]);
     }
 }
