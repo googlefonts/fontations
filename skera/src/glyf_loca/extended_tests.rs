@@ -476,3 +476,203 @@ fn gid_is_24_bit_closure_differs_between_glyf_and_extended_glyf() {
     );
     assert_eq!(SubsetGlyph::new(&short, &Plan::default(), false).len(), 16);
 }
+
+#[test]
+fn dropping_extended_glyf_closes_and_subsets_lowercase_glyf() {
+    let simple = simple();
+
+    // Uppercase GLYF composite (gid 5) references 24-bit gid 1.
+    let ext_comp = BeBuffer::new()
+        .push(-1_i16)
+        .extend([0_i16; 4])
+        .push((CompositeGlyphFlags::GID_IS_24_BIT | CompositeGlyphFlags::ARGS_ARE_XY_VALUES).bits())
+        .push(Uint24::new(1))
+        .extend([0_i8, 0])
+        .to_vec();
+    let mut ext_glyf = Vec::new();
+    let mut ext_offsets = [0_u32; 7];
+    ext_offsets[1] = ext_glyf.len() as u32;
+    ext_glyf.extend(&simple);
+    ext_offsets[2..=5].fill(ext_glyf.len() as u32);
+    ext_glyf.extend(&ext_comp);
+    ext_offsets[6] = ext_glyf.len() as u32;
+    let ext_loca = ext_offsets
+        .iter()
+        .flat_map(|o| o.to_be_bytes())
+        .collect::<Vec<_>>();
+
+    // Lowercase glyf composite (gid 5) has bit 13 set as a reserved bit and
+    // references 16-bit gid 2 and gid 4.
+    let leg_comp = BeBuffer::new()
+        .push(-1_i16)
+        .extend([0_i16; 4])
+        .push(
+            (CompositeGlyphFlags::GID_IS_24_BIT
+                | CompositeGlyphFlags::MORE_COMPONENTS
+                | CompositeGlyphFlags::ARGS_ARE_XY_VALUES)
+                .bits(),
+        )
+        .push(2_u16)
+        .extend([5_i8, 6])
+        .push(CompositeGlyphFlags::ARGS_ARE_XY_VALUES.bits())
+        .push(4_u16)
+        .extend([7_i8, 8])
+        .to_vec();
+    let mut leg_glyf = Vec::new();
+    let mut leg_offsets = [0_u32; 7];
+    leg_offsets[2] = leg_glyf.len() as u32;
+    leg_glyf.extend(&simple);
+    leg_offsets[3] = leg_glyf.len() as u32;
+    leg_offsets[4] = leg_glyf.len() as u32;
+    leg_glyf.extend(&simple);
+    leg_offsets[5] = leg_glyf.len() as u32;
+    leg_glyf.extend(&leg_comp);
+    leg_offsets[6] = leg_glyf.len() as u32;
+    let leg_loca = leg_offsets
+        .iter()
+        .flat_map(|o| o.to_be_bytes())
+        .collect::<Vec<_>>();
+
+    let fixture = FontRef::new(font_test_data::GLYF_COMPONENTS).unwrap();
+    let mut head = fixture.head().unwrap().offset_data().as_bytes().to_vec();
+    head[50..52].copy_from_slice(&1_i16.to_be_bytes());
+    let maxp = BeBuffer::new().push(0x0000_5000_u32).push(6_u16).to_vec();
+    for (has_loca, has_lowercase, drop_lowercase) in [
+        (true, true, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let mut drop_tables: IntSet<Tag> = [GLYF].into_iter().collect();
+        if drop_lowercase {
+            drop_tables.insert(Glyf::TAG);
+        }
+        let mut builder = FontBuilder::new();
+        builder.add_raw(GLYF, &ext_glyf);
+        if has_loca {
+            builder.add_raw(LOCA, &ext_loca);
+        }
+        if has_lowercase {
+            builder.add_raw(Glyf::TAG, &leg_glyf);
+            builder.add_raw(Loca::TAG, &leg_loca);
+        }
+        builder.add_raw(Tag::new(b"maxp"), &maxp);
+        builder.add_raw(Head::TAG, &head);
+        let data = builder.build();
+        let font = FontRef::new(&data).unwrap();
+
+        let plan = Plan::new(
+            &[GlyphId::new(5)].into_iter().collect(),
+            &IntSet::empty(),
+            &font,
+            SubsetFlags::SUBSET_FLAGS_DEFAULT,
+            &drop_tables,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        let retained = plan
+            .glyphset
+            .iter()
+            .map(GlyphId::to_u32)
+            .collect::<Vec<_>>();
+        let out = subset_font(&font, &plan).unwrap();
+        let out_font = FontRef::new(&out).unwrap();
+        assert!(out_font.data_for_tag(GLYF).is_none());
+        assert!(out_font.data_for_tag(LOCA).is_none());
+        assert!(out_font.head().is_ok());
+
+        if has_lowercase && !drop_lowercase {
+            assert_eq!(retained, [0, 2, 4, 5]);
+            let out_comp = out_font
+                .loca(None)
+                .unwrap()
+                .get(GlyphId::new(3), &out_font.glyf().unwrap())
+                .unwrap()
+                .into_glyph()
+                .unwrap();
+            let mut expected = leg_comp.clone();
+            expected[12..14].copy_from_slice(&1_u16.to_be_bytes());
+            expected[18..20].copy_from_slice(&2_u16.to_be_bytes());
+            assert_eq!(out_comp.offset_data().as_bytes(), expected.as_slice());
+        } else {
+            assert_eq!(retained, [0, 5]);
+            assert!(out_font.data_for_tag(Glyf::TAG).is_none());
+            assert!(out_font.data_for_tag(Loca::TAG).is_none());
+        }
+    }
+
+    // Hybrid font whose GLYF/MAXP have more glyphs (10) than glyf/maxp (6):
+    // dropping both GLYF and MAXP uses the lowercase glyph count so retaining
+    // all glyphs succeeds against glyf/loca/maxp.
+    let mut wide_offsets = [0_u32; 11];
+    wide_offsets[2..=10].fill(simple.len() as u32);
+    let wide_loca = wide_offsets
+        .iter()
+        .flat_map(|o| o.to_be_bytes())
+        .collect::<Vec<_>>();
+    let wide_maxp = BeBuffer::new()
+        .push(0x0000_5000_u32)
+        .push(Uint24::new(10))
+        .to_vec();
+    let mut builder = FontBuilder::new();
+    builder.add_raw(GLYF, &simple);
+    builder.add_raw(LOCA, &wide_loca);
+    builder.add_raw(MAXP, &wide_maxp);
+    builder.add_raw(Glyf::TAG, &leg_glyf);
+    builder.add_raw(Loca::TAG, &leg_loca);
+    builder.add_raw(Tag::new(b"maxp"), &maxp);
+    builder.add_raw(Head::TAG, &head);
+    let data = builder.build();
+    let font = FontRef::new(&data).unwrap();
+    let drop_ext: IntSet<Tag> = [GLYF, MAXP].into_iter().collect();
+    let plan = Plan::new(
+        &IntSet::all(),
+        &IntSet::empty(),
+        &font,
+        SubsetFlags::SUBSET_FLAGS_DEFAULT,
+        &drop_ext,
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+    );
+    assert_eq!(plan.num_output_glyphs, 6);
+    let out = subset_font(&font, &plan).unwrap();
+    let out_font = FontRef::new(&out).unwrap();
+    assert!(out_font.data_for_tag(GLYF).is_none());
+    assert!(out_font.data_for_tag(MAXP).is_none());
+    assert_eq!(out_font.maxp().unwrap().num_glyphs(), 6);
+    assert_eq!(out_font.loca(None).unwrap().len(), 6);
+
+    // Dropping lowercase glyf also ignores its loca length when loca (10) is
+    // longer than maxp (6) and preserves head.
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Glyf::TAG, &simple);
+    builder.add_raw(Loca::TAG, &wide_loca);
+    builder.add_raw(Tag::new(b"maxp"), &maxp);
+    builder.add_raw(Head::TAG, &head);
+    let data = builder.build();
+    let font = FontRef::new(&data).unwrap();
+    let drop_legacy: IntSet<Tag> = [Glyf::TAG].into_iter().collect();
+    let plan = Plan::new(
+        &IntSet::all(),
+        &IntSet::empty(),
+        &font,
+        SubsetFlags::SUBSET_FLAGS_DEFAULT,
+        &drop_legacy,
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+    );
+    assert_eq!(plan.font_num_glyphs, 6);
+    assert_eq!(plan.num_output_glyphs, 6);
+    let out = subset_font(&font, &plan).unwrap();
+    let out_font = FontRef::new(&out).unwrap();
+    assert!(out_font.data_for_tag(Glyf::TAG).is_none());
+    assert!(out_font.data_for_tag(Loca::TAG).is_none());
+    assert!(out_font.head().is_ok());
+    assert_eq!(out_font.maxp().unwrap().num_glyphs(), 6);
+}

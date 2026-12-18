@@ -722,7 +722,7 @@ impl Plan {
 
         let mut this = Plan {
             glyphs_requested: input_gids.clone(),
-            font_num_glyphs: get_font_num_glyphs(font),
+            font_num_glyphs: get_font_num_glyphs(font, drop_tables),
             subset_flags: flags,
             drop_tables: drop_tables.clone(),
             layout_scripts: layout_scripts.clone(),
@@ -968,10 +968,7 @@ impl Plan {
         }
 
         /* Populate a full set of glyphs to retain by adding all referenced composite glyphs. */
-        if let Ok((glyf, loca)) = font.selected_glyf_loca(None) {
-            // `selected_glyf_loca` never falls back to `glyf` when `GLYF` is
-            // present (`prefer_extended`), so tag presence identifies it.
-            let extended = font.data_for_tag(glyf_loca::GLYF).is_some();
+        if let Some((glyf, loca, extended)) = select_glyf_loca(font, &self.drop_tables) {
             let operation_count =
                 self.glyphset_mathed.len() * (MAX_COMPOSITE_OPERATIONS_PER_GLYPH as u64);
             let mut bytes_budget =
@@ -1586,16 +1583,44 @@ fn remove_invalid_gids(gids: &mut IntSet<GlyphId>, num_glyphs: usize) {
     gids.remove_range(GlyphId::new(num_glyphs as u32)..=MAX_GID);
 }
 
-fn get_font_num_glyphs(font: &FontRef) -> usize {
-    let ret = font
-        .selected_glyf_loca(None)
-        .map(|(_, loca)| loca.len())
+/// Selects the retained outline table pair (`GLYF`/`LOCA` before `glyf`/`loca`)
+/// along with `extended`, skipping `GLYF` or `glyf` when it is in `drop_tables`
+/// to match `subset_table`. A present, retained `GLYF` requires `LOCA` and
+/// never falls back to `glyf`/`loca`.
+fn select_glyf_loca<'a>(
+    font: &FontRef<'a>,
+    drop_tables: &IntSet<Tag>,
+) -> Option<(Glyf<'a>, Loca<'a>, bool)> {
+    if font.data_for_tag(glyf_loca::GLYF).is_some() && !drop_tables.contains(glyf_loca::GLYF) {
+        Some((
+            font.glyf_extended().ok()?,
+            font.loca_extended(None).ok()?,
+            true,
+        ))
+    } else if !drop_tables.contains(Glyf::TAG) {
+        Some((font.glyf().ok()?, font.loca(None).ok()?, false))
+    } else {
+        None
+    }
+}
+
+fn get_font_num_glyphs(font: &FontRef, drop_tables: &IntSet<Tag>) -> usize {
+    let ret = select_glyf_loca(font, drop_tables)
+        .map(|(_, loca, _)| loca.len())
         .unwrap_or_default();
     // A font without a readable maxp table has no glyphs, as it has for HarfBuzz.
-    let maxp_num_glyphs = font
-        .selected_maxp()
-        .map(|maxp| maxp.num_glyphs() as usize)
-        .unwrap_or_default();
+    // Match `subset_table` and `max_output_glyphs` when `MAXP` is dropped.
+    let maxp_num_glyphs = if font.data_for_tag(MaxpExtended::TAG).is_some()
+        && !drop_tables.contains(MaxpExtended::TAG)
+    {
+        font.maxp_extended()
+            .map(|maxp| maxp.num_glyphs().to_u32() as usize)
+            .unwrap_or_default()
+    } else {
+        font.maxp()
+            .map(|maxp| maxp.num_glyphs() as usize)
+            .unwrap_or_default()
+    };
     // MAXP states up to 2^24 glyphs in 7 bytes, and this count alone bounds the
     // glyph set, and so the per-glyph maps of the plan. Every glyph of a font
     // takes at least a byte of some per-glyph table (loca, hmtx, CharStrings),
@@ -2160,12 +2185,16 @@ fn subset_table<'a>(
             .map_err(|_| SubsetError::SubsetTableError(Hdmx::TAG))?
             .subset(plan, font, s, builder),
 
-        //handled by glyf table if exists
-        Head::TAG => font.selected_glyf_loca(None).map(|_| ()).or_else(|_| {
-            font.head()
-                .map_err(|_| SubsetError::SubsetTableError(Head::TAG))?
-                .subset(plan, font, s, builder)
-        }),
+        //handled by glyf/GLYF when selected
+        Head::TAG => {
+            if select_glyf_loca(font, &plan.drop_tables).is_some() {
+                Ok(())
+            } else {
+                font.head()
+                    .map_err(|_| SubsetError::SubsetTableError(Head::TAG))?
+                    .subset(plan, font, s, builder)
+            }
+        }
 
         //Skip, handled by Hmtx
         Hhea::TAG | HheaExtended::TAG => Ok(()),
@@ -3033,7 +3062,7 @@ mod test {
     fn populate_unicodes_wo_input_gid() {
         let mut plan = Plan::default();
         let font = FontRef::new(font_test_data::GLYF_COMPONENTS).unwrap();
-        plan.font_num_glyphs = get_font_num_glyphs(&font);
+        plan.font_num_glyphs = get_font_num_glyphs(&font, &IntSet::empty());
 
         let input_gids = IntSet::empty();
         let mut input_unicodes = IntSet::empty();
@@ -3059,7 +3088,7 @@ mod test {
     fn populate_unicodes_w_input_gid() {
         let mut plan = Plan::default();
         let font = FontRef::new(font_test_data::GLYF_COMPONENTS).unwrap();
-        plan.font_num_glyphs = get_font_num_glyphs(&font);
+        plan.font_num_glyphs = get_font_num_glyphs(&font, &IntSet::empty());
 
         let mut input_gids = IntSet::empty();
         let input_unicodes = IntSet::empty();
@@ -3274,7 +3303,7 @@ mod test {
     fn populate_gids_wo_cmap_colr_layout() {
         let mut plan = Plan::default();
         let font = FontRef::new(font_test_data::GLYF_COMPONENTS).unwrap();
-        plan.font_num_glyphs = get_font_num_glyphs(&font);
+        plan.font_num_glyphs = get_font_num_glyphs(&font, &IntSet::empty());
         plan.unicodes.insert(0x2c_u32);
         plan.unicodes.insert(0x34_u32);
 
