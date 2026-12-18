@@ -198,7 +198,7 @@ pub trait TableProvider<'a> {
     fn loca(&self, is_long: impl Into<Option<bool>>) -> Result<tables::loca::Loca<'a>, ReadError> {
         let is_long = match is_long.into() {
             Some(val) => val,
-            None => self.head()?.index_to_loc_format() == 1,
+            None => self.head()?.index_to_loc_format() != 0,
         };
         let data = self.expect_data_for_tag(tables::loca::Loca::TAG)?;
         tables::loca::Loca::read(data, is_long)
@@ -224,7 +224,7 @@ pub trait TableProvider<'a> {
         let data = self.expect_data_for_tag(Tag::new(b"LOCA"))?;
         let is_long = match is_long.into() {
             Some(val) => val,
-            None => self.head()?.index_to_loc_format() == 1,
+            None => self.head()?.index_to_loc_format() != 0,
         };
         tables::loca::Loca::read(data, is_long)
     }
@@ -620,6 +620,40 @@ mod tests {
                     assert!(loca.get(GlyphId::new(65537), &glyf).is_none());
                 }
             }
+        }
+    }
+
+    /// `head.indexToLocFormat` states 0 for short offsets and 1 for long
+    /// ones, and a font that states anything else is malformed. FreeType
+    /// reads any nonzero value as long (`tt_face_load_loca` picks its shift
+    /// with `Index_To_Loc_Format != 0`), and fonts embedded in PDFs state
+    /// 256 over a long table.
+    #[test]
+    fn a_nonzero_loca_format_is_long() {
+        use crate::{model::Font, tables::loca::Loca, FontRef};
+        use font_test_data::extended::outlines_font;
+        let long = outlines_font(false, true, false, true);
+        for format in [1u16, 2, 256, 0xFFFF] {
+            let mut data = long.clone();
+            let head = FontRef::new(&data)
+                .unwrap()
+                .table_directory()
+                .table_records()
+                .iter()
+                .find(|record| record.tag() == Tag::new(b"head"))
+                .unwrap()
+                .offset() as usize;
+            data[head + 50..head + 52].copy_from_slice(&format.to_be_bytes());
+            let direct = FontRef::new(&data).unwrap();
+            assert!(
+                matches!(direct.loca(None).unwrap(), Loca::Long(_)),
+                "FontRef at format {format}"
+            );
+            let model = Font::new(data.clone(), 0).unwrap();
+            assert!(
+                matches!(model.tables().loca(None).unwrap(), Loca::Long(_)),
+                "font model at format {format}"
+            );
         }
     }
 
