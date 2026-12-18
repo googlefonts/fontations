@@ -2394,8 +2394,10 @@ fn name_overrides_len(plan: &Plan) -> usize {
 ///
 /// loca is untrusted, and the output buffer is allocated from this estimate before
 /// any glyph is read, so loca must not be able to choose the allocation size:
-/// - a glyph whose range is reversed or ends past `glyf_len` counts as empty; the
-///   glyf subsetter rejects it later with an error;
+/// - a glyph whose range ends past `glyf_len` counts as empty; the glyf subsetter
+///   rejects it later with an error;
+/// - a glyph whose range is reversed counts as empty too, as loca does not state
+///   its length; `try_subset` grows the buffer if the glyph needs room;
 /// - the total is capped at `glyf_len` plus one padding byte per retained glyph,
 ///   so in-bounds but overlapping ranges cannot inflate it either.
 ///
