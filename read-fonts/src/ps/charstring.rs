@@ -352,6 +352,10 @@ struct Evaluator<'a> {
     stem_count: usize,
     x: Fixed,
     y: Fixed,
+    /// Origin of the `seac` component being drawn, which absolute coordinates
+    /// in its charstring are relative to. Zero outside of `seac`.
+    origin_x: Fixed,
+    origin_y: Fixed,
     /// X side-bearing
     sbx: Fixed,
     /// X width
@@ -388,6 +392,8 @@ impl<'a> Evaluator<'a> {
             stack: Stack::new(),
             x: Fixed::ZERO,
             y: Fixed::ZERO,
+            origin_x: Fixed::ZERO,
+            origin_y: Fixed::ZERO,
             sbx: Fixed::ZERO,
             wx: Fixed::ZERO,
             stack_ix: 0,
@@ -1138,12 +1144,16 @@ impl<'a> Evaluator<'a> {
             self.stem_count = 0;
             self.x = component.x;
             self.y = component.y;
+            self.origin_x = component.x;
+            self.origin_y = component.y;
             self.evaluate_impl(component.charstring, nesting_depth + 1)?;
             if component.maybe_use_metrics && !seen_width {
                 sbx = self.sbx;
                 wx = self.wx;
             }
         }
+        self.origin_x = Fixed::ZERO;
+        self.origin_y = Fixed::ZERO;
         self.seen_width_command = seen_width;
         self.have_read_width = read_width;
         self.sbx = sbx;
@@ -1193,9 +1203,11 @@ impl<'a> Evaluator<'a> {
         self.stack.push(p3y)?;
         self.emit_curves([PointMode::DxDy; 3])?;
         self.reset_stack();
-        // Push final position back on the stack
-        self.stack.push(final_x)?;
-        self.stack.push(final_y)?;
+        // Push final position back on the stack for setcurrentpoint. The
+        // charstring states it relative to its own origin, which `seac`
+        // may have moved.
+        self.stack.push(final_x + self.origin_x)?;
+        self.stack.push(final_y + self.origin_y)?;
         Ok(())
     }
 
@@ -2493,6 +2505,93 @@ mod tests {
         assert_eq!(eval.x, Fixed::from_i32(100));
         assert_eq!(eval.y, Fixed::from_i32(200));
         assert_eq!(commands.0, expected);
+    }
+
+    struct SeacContext {
+        base: Vec<u8>,
+        accent: Vec<u8>,
+    }
+
+    impl CharstringContext for SeacContext {
+        fn kind(&self) -> CharstringKind {
+            CharstringKind::Type1
+        }
+
+        fn seac_components(&self, _base_code: i32, _accent_code: i32) -> Result<[&[u8]; 2], Error> {
+            Ok([&self.base, &self.accent])
+        }
+
+        fn global_subr(&self, _index: i32) -> Result<&[u8], Error> {
+            Err(Error::MissingResource)
+        }
+
+        fn subr(&self, _index: i32) -> Result<&[u8], Error> {
+            Err(Error::MissingResource)
+        }
+    }
+
+    /// Encodes a Type 1 charstring from numbers in -107..=107 and operators.
+    fn type1(tokens: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for token in tokens.split_whitespace() {
+            match token {
+                "rlineto" => out.push(5),
+                "closepath" => out.push(9),
+                "hsbw" => out.push(13),
+                "endchar" => out.push(14),
+                "rmoveto" => out.push(21),
+                "seac" => out.extend([12, 6]),
+                "callothersubr" => out.extend([12, 16]),
+                "pop" => out.extend([12, 17]),
+                "setcurrentpoint" => out.extend([12, 33]),
+                number => out.push((number.parse::<i32>().unwrap() + 139) as u8),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn seac_accent_setcurrentpoint_keeps_accent_offset() {
+        use Command::*;
+        // An accent with a flex, ending in `pop pop setcurrentpoint`, and a
+        // line segment after it.
+        let flex_points = "1 0 rmoveto 0 2 callothersubr ".repeat(7);
+        let context = SeacContext {
+            base: type1("3 100 hsbw endchar"),
+            accent: type1(&format!(
+                "7 100 hsbw 10 10 rmoveto 0 1 callothersubr {flex_points} \
+                 50 24 10 3 0 callothersubr pop pop setcurrentpoint \
+                 5 0 rlineto closepath endchar"
+            )),
+        };
+        let draw = |charstring: &[u8]| {
+            let mut sink = CaptureCommandSink::default();
+            evaluate(&context, None, charstring, &mut sink).unwrap();
+            sink.0
+        };
+        // asb adx ady bchar achar, with the composite's own side bearing 2
+        let composite = draw(&type1("2 100 hsbw 4 30 40 0 1 seac"));
+        // The accent origin is (adx + sbx - asb, ady)
+        let offset = |x: Fixed, y: Fixed| (x + Fixed::from_i32(28), y + Fixed::from_i32(40));
+        let expected: Vec<_> = draw(&context.accent)
+            .into_iter()
+            .map(|command| match command {
+                MoveTo(x, y) => {
+                    let (x, y) = offset(x, y);
+                    MoveTo(x, y)
+                }
+                LineTo(x, y) => {
+                    let (x, y) = offset(x, y);
+                    LineTo(x, y)
+                }
+                CurveTo(a, b, c, d, x, y) => {
+                    let ((a, b), (c, d), (x, y)) = (offset(a, b), offset(c, d), offset(x, y));
+                    CurveTo(a, b, c, d, x, y)
+                }
+            })
+            .collect();
+        assert!(expected.iter().any(|command| matches!(command, LineTo(..))));
+        assert_eq!(composite, expected);
     }
 
     struct NullContext(CharstringKind);
