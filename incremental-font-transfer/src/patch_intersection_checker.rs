@@ -12,7 +12,7 @@ pub struct PatchIntersectionChecker {
     /// Unlike [`entry_subset_intersects`], each dimension is checked with OR and an empty
     /// dimension matches nothing (rather than AND with empty acting as a wildcard).
     unconditional: SubsetDefinition,
-    tables: [Vec<IntersectionEntry>; 2],
+    entries: Vec<IntersectionEntry>,
 }
 
 impl PatchIntersectionChecker {
@@ -45,23 +45,26 @@ impl PatchIntersectionChecker {
         {
             return true;
         }
-        self.tables
-            .iter()
-            .any(|entries| has_intersecting_entries(entries, subset_definition))
+        let mut cache = IntersectionCache::new(&self.entries, subset_definition);
+        for (order, entry) in self.entries.iter().enumerate() {
+            if entry.should_check && cache.intersects(order) {
+                return true;
+            }
+        }
+        false
     }
 }
 
 impl From<PatchMap> for PatchIntersectionChecker {
     fn from(patch_map: PatchMap) -> Self {
+        let mut entries = Vec::new();
         let mut unconditional = SubsetDefinition::empty();
-        let tables = patch_map.tables.map(|table| {
-            let entries: Vec<Entry> = table.map(|t| t.entries).unwrap_or_default();
-            EntryOptimizer::optimize(entries, &mut unconditional)
-        });
-
+        for table in patch_map.tables.into_iter().flatten() {
+            EntryOptimizer::optimize_into(table.entries, &mut entries, &mut unconditional);
+        }
         Self {
             unconditional,
-            tables,
+            entries,
         }
     }
 }
@@ -71,15 +74,16 @@ struct EntryOptimizer {
 }
 
 impl EntryOptimizer {
-    fn optimize(
+    fn optimize_into(
         entries: Vec<Entry>,
+        out: &mut Vec<IntersectionEntry>,
         unconditional: &mut SubsetDefinition,
-    ) -> Vec<IntersectionEntry> {
+    ) {
         let mut optimizer = Self::new(entries);
         optimizer.promote_disjunctive_children();
         optimizer.demote_covered_entries();
         optimizer.collect_unconditional_set(unconditional);
-        optimizer.into_entries()
+        optimizer.append_to(out);
     }
 
     fn new(entries: Vec<Entry>) -> Self {
@@ -88,8 +92,16 @@ impl EntryOptimizer {
         }
     }
 
-    fn into_entries(self) -> Vec<IntersectionEntry> {
-        self.entries
+    /// Shifts child indices to account for existing entries in `out` and appends `self.entries`.
+    fn append_to(mut self, out: &mut Vec<IntersectionEntry>) {
+        // TODO: Omit unused entries and reindex remaining child indices accordingly.
+        let offset = out.len();
+        for entry in self.entries.iter_mut() {
+            for child_idx in entry.child_indices.iter_mut() {
+                *child_idx += offset;
+            }
+        }
+        out.extend(self.entries);
     }
 
     /// Optimizes top-level checks on accept-all entries that have disjunctive children. Does this by
@@ -178,18 +190,6 @@ impl EntryOptimizer {
             entry.should_check = false;
         }
     }
-}
-
-fn has_intersecting_entries(
-    entries: &[IntersectionEntry],
-    subset_definition: &SubsetDefinition,
-) -> bool {
-    let mut cache = IntersectionCache::new(entries, subset_definition);
-    entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| entry.should_check)
-        .any(|(order, _)| cache.intersects(order))
 }
 
 #[derive(Clone, Debug)]
