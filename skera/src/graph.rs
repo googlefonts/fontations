@@ -676,6 +676,12 @@ impl Graph {
             if !v.link_positions_valid(count) {
                 return Err(RepackError::GraphErrorInvalidLinkPosition);
             }
+            if v.virtual_links
+                .iter()
+                .any(|l| l.obj_idx() as usize >= count)
+            {
+                return Err(RepackError::GraphErrorInvalidObjIndex);
+            }
             this.vertices.push(v);
         }
 
@@ -772,6 +778,10 @@ impl Graph {
             let next_v = &self.vertices[next_id];
             for link in next_v.all_links() {
                 let child_idx = link.obj_idx() as usize;
+                // ref: <https://github.com/harfbuzz/harfbuzz/commit/7eac03d53c432945c28addc2e162e405e2071e6f>
+                if child_idx >= v_count {
+                    return Err(RepackError::GraphErrorInvalidObjIndex);
+                }
                 removed_edges[child_idx] += 1;
 
                 let child_v = &self.vertices[child_idx];
@@ -862,6 +872,10 @@ impl Graph {
 
             for link in next_v.all_links() {
                 let child_idx = link.obj_idx() as usize;
+                // ref: <https://github.com/harfbuzz/harfbuzz/commit/7eac03d53c432945c28addc2e162e405e2071e6f>
+                if child_idx >= count {
+                    return Err(RepackError::GraphErrorInvalidObjIndex);
+                }
                 if visited[child_idx] {
                     continue;
                 }
@@ -1327,9 +1341,7 @@ impl Graph {
                     return Ok(false);
                 }
 
-                if let Some(v) = vertices.get(child as usize) {
-                    size += v.table_size();
-                };
+                size += vertices[child as usize].table_size();
                 Ok(depth < max_depth as usize)
             },
         )?;
@@ -1973,15 +1985,14 @@ impl Graph {
         position: u32,
         is_virtual: bool,
     ) -> Result<(), RepackError> {
-        self.vertices
-            .get_mut(parent_idx as usize)
-            .ok_or(RepackError::GraphErrorInvalidObjIndex)?
-            .add_link(width, child_idx, position, is_virtual);
-
-        self.vertices
-            .get_mut(child_idx as usize)
-            .ok_or(RepackError::GraphErrorInvalidObjIndex)?
-            .add_parent(parent_idx, is_virtual);
+        // Check both endpoints up front so an invalid child does not leave a dangling link.
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/7eac03d53c432945c28addc2e162e405e2071e6f>
+        let count = self.vertices.len();
+        if parent_idx as usize >= count || child_idx as usize >= count {
+            return Err(RepackError::GraphErrorInvalidObjIndex);
+        }
+        self.vertices[parent_idx as usize].add_link(width, child_idx, position, is_virtual);
+        self.vertices[child_idx as usize].add_parent(parent_idx, is_virtual);
         Ok(())
     }
 
@@ -2006,17 +2017,15 @@ impl Graph {
             .real_links
             .take_mapped(target);
 
+        let count = self.vertices.len();
         for ((new_parent_idx, new_pos), link) in moved {
             let child_idx = link.obj_idx();
-            self.vertices
-                .get_mut(new_parent_idx as usize)
-                .ok_or(RepackError::GraphErrorInvalidObjIndex)?
-                .add_link(width, child_idx, new_pos, false);
+            if new_parent_idx as usize >= count || child_idx as usize >= count {
+                return Err(RepackError::GraphErrorInvalidObjIndex);
+            }
+            self.vertices[new_parent_idx as usize].add_link(width, child_idx, new_pos, false);
 
-            let child_v = self
-                .vertices
-                .get_mut(child_idx as usize)
-                .ok_or(RepackError::GraphErrorInvalidObjIndex)?;
+            let child_v = &mut self.vertices[child_idx as usize];
             child_v.remove_parent(old_parent_idx, 1, false);
             child_v.add_parent(new_parent_idx, false);
         }
@@ -2161,6 +2170,9 @@ where
             };
             for l in v.real_links.iter().chain(virtual_links.iter()) {
                 let child_idx = l.obj_idx();
+                if child_idx as usize >= num_v {
+                    return Err(RepackError::GraphErrorInvalidObjIndex);
+                }
                 if !visit_edge(Some(node_idx), Some(l), child_idx, depth + 1)? {
                     continue;
                 }
@@ -3574,5 +3586,118 @@ pub(crate) mod test {
         assert_eq!(make(max_dist).modified_distance(order), i64::MAX);
         assert_eq!(make(max_dist + 1).modified_distance(order), i64::MAX);
         assert_eq!(make(i64::MAX as u64).modified_distance(order), i64::MAX);
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/7eac03d53c432945c28addc2e162e405e2071e6f>
+    #[test]
+    fn test_invalid_virtual_link_rejected_by_from_serializer() {
+        let mut s = Serializer::new(100).unwrap();
+        s.start_serialize().unwrap();
+        start_object(&mut s, b"ab", 2);
+        add_virtual_offset(&mut s, ObjIdx::MAX);
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        assert!(matches!(
+            Graph::from_serializer(s),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/7eac03d53c432945c28addc2e162e405e2071e6f>
+    #[test]
+    fn test_invalid_link_objidx() {
+        let make_graph = || {
+            let mut s = Serializer::new(100).unwrap();
+            populate_serializer_complex_2(&mut s);
+            Graph::from_serializer(s).unwrap()
+        };
+
+        // update_distances rejects an out-of-bounds link and leaves distance_invalid set.
+        let mut graph = make_graph();
+        let root = graph.root_idx();
+        graph.vertices[root as usize]
+            .real_links
+            .iter_mut()
+            .next()
+            .unwrap()
+            .update_obj_idx(ObjIdx::MAX);
+        assert!(matches!(
+            graph.sort_shortest_distance(),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+        assert!(graph.distance_invalid);
+
+        // sort_shortest_distance rejects an out-of-bounds link even when caches are clean.
+        let mut graph = make_graph();
+        graph.sort_shortest_distance().unwrap();
+        let root = graph.root_idx();
+        let orig_ordering = graph.ordering.clone();
+        graph.vertices[root as usize]
+            .real_links
+            .iter_mut()
+            .next()
+            .unwrap()
+            .update_obj_idx(ObjIdx::MAX);
+        assert!(matches!(
+            graph.sort_shortest_distance(),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+        assert_eq!(graph.ordering, orig_ordering);
+
+        // traverse_directed_bfs rejects an out-of-bounds link before calling visit_edge.
+        let mut subgraph = IntSet::empty();
+        let mut queue = Vec::new();
+        assert!(matches!(
+            graph.find_subgraph_nodes(root, &mut subgraph, &mut queue),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+        assert!(!subgraph.contains(ObjIdx::MAX));
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/7eac03d53c432945c28addc2e162e405e2071e6f>
+    #[test]
+    fn test_invalid_link_add_and_distribute() {
+        let mut s = Serializer::new(100).unwrap();
+        populate_serializer_complex_2(&mut s);
+        let mut graph = Graph::from_serializer(s).unwrap();
+
+        let orig_links = graph.vertices[0].real_links.len();
+        assert!(matches!(
+            graph.add_parent_child_link(0, ObjIdx::MAX, LinkWidth::Two, 0, false),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+        assert_eq!(graph.vertices[0].real_links.len(), orig_links);
+        assert!(matches!(
+            graph.add_parent_child_link(ObjIdx::MAX, 0, LinkWidth::Two, 0, false),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+
+        let root = graph.root_idx();
+        let first_pos = graph.vertices[root as usize].real_links()[0].position();
+        assert!(matches!(
+            graph.distribute_children(root, 2, |pos| (pos == first_pos)
+                .then_some((ObjIdx::MAX, 0))),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+
+        // Moving a poisoned link does not leave a dangling link on the new parent.
+        let target = 0;
+        let target_links = graph.vertices[target as usize].real_links.len();
+        let next_link = graph.vertices[root as usize]
+            .real_links
+            .iter_mut()
+            .next()
+            .unwrap();
+        let next_pos = next_link.position();
+        next_link.update_obj_idx(ObjIdx::MAX);
+        assert!(matches!(
+            graph.distribute_children(root, 2, |pos| (pos == next_pos).then_some((target, 0))),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+        assert_eq!(
+            graph.vertices[target as usize].real_links.len(),
+            target_links
+        );
     }
 }

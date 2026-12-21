@@ -32,7 +32,7 @@ pub(crate) fn split_pairpos(
         .vertex_data(table_idx)
         .ok_or(RepackError::GraphErrorInvalidObjIndex)?
         .get(0..2)
-        .unwrap();
+        .ok_or(RepackError::ErrorReadTable)?;
     let format = u16::read(format_bytes).ok_or(RepackError::ErrorReadTable)?;
     match format {
         1 => split_format1(graph, table_idx),
@@ -963,7 +963,8 @@ fn make_class_def(
     glyph_classes: &[(u32, u32)],
 ) -> Result<(), RepackError> {
     let dest_idx = graph.unshared_child(parent_idx, dest_idx, pos)?;
-    let mut s = Serializer::new(glyph_classes.len() * 8 + 8).unwrap();
+    let mut s = Serializer::new(glyph_classes.len() * 8 + 8)
+        .map_err(|_| RepackError::ErrorRepackSerialize)?;
     s.start_serialize()
         .map_err(|_| RepackError::ErrorRepackSerialize)?;
 
@@ -982,7 +983,8 @@ fn add_new_class_def(
     width: LinkWidth,
 ) -> Result<ObjIdx, RepackError> {
     let new_class_def_idx = graph.new_vertex(0)?;
-    let mut s = Serializer::new(glyph_classes.len() * 8 + 8).unwrap();
+    let mut s = Serializer::new(glyph_classes.len() * 8 + 8)
+        .map_err(|_| RepackError::ErrorRepackSerialize)?;
     s.start_serialize()
         .map_err(|_| RepackError::ErrorRepackSerialize)?;
 
@@ -1616,6 +1618,24 @@ pub(crate) mod test {
                 .collect();
             let actual = get_glyph_classes(&graph, coverage_idx, class_def1_idx).unwrap();
             assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn test_split_pairpos_truncated_header() {
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        add_object(&mut s, &[0x00], 1, false);
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        let one_byte = graph.root_idx();
+        let empty = graph.new_vertex(0).unwrap();
+        for idx in [empty, one_byte] {
+            assert!(matches!(
+                split_pairpos(&mut graph, idx),
+                Err(RepackError::ErrorReadTable)
+            ));
         }
     }
 }
