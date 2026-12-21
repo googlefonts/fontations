@@ -288,6 +288,13 @@ impl<'a> SubsetTable<'a> for ItemVariationData<'_> {
             }
         }
 
+        // Bit 15 of wordDeltaCount is the LONG_WORDS flag, leaving 15 bits
+        // (0..=0x7FFF) for the count. A LONG_WORDS subtable whose retained
+        // deltas all fit in i16 can exceed 0x7FFF when downgraded to !has_long.
+        if new_word_count > 0x7FFF {
+            return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW));
+        }
+
         let mut word_index: u16 = 0;
         let mut non_word_index = new_word_count;
         let mut new_ri_count: u16 = 0;
@@ -996,6 +1003,73 @@ mod test {
             s.start_serialize().unwrap();
             assert_eq!(
                 DeltaSetIndexMap::serialize(&mut s, &overflow_plan),
+                Err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW)
+            );
+            assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW);
+        }
+    }
+
+    #[test]
+    fn rejects_var_data_word_count_above_max_on_long_downgrade() {
+        let plan = Plan::default();
+        let mut region_map = IncBiMap::default();
+        region_map.add(0);
+        let mut inner_map = IncBiMap::default();
+        inner_map.add(0);
+
+        let make_var_data = |region_count: usize| {
+            // LONG_WORDS set with 0 i32 columns, so all `region_count` columns are i16.
+            BeBuffer::new()
+                .extend([1_u16, 0x8000, region_count as u16])
+                .extend(std::iter::repeat_n(0_u16, region_count))
+                .extend(std::iter::repeat_n(200_i16, region_count))
+                .to_vec()
+        };
+
+        // 0x7FFF columns outside i8 fit in the 15-bit count after downgrading.
+        let ok_bytes = make_var_data(0x7FFF);
+        let ok_var_data = ItemVariationData::read(FontData::new(&ok_bytes)).unwrap();
+        let mut s = Serializer::new(256 * 1024).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            ok_var_data.subset(&plan, &mut s, (&inner_map, &region_map)),
+            Ok(())
+        );
+        assert!(!s.in_error());
+        s.end_serialize();
+        let out = s.copy_bytes();
+        let subset = ItemVariationData::read(FontData::new(&out)).unwrap();
+        assert_eq!(subset.word_delta_count(), 0x7FFF);
+        assert_eq!(subset.region_index_count(), 0x7FFF);
+        assert_eq!(
+            get_item_delta(
+                &subset,
+                0,
+                0,
+                subset.get_delta_row_len(),
+                subset.delta_sets()
+            ),
+            200
+        );
+        assert_eq!(
+            get_item_delta(
+                &subset,
+                0,
+                0x7FFE,
+                subset.get_delta_row_len(),
+                subset.delta_sets()
+            ),
+            200
+        );
+
+        // 0x8000 columns outside i8 would collide with bit 15 (LONG_WORDS).
+        let overflow_bytes = make_var_data(0x8000);
+        let overflow_var_data = ItemVariationData::read(FontData::new(&overflow_bytes)).unwrap();
+        for buf_size in [256 * 1024, 2] {
+            let mut s = Serializer::new(buf_size).unwrap();
+            s.start_serialize().unwrap();
+            assert_eq!(
+                overflow_var_data.subset(&plan, &mut s, (&inner_map, &region_map)),
                 Err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW)
             );
             assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW);
