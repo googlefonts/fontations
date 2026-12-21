@@ -37,7 +37,8 @@ abspath() {
 }
 
 cr_dir=$(abspath "$1")
-fontations_dir=$(abspath "$(dirname "${BASH_SOURCE[0]}")/../..")
+script_dir=$(abspath "$(dirname "${BASH_SOURCE[0]}")")
+fontations_dir=$(abspath "$script_dir/../..")
 
 # Found rather than listed, so a file that moves is noticed here instead of
 # being silently dropped.
@@ -64,7 +65,16 @@ fi
 
 harness=$(mktemp -d)
 trap 'rm -rf "$harness"' EXIT
-mkdir -p "$harness/src"
+mkdir -p "$harness/src" "$harness/chromium/src"
+
+cp "$script_dir/chromium_stub.rs" "$harness/chromium/src/lib.rs"
+cat > "$harness/chromium/Cargo.toml" << 'EOF'
+[package]
+name = "chromium"
+version = "0.0.0"
+edition = "2021"
+publish = false
+EOF
 
 cat > "$harness/Cargo.toml" << EOF
 [package]
@@ -78,6 +88,7 @@ read-fonts = { path = "$fontations_dir/read-fonts" }
 font-types = { path = "$fontations_dir/font-types" }
 skrifa = { path = "$fontations_dir/skrifa" }
 incremental-font-transfer = { path = "$fontations_dir/incremental-font-transfer" }
+chromium = { path = "chromium" }
 log = "0.4"
 cxx = "1.0"
 
