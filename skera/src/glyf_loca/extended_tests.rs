@@ -98,7 +98,7 @@ fn extended_composites_remap_mixed_width_ids_and_keep_instructions() {
             },
             ..Default::default()
         };
-        let subset = SubsetGlyph::new(&glyph, &plan, true);
+        let subset = SubsetGlyph::new_extended(&glyph, &plan, LowerGid24::default());
         assert!(subset.len() > 0);
         let mut s = Serializer::new(1024).unwrap();
         s.start_serialize().unwrap();
@@ -193,12 +193,19 @@ fn extended_outlines_close_components_and_preserve_cubic_flags() {
                 else {
                     panic!()
                 };
+                let components = glyph.components().collect::<Vec<_>>();
                 assert_eq!(
-                    glyph
-                        .components()
+                    components
+                        .iter()
                         .map(|c| c.glyph.to_u32())
                         .collect::<Vec<_>>(),
                     [expected[1], expected[0]]
+                );
+                assert_eq!(
+                    components[0]
+                        .flags
+                        .contains(CompositeGlyphFlags::GID_IS_24_BIT),
+                    retain_ids
                 );
                 assert_eq!(glyph.instructions().is_none(), no_hinting);
                 for gid in &expected[..2] {
@@ -223,7 +230,7 @@ fn extended_outlines_close_components_and_preserve_cubic_flags() {
 fn extended_composites_reject_unrepresentable_remapped_ids() {
     let bytes = composite();
     let glyph = Glyph::read(FontData::new(&bytes)).unwrap();
-    for (wide, narrow) in [(0x1000000, 3), (70000, 65536)] {
+    for (wide, narrow) in [(0x1000000, 3), (70000, 65536), (4, 65536)] {
         let plan = Plan {
             glyph_map: [
                 (GlyphId::new(65536), GlyphId::new(wide)),
@@ -233,10 +240,13 @@ fn extended_composites_reject_unrepresentable_remapped_ids() {
             .collect(),
             ..Default::default()
         };
-        let subset = SubsetGlyph::new(&glyph, &plan, true);
+        let subset = SubsetGlyph::new_extended(&glyph, &plan, LowerGid24::default());
         let mut s = Serializer::new(1024).unwrap();
         s.start_serialize().unwrap();
-        assert!(subset.serialize(&mut s, &plan).is_err());
+        assert!(matches!(
+            subset.serialize(&mut s, &plan),
+            Err(SubsetTableError(tag)) if tag == GLYF
+        ));
     }
 }
 
@@ -448,12 +458,18 @@ fn gid_is_24_bit_closure_differs_between_glyf_and_extended_glyf() {
             .into_glyph()
             .unwrap();
         assert_eq!(out_font.data_for_tag(GLYF).is_some(), extended);
-        // Short loca pads the 17-byte GLYF composite to 18 bytes with 0x00,
-        // while lowercase glyf trims the 17th byte as trailing padding.
+        // In GLYF, the remapped 24-bit gid 1 fits in u16, so GID_IS_24_BIT is
+        // cleared and the record shrinks to 16 bytes. In lowercase glyf, bit 13
+        // stays set (reserved), gid 0 is remapped as 16-bit, and the 17th byte
+        // is trimmed as trailing padding.
         let expected = if extended {
-            let mut b = comp.clone();
-            b.push(0);
-            b
+            BeBuffer::new()
+                .push(-1_i16)
+                .extend([0_i16; 4])
+                .push(CompositeGlyphFlags::ARGS_ARE_XY_VALUES.bits())
+                .push(1_u16)
+                .extend([0_i8, 0])
+                .to_vec()
         } else {
             comp[..16].to_vec()
         };
@@ -469,12 +485,226 @@ fn gid_is_24_bit_closure_differs_between_glyf_and_extended_glyf() {
     let mut ext_iter = composite_component_gids(short_comp, true);
     assert_eq!(ext_iter.next(), None);
     assert_eq!(ext_iter.next(), None);
-    assert_eq!(SubsetGlyph::new(&short, &Plan::default(), true).len(), 0);
+    assert_eq!(
+        SubsetGlyph::new_extended(&short, &Plan::default(), LowerGid24::default()).len(),
+        0
+    );
     assert_eq!(
         composite_component_gids(short_comp, false).collect::<Vec<_>>(),
         [GlyphId::NOTDEF]
     );
-    assert_eq!(SubsetGlyph::new(&short, &Plan::default(), false).len(), 16);
+    assert_eq!(SubsetGlyph::new(&short, &Plan::default()).len(), 16);
+}
+
+#[test]
+fn extended_composites_lower_24_bit_ids_when_remapped_into_u16() {
+    use read_fonts::tables::glyf::Anchor;
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/219e739c9f21a16942162a53935f1dfbaf0414fa>
+    // Two 24-bit components with non-zero args and non-zero trailing
+    // instructions (10 + 7 + 7 + 4 = 28 bytes; 24 without instructions).
+    let bytes = BeBuffer::new()
+        .push(-1_i16)
+        .extend([0_i16; 4])
+        .push(
+            (CompositeGlyphFlags::GID_IS_24_BIT
+                | CompositeGlyphFlags::MORE_COMPONENTS
+                | CompositeGlyphFlags::ARGS_ARE_XY_VALUES
+                | CompositeGlyphFlags::WE_HAVE_INSTRUCTIONS)
+                .bits(),
+        )
+        .push(Uint24::new(65536))
+        .extend([11_i8, -12])
+        .push((CompositeGlyphFlags::GID_IS_24_BIT | CompositeGlyphFlags::ARGS_ARE_XY_VALUES).bits())
+        .push(Uint24::new(65537))
+        .extend([21_i8, -22])
+        .push(2_u16)
+        .extend([0xaa_u8, 0xbb])
+        .to_vec();
+    let glyph = Glyph::read(FontData::new(&bytes)).unwrap();
+
+    for (remapped, expect_first_wide) in [(u16::MAX as u32, false), (u16::MAX as u32 + 1, true)] {
+        for no_hinting in [false, true] {
+            for set_overlaps in [false, true] {
+                let mut subset_flags = SubsetFlags::SUBSET_FLAGS_DEFAULT;
+                if no_hinting {
+                    subset_flags |= SubsetFlags::SUBSET_FLAGS_NO_HINTING;
+                }
+                if set_overlaps {
+                    subset_flags |= SubsetFlags::SUBSET_FLAGS_SET_OVERLAPS_FLAG;
+                }
+                let plan = Plan {
+                    glyph_map: [
+                        (GlyphId::new(65536), GlyphId::new(remapped)),
+                        (GlyphId::new(65537), GlyphId::new(3)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    subset_flags,
+                    ..Default::default()
+                };
+                let subset = SubsetGlyph::new_extended(&glyph, &plan, LowerGid24::default());
+                let lowered = 1 + usize::from(!expect_first_wide);
+                let expected_len = (if no_hinting { 24 } else { 28 }) - lowered;
+                assert_eq!(subset.len(), expected_len);
+                let mut s = Serializer::new(1024).unwrap();
+                s.start_serialize().unwrap();
+                subset.serialize(&mut s, &plan).unwrap();
+                s.end_serialize();
+                let out = s.copy_bytes();
+                assert_eq!(out.len(), expected_len);
+                let Glyph::Composite(parsed) = Glyph::read(FontData::new(&out)).unwrap() else {
+                    panic!()
+                };
+                let components = parsed.components().collect::<Vec<_>>();
+                assert_eq!(
+                    components
+                        .iter()
+                        .map(|c| (c.glyph.to_u32(), c.anchor))
+                        .collect::<Vec<_>>(),
+                    [
+                        (remapped, Anchor::Offset { x: 11, y: -12 }),
+                        (3, Anchor::Offset { x: 21, y: -22 }),
+                    ]
+                );
+                assert_eq!(
+                    components[0]
+                        .flags
+                        .contains(CompositeGlyphFlags::GID_IS_24_BIT),
+                    expect_first_wide
+                );
+                assert!(!components[1]
+                    .flags
+                    .contains(CompositeGlyphFlags::GID_IS_24_BIT));
+                assert_eq!(
+                    components[0]
+                        .flags
+                        .contains(CompositeGlyphFlags::OVERLAP_COMPOUND),
+                    set_overlaps
+                );
+                assert!(!components[1]
+                    .flags
+                    .contains(CompositeGlyphFlags::OVERLAP_COMPOUND));
+                assert_eq!(
+                    parsed.instructions(),
+                    if no_hinting {
+                        None
+                    } else {
+                        Some(&[0xaa_u8, 0xbb][..])
+                    }
+                );
+            }
+        }
+    }
+
+    // Exercise every width returned by `component_args_len` (2, 4, 6, 8, 10, 12).
+    for (extra_flags, width) in [
+        (CompositeGlyphFlags::ARGS_ARE_XY_VALUES, 2_usize),
+        (CompositeGlyphFlags::ARG_1_AND_2_ARE_WORDS, 4),
+        (
+            CompositeGlyphFlags::ARG_1_AND_2_ARE_WORDS | CompositeGlyphFlags::WE_HAVE_A_SCALE,
+            6,
+        ),
+        (
+            CompositeGlyphFlags::ARG_1_AND_2_ARE_WORDS
+                | CompositeGlyphFlags::WE_HAVE_AN_X_AND_Y_SCALE,
+            8,
+        ),
+        (CompositeGlyphFlags::WE_HAVE_A_TWO_BY_TWO, 10),
+        (
+            CompositeGlyphFlags::ARG_1_AND_2_ARE_WORDS | CompositeGlyphFlags::WE_HAVE_A_TWO_BY_TWO,
+            12,
+        ),
+    ] {
+        let args: Vec<u8> = (1..=width as u8).collect();
+        let raw = BeBuffer::new()
+            .push(-1_i16)
+            .extend([0_i16; 4])
+            .push((CompositeGlyphFlags::GID_IS_24_BIT | extra_flags).bits())
+            .push(Uint24::new(65536))
+            .extend(args.iter().copied())
+            .to_vec();
+        let glyph = Glyph::read(FontData::new(&raw)).unwrap();
+        let plan = Plan {
+            glyph_map: [(GlyphId::new(65536), GlyphId::new(7))]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let subset = SubsetGlyph::new_extended(&glyph, &plan, LowerGid24::default());
+        assert_eq!(subset.len(), 14 + width);
+        let mut s = Serializer::new(1024).unwrap();
+        s.start_serialize().unwrap();
+        subset.serialize(&mut s, &plan).unwrap();
+        s.end_serialize();
+        let out = s.copy_bytes();
+        assert_eq!(out.len(), 14 + width);
+        assert_eq!(u16::from_be_bytes([out[10], out[11]]), extra_flags.bits());
+        assert_eq!(u16::from_be_bytes([out[12], out[13]]), 7);
+        assert_eq!(&out[14..], args.as_slice());
+    }
+
+    // With identity_gids (via RETAIN_GIDS or has_identity_glyph_map) and
+    // all_fit_u16 = false, 24-bit components <= u16::MAX lower while > u16::MAX
+    // stay 24-bit.
+    let id_bytes = BeBuffer::new()
+        .push(-1_i16)
+        .extend([0_i16; 4])
+        .push(
+            (CompositeGlyphFlags::GID_IS_24_BIT
+                | CompositeGlyphFlags::MORE_COMPONENTS
+                | CompositeGlyphFlags::ARGS_ARE_XY_VALUES)
+                .bits(),
+        )
+        .push(Uint24::new(65536))
+        .extend([1_i8, 2])
+        .push((CompositeGlyphFlags::GID_IS_24_BIT | CompositeGlyphFlags::ARGS_ARE_XY_VALUES).bits())
+        .push(Uint24::new(42))
+        .extend([3_i8, 4])
+        .to_vec();
+    let id_glyph = Glyph::read(FontData::new(&id_bytes)).unwrap();
+    for (subset_flags, lower) in [
+        (SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS, LowerGid24::default()),
+        (
+            SubsetFlags::SUBSET_FLAGS_DEFAULT,
+            LowerGid24 {
+                all_fit_u16: false,
+                identity_gids: true,
+            },
+        ),
+    ] {
+        let plan = Plan {
+            glyph_map: [
+                (GlyphId::new(65536), GlyphId::new(65536)),
+                (GlyphId::new(42), GlyphId::new(42)),
+            ]
+            .into_iter()
+            .collect(),
+            subset_flags,
+            ..Default::default()
+        };
+        let subset = SubsetGlyph::new_extended(&id_glyph, &plan, lower);
+        assert_eq!(subset.len(), 23);
+        let mut s = Serializer::new(1024).unwrap();
+        s.start_serialize().unwrap();
+        subset.serialize(&mut s, &plan).unwrap();
+        s.end_serialize();
+        let out = s.copy_bytes();
+        let Glyph::Composite(parsed) = Glyph::read(FontData::new(&out)).unwrap() else {
+            panic!()
+        };
+        let components = parsed.components().collect::<Vec<_>>();
+        assert_eq!(
+            components
+                .iter()
+                .map(|c| (
+                    c.glyph.to_u32(),
+                    c.flags.contains(CompositeGlyphFlags::GID_IS_24_BIT),
+                ))
+                .collect::<Vec<_>>(),
+            [(65536, true), (42, false)]
+        );
+    }
 }
 
 #[test]
