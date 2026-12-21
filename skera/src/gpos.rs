@@ -181,7 +181,7 @@ fn subset_gpos(
     s: &mut Serializer,
 ) -> Result<(), SerializeErrorFlags> {
     // HarfBuzz fails to subset a table that its sanitizer rejects.
-    if plan.layout_ops_exceeded.contains(Gpos::TAG) {
+    if plan.layout_ops_exceeded.contains(Gpos::TAG) || gpos.version().major != 1 {
         return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
     }
     s.set_layout_walk(OpsWalk::new(gpos.offset_data()));

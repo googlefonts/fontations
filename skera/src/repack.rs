@@ -363,7 +363,11 @@ fn find_lookup_indices(
     let version = FontData::new(bytes)
         .read_at::<MajorMinor>(0)
         .map_err(|_| RepackError::ErrorReadTable)?;
-    let wide_list = if version.major == 1 && version.minor >= 2 {
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/0bf6733c0eef746aa443b5406e1582f12c9b2d6d>
+    if version.major != 1 {
+        return Err(RepackError::ErrorReadTable);
+    }
+    let wide_list = if version.minor >= 2 {
         graph.index_for_position(root, 22)
     } else {
         None
@@ -443,6 +447,36 @@ pub(crate) mod test {
                     .index_for_position(graph.root_idx(), if wide { 22 } else { 8 })
                     .unwrap()
             );
+        }
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/0bf6733c0eef746aa443b5406e1582f12c9b2d6d>
+    #[test]
+    fn find_lookup_indices_rejects_non_v1_roots() {
+        for (major, minor) in [(0u16, 0u16), (0, 2), (2, 0), (2, 2)] {
+            let mut s = Serializer::new(1024).unwrap();
+            s.start_serialize().unwrap();
+            let list = add_object(&mut s, &[0, 0], 2, false);
+            s.push().unwrap();
+            s.embed(major).unwrap();
+            s.embed(minor).unwrap();
+            s.embed(0u16).unwrap();
+            s.embed(0u16).unwrap();
+            add_offset(&mut s, list);
+            if minor >= 2 {
+                s.embed(0u32).unwrap();
+                s.embed(0u32).unwrap();
+                s.embed(0u32).unwrap();
+                add_wide_offset(&mut s, list);
+            }
+            s.pop_pack(false).unwrap();
+            s.end_serialize();
+
+            let mut graph = Graph::from_serializer(s).unwrap();
+            assert!(matches!(
+                find_lookup_indices(&mut graph),
+                Err(RepackError::ErrorReadTable)
+            ));
         }
     }
 

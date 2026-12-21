@@ -446,11 +446,11 @@ pub struct Plan {
     layout_features: IntSet<Tag>,
     /// The tables with a walk that ran out of its [`layout::OpsBudget`], which
     /// fail to subset: layout tables, COLR, and cmap and DMAP for their UVS
-    /// tables. Also GSUB/GPOS when lookup closure encounters malformed lookup
-    /// data, GDEF, COLR and BASE when their variation store has a subtable
-    /// that can't be read, glyf when the retained glyphs exceed
-    /// [`MAX_GLYF_BYTES_FACTOR`], and CFF when seac closure exceeds its byte
-    /// or charstring operation budget.
+    /// tables. Also GSUB/GPOS when their major version is not 1 or lookup
+    /// closure encounters malformed lookup data, GDEF, COLR and BASE when
+    /// their variation store has a subtable that can't be read, glyf when the
+    /// retained glyphs exceed [`MAX_GLYF_BYTES_FACTOR`], and CFF when seac
+    /// closure exceeds its byte or charstring operation budget.
     layout_ops_exceeded: IntSet<Tag>,
 
     //active old->new feature index map after removing redundant langsys and prune_features
@@ -1009,15 +1009,23 @@ impl Plan {
     }
 
     fn layout_populate_gids_to_retain(&mut self, font: &FontRef) {
-        if !self.drop_tables.contains(Tag::new(b"GSUB")) {
+        if !self.drop_tables.contains(Gsub::TAG) {
             if let Ok(gsub) = font.gsub() {
-                gsub.closure_glyphs_lookups_features(self);
+                if gsub.version().major == 1 {
+                    gsub.closure_glyphs_lookups_features(self);
+                } else {
+                    self.layout_ops_exceeded.insert(Gsub::TAG);
+                }
             }
         }
 
-        if !self.drop_tables.contains(Tag::new(b"GPOS")) {
+        if !self.drop_tables.contains(Gpos::TAG) {
             if let Ok(gpos) = font.gpos() {
-                gpos.closure_glyphs_lookups_features(self);
+                if gpos.version().major == 1 {
+                    gpos.closure_glyphs_lookups_features(self);
+                } else {
+                    self.layout_ops_exceeded.insert(Gpos::TAG);
+                }
             }
         }
     }
@@ -1248,13 +1256,13 @@ impl Plan {
             }
         }
 
-        if !self.drop_tables.contains(Tag::new(b"GSUB")) {
+        if !self.drop_tables.contains(Gsub::TAG) && !self.layout_ops_exceeded.contains(Gsub::TAG) {
             if let Ok(gsub) = font.gsub() {
                 gsub.collect_name_ids(self);
             }
         }
 
-        if !self.drop_tables.contains(Tag::new(b"GPOS")) {
+        if !self.drop_tables.contains(Gpos::TAG) && !self.layout_ops_exceeded.contains(Gpos::TAG) {
             if let Ok(gpos) = font.gpos() {
                 gpos.collect_name_ids(self);
             }
@@ -1289,36 +1297,40 @@ impl Plan {
             &mut varidx_set,
         ));
 
-        if let Ok(gpos) = font.gpos() {
-            let mut budget = layout::OpsBudget::new(gpos.offset_data());
-            gpos.collect_variation_indices(
-                &mut CollectVariationIndicesContext::new(self, &mut varidx_set)
-                    .with_walk(budget.walk()),
-            );
-            budget.record(Gpos::TAG, self);
-            if let Some(Ok(variations)) = gpos.feature_variations() {
+        if !self.drop_tables.contains(Gpos::TAG) && !self.layout_ops_exceeded.contains(Gpos::TAG) {
+            if let Ok(gpos) = font.gpos() {
                 let mut budget = layout::OpsBudget::new(gpos.offset_data());
-                layout::collect_feature_variation_condition_indices(
-                    &variations,
-                    &self.gpos_features_w_duplicates,
-                    &self.gpos_lookups,
-                    &mut CollectVariationIndicesContext::new(self, &mut varidx_set),
-                    &mut budget,
+                gpos.collect_variation_indices(
+                    &mut CollectVariationIndicesContext::new(self, &mut varidx_set)
+                        .with_walk(budget.walk()),
                 );
                 budget.record(Gpos::TAG, self);
+                if let Some(Ok(variations)) = gpos.feature_variations() {
+                    let mut budget = layout::OpsBudget::new(gpos.offset_data());
+                    layout::collect_feature_variation_condition_indices(
+                        &variations,
+                        &self.gpos_features_w_duplicates,
+                        &self.gpos_lookups,
+                        &mut CollectVariationIndicesContext::new(self, &mut varidx_set),
+                        &mut budget,
+                    );
+                    budget.record(Gpos::TAG, self);
+                }
             }
         }
-        if let Ok(gsub) = font.gsub() {
-            if let Some(Ok(variations)) = gsub.feature_variations() {
-                let mut budget = layout::OpsBudget::new(gsub.offset_data());
-                layout::collect_feature_variation_condition_indices(
-                    &variations,
-                    &self.gsub_features_w_duplicates,
-                    &self.gsub_lookups,
-                    &mut CollectVariationIndicesContext::new(self, &mut varidx_set),
-                    &mut budget,
-                );
-                budget.record(Gsub::TAG, self);
+        if !self.drop_tables.contains(Gsub::TAG) && !self.layout_ops_exceeded.contains(Gsub::TAG) {
+            if let Ok(gsub) = font.gsub() {
+                if let Some(Ok(variations)) = gsub.feature_variations() {
+                    let mut budget = layout::OpsBudget::new(gsub.offset_data());
+                    layout::collect_feature_variation_condition_indices(
+                        &variations,
+                        &self.gsub_features_w_duplicates,
+                        &self.gsub_lookups,
+                        &mut CollectVariationIndicesContext::new(self, &mut varidx_set),
+                        &mut budget,
+                    );
+                    budget.record(Gsub::TAG, self);
+                }
             }
         }
         if !self.drop_tables.contains(Math::TAG) && !self.layout_ops_exceeded.contains(Math::TAG) {
