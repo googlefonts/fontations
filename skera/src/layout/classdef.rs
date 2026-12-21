@@ -142,6 +142,52 @@ subset_classdef!(ClassDefFormat2, Format2);
 subset_classdef!(ClassDefFormat3, Format3);
 subset_classdef!(ClassDefFormat4, Format4);
 
+pub(crate) const CLASSDEF_EMPTY_SIZE: usize = 4;
+
+/// Picks the smallest encodable `ClassDef` format (preferring narrow formats
+/// 1–2 whenever either fits, and the lower format number on ties) and returns
+/// `(format, byte_size)`.
+// ref: <https://github.com/harfbuzz/harfbuzz/commit/d2e218ac266415ff11f8db0ef0f49432a206cfba>
+pub(crate) fn select_class_def_format_and_size(
+    max_gid: u32,
+    span: u32,
+    ranges: usize,
+    max_class: u32,
+) -> Option<(u16, usize)> {
+    const U16_MAX: u32 = u16::MAX as u32;
+    const U24_MAX: u32 = Uint24::MAX.to_u32();
+    fn consider(best: &mut Option<(u16, u64)>, format: u16, size: u64) {
+        if best.is_none_or(|(_, best_size)| size < best_size) {
+            *best = Some((format, size));
+        }
+    }
+    let mut best = None;
+    if max_gid <= U16_MAX && max_class <= U16_MAX {
+        if span <= U16_MAX {
+            consider(&mut best, 1, 6 + 2 * u64::from(span));
+        }
+        if ranges <= u16::MAX as usize {
+            consider(&mut best, 2, 4 + 6 * ranges as u64);
+        }
+        // Unlike HarfBuzz, stay in format 2 whenever it fits (including
+        // span == 65,536 with 32,769..=65,535 ranges) instead of upgrading a
+        // 16-bit table to beyond-64k format 3.
+        if let Some((format, size)) = best {
+            return Some((format, size as usize));
+        }
+    }
+    if max_gid <= U24_MAX && max_class <= U24_MAX {
+        if span <= U24_MAX {
+            consider(&mut best, 3, 8 + 3 * u64::from(span));
+        }
+        // Format 4 widens glyph IDs and the range count, but not class values.
+        if ranges <= U24_MAX as usize && max_class <= U16_MAX {
+            consider(&mut best, 4, 5 + 8 * ranges as u64);
+        }
+    }
+    best.map(|(format, size)| (format, size as usize))
+}
+
 impl<'a> Serialize<'a> for ClassDef<'a> {
     type Args = &'a [(u32, u32)];
     fn serialize(s: &mut Serializer, pairs: Self::Args) -> Result<(), SerializeErrorFlags> {
@@ -167,22 +213,12 @@ impl<'a> Serialize<'a> for ClassDef<'a> {
             max_class = max_class.max(class);
         }
         let span = last - first + 1;
-        if last <= u16::MAX as u32 && max_class <= u16::MAX as u32 {
-            // Preserve the existing array-versus-range choice when both fit.
-            if span <= u16::MAX as u32 && (span as usize) < ranges * 3 {
-                return ClassDefFormat1::serialize(s, pairs);
-            }
-            if ranges <= u16::MAX as usize {
-                return ClassDefFormat2::serialize(s, pairs);
-            }
-        }
-        // Format 4 widens glyph IDs and the range count, but not class values.
-        if max_class > u16::MAX as u32
-            || (Uint24::checked_new(span).is_some() && u64::from(span) * 3 < ranges as u64 * 8)
-        {
-            ClassDefFormat3::serialize(s, pairs)
-        } else {
-            ClassDefFormat4::serialize(s, pairs)
+        match select_class_def_format_and_size(last, span, ranges, max_class) {
+            Some((1, _)) => ClassDefFormat1::serialize(s, pairs),
+            Some((2, _)) => ClassDefFormat2::serialize(s, pairs),
+            Some((3, _)) => ClassDefFormat3::serialize(s, pairs),
+            Some((4, _)) => ClassDefFormat4::serialize(s, pairs),
+            _ => Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW)),
         }
     }
 }
@@ -364,6 +400,28 @@ mod tests {
             (vec![(65535, 1)], 1),
             ((65532..=65535).map(|gid| (gid, 1)).collect(), 2),
             (vec![(65536, 1)], 3),
+            // span=2, ranges=1: format 3 is 14 bytes, format 4 is 13 bytes.
+            (vec![(65536, 1), (65537, 1)], 4),
+            // span=3, ranges=2: format 3 is 17 bytes, format 4 is 21 bytes.
+            (vec![(65536, 1), (65538, 1)], 3),
+            // span=5, ranges=2: format 3 is 23 bytes, format 4 is 21 bytes.
+            (
+                vec![(65536, 1), (65537, 1), (65538, 1), (65539, 1), (65540, 2)],
+                4,
+            ),
+            // span=7, ranges=3: format 3 and format 4 tie at 29 bytes; prefer 3.
+            (
+                vec![
+                    (65536, 1),
+                    (65537, 1),
+                    (65538, 1),
+                    (65539, 2),
+                    (65540, 2),
+                    (65541, 2),
+                    (65542, 3),
+                ],
+                3,
+            ),
             ((65534..=65537).map(|gid| (gid, 1)).collect(), 4),
             (vec![(1, 65536), (2, 0xffffff)], 3),
             ((0..=65535).map(|gid| (gid, 1)).collect(), 2),
@@ -388,6 +446,25 @@ mod tests {
                 }
             }
         }
+        // Full 16-bit span (65,536) cannot use format 1; stay in format 2 while
+        // classRangeCount fits in u16 (even though format 3 is smaller at 196,616
+        // bytes), and fall through to format 3 only when ranges also exceed u16.
+        assert_eq!(
+            select_class_def_format_and_size(65535, 65536, 32769, 1),
+            Some((2, 196_618))
+        );
+        assert_eq!(
+            select_class_def_format_and_size(65535, 65536, 65536, 1),
+            Some((3, 196_616))
+        );
+        assert_eq!(
+            select_class_def_format_and_size(0xFF_FFFF, 0x100_0000, 1, 0x1_0000),
+            None
+        );
+        assert_eq!(
+            select_class_def_format_and_size(0xFF_FFFF, 0x100_0000, 0x100_0000, 1),
+            None
+        );
     }
 
     #[test]

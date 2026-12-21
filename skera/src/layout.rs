@@ -1,6 +1,7 @@
 //! impl subset() for layout common tables
 
 mod classdef;
+pub(crate) use classdef::{select_class_def_format_and_size, CLASSDEF_EMPTY_SIZE};
 mod condition;
 pub(crate) use condition::collect_feature_variation_condition_indices;
 use condition::condition_ops_budget;
