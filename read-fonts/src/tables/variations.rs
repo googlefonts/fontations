@@ -1516,7 +1516,7 @@ impl EntryFormat {
 
     // called from codegen
     pub(crate) fn map_size(self, map_count: impl Into<u32>) -> usize {
-        self.entry_size() as usize * map_count.into() as usize
+        (self.entry_size() as usize).saturating_mul(map_count.into() as usize)
     }
 }
 
@@ -1540,7 +1540,7 @@ impl DeltaSetIndexMap<'_> {
         // https://learn.microsoft.com/en-us/typography/opentype/spec/otvarcommonformats
         // #associating-target-items-to-variation-data
         let index = index.min(map_count.saturating_sub(1));
-        let offset = index as usize * entry_size as usize;
+        let offset = (index as usize).saturating_mul(entry_size as usize);
         let entry = match entry_size {
             1 => data.read_at::<u8>(offset)? as u32,
             2 => data.read_at::<u16>(offset)? as u32,
@@ -1805,7 +1805,7 @@ impl<'a> ItemVariationData<'a> {
         let long_words = word_delta_count & 0x8000 != 0;
         let word_delta_count = word_delta_count & 0x7FFF;
 
-        let offset = bytes_per_row * inner_index as usize;
+        let offset = bytes_per_row.saturating_mul(inner_index as usize);
         ItemDeltas {
             bytes: self.delta_sets().get(offset..).unwrap_or_default().iter(),
             word_delta_count,
@@ -1838,7 +1838,7 @@ impl<'a> ItemVariationData<'a> {
         region_index_count: u16,
     ) -> usize {
         let bytes_per_row = Self::delta_row_len(word_delta_count, region_index_count);
-        bytes_per_row * item_count as usize
+        bytes_per_row.saturating_mul(item_count as usize)
     }
 }
 
@@ -2685,5 +2685,59 @@ mod tests {
             map.get(0x0001_0002).unwrap(),
             DeltaSetIndex { outer: 1, inner: 2 }
         );
+    }
+
+    #[test]
+    fn delta_set_index_map_size_and_offset_do_not_wrap() {
+        let entry_format = EntryFormat::MAP_ENTRY_SIZE_MASK; // entry_size = 4
+        let wrap_count = u32::MAX / 4 + 2; // wraps to 4 on 32-bit
+        assert_eq!(
+            entry_format.map_size(wrap_count),
+            usize::try_from(4_u64 * u64::from(wrap_count)).unwrap_or(usize::MAX)
+        );
+        assert_eq!(
+            entry_format.map_size(u32::MAX / 4 + 1),
+            usize::try_from(4_u64 * u64::from(u32::MAX / 4 + 1)).unwrap_or(usize::MAX)
+        );
+
+        let data = BeBuffer::new()
+            .push(1u8) // format 1
+            .push(entry_format)
+            .push(wrap_count)
+            .push(0x0102_0304u32);
+        let map = DeltaSetIndexMap::read(data.data().into()).unwrap();
+        let DeltaSetIndexMap::Format1(fmt1) = &map else {
+            panic!("expected format 1 DeltaSetIndexMap");
+        };
+        assert!(fmt1.map_data().is_empty());
+        assert_eq!(map.get(u32::MAX / 4 + 1), Err(ReadError::OutOfBounds));
+    }
+
+    #[test]
+    fn item_variation_data_size_and_offset_do_not_wrap() {
+        // 32,767 i32 + 32,768 i16 = 196,604 bytes per row:
+        // 21,845 * 196,604 = 4,294,814,380 <= u32::MAX
+        // 21,846 * 196,604 = 4,295,010,984 (wraps to 43,688 on 32-bit)
+        let row_len = 196_604_u64;
+        assert_eq!(
+            ItemVariationData::delta_row_len(0xFFFF, u16::MAX),
+            row_len as usize
+        );
+        assert_eq!(
+            ItemVariationData::delta_sets_len(21_845, 0xFFFF, u16::MAX),
+            (21_845_u64 * row_len) as usize
+        );
+        assert_eq!(
+            ItemVariationData::delta_sets_len(21_846, 0xFFFF, u16::MAX),
+            usize::try_from(21_846_u64 * row_len).unwrap_or(usize::MAX)
+        );
+
+        let data = BeBuffer::new()
+            .extend([21_846_u16, 0xFFFF, u16::MAX])
+            .extend(core::iter::repeat_n(0_u16, u16::MAX as usize))
+            .extend(core::iter::repeat_n(1_u8, 43_688));
+        let var_data = ItemVariationData::read(data.data().into()).unwrap();
+        assert!(var_data.delta_sets().is_empty());
+        assert!(var_data.delta_set(21_846).next().is_none());
     }
 }

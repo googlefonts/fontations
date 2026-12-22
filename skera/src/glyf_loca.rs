@@ -79,6 +79,17 @@ fn subset_glyf_inner(
 
     let mut subset_glyphs = Vec::with_capacity(plan.new_to_old_gid_list.len());
     let mut max_offset: u32 = 0;
+    // Unmapped GIDs are still rejected during serialization.
+    let all_fit_u16 = plan.num_output_glyphs <= u16::MAX as usize + 1;
+    let lower_gid_24 = LowerGid24 {
+        all_fit_u16,
+        identity_gids: extended
+            && !all_fit_u16
+            && (plan
+                .subset_flags
+                .contains(SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS)
+                || plan.has_identity_glyph_map()),
+    };
 
     for (new_gid, old_gid) in &plan.new_to_old_gid_list {
         match loca.get(*old_gid, glyf) {
@@ -97,7 +108,11 @@ fn subset_glyf_inner(
                     subset_glyphs.push(SubsetGlyph::Empty);
                     continue;
                 };
-                let subset_glyph = SubsetGlyph::new(&glyph, plan);
+                let subset_glyph = if extended {
+                    SubsetGlyph::new_extended(&glyph, plan, lower_gid_24)
+                } else {
+                    SubsetGlyph::new(&glyph, plan)
+                };
                 let trimmed_len = subset_glyph.len();
                 max_offset = max_offset
                     .checked_add(
@@ -217,10 +232,20 @@ fn write_glyf_loca(
     Ok(loca_out)
 }
 
+#[derive(Clone, Copy, Default)]
+struct LowerGid24 {
+    all_fit_u16: bool,
+    identity_gids: bool,
+}
+
 enum SubsetGlyph<'a> {
     Empty,
     Simple(SimpleSubsetGlyph<'a>),
+    // Encode `extended` in the discriminant instead of a bool field so no
+    // 1-byte field overlaps `SimpleSubsetGlyph`'s 8-byte slice words and
+    // triggers byte-splitting in enum SROA. Lowercase composites never shrink.
     Composite(&'a [u8]),
+    ExtendedComposite { bytes: &'a [u8], out_len: usize },
 }
 
 impl<'a> SubsetGlyph<'a> {
@@ -229,8 +254,17 @@ impl<'a> SubsetGlyph<'a> {
             Simple(glyph) => SimpleSubsetGlyph::new(glyph, plan)
                 .map(Self::Simple)
                 .unwrap_or(Self::Empty),
-            Composite(glyph) => trim_composite_glyph(glyph, plan)
-                .map(Self::Composite)
+            Composite(glyph) => trim_composite_glyph::<false>(glyph, plan, LowerGid24::default())
+                .map(|(bytes, _)| Self::Composite(bytes))
+                .unwrap_or(Self::Empty),
+        }
+    }
+
+    fn new_extended(glyph: &Glyph<'a>, plan: &Plan, lower: LowerGid24) -> Self {
+        match glyph {
+            Simple(_) => Self::new(glyph, plan),
+            Composite(glyph) => trim_extended_composite_glyph(glyph, plan, lower)
+                .map(|(bytes, out_len)| Self::ExtendedComposite { bytes, out_len })
                 .unwrap_or(Self::Empty),
         }
     }
@@ -240,6 +274,7 @@ impl<'a> SubsetGlyph<'a> {
             Self::Empty => 0,
             Self::Simple(glyph) => glyph.len(),
             Self::Composite(bytes) => bytes.len(),
+            Self::ExtendedComposite { out_len, .. } => *out_len,
         }
     }
 
@@ -247,7 +282,10 @@ impl<'a> SubsetGlyph<'a> {
         match self {
             Self::Empty => Ok(()),
             Self::Simple(glyph) => glyph.serialize(s),
-            Self::Composite(bytes) => serialize_composite_glyph(s, bytes, plan),
+            Self::Composite(bytes) => serialize_composite_glyph::<false>(s, bytes, plan),
+            Self::ExtendedComposite { bytes, out_len } => {
+                serialize_extended_composite_glyph(s, bytes, *out_len, plan)
+            }
         }
     }
 }
@@ -330,7 +368,37 @@ impl<'a> SimpleSubsetGlyph<'a> {
     }
 }
 
-fn trim_composite_glyph<'a>(g: &CompositeGlyph<'a>, plan: &Plan) -> Option<&'a [u8]> {
+fn lowers_gid_24(old_gid: GlyphId, plan: &Plan, identity_gids: bool) -> bool {
+    if identity_gids {
+        u16::try_from(old_gid.to_u32()).is_ok()
+    } else {
+        plan.glyph_map
+            .get(&old_gid)
+            .is_some_and(|new_gid| u16::try_from(new_gid.to_u32()).is_ok())
+    }
+}
+
+// Keep extended composite trimming out of `subset_glyf` so the lowercase
+// `glyf` loop stays compact and specialized on `EXTENDED = false`.
+#[inline(never)]
+fn trim_extended_composite_glyph<'a>(
+    g: &CompositeGlyph<'a>,
+    plan: &Plan,
+    mut lower: LowerGid24,
+) -> Option<(&'a [u8], usize)> {
+    // Honor RETAIN_GIDS for direct callers passing identity_gids = false;
+    // subset_glyf_inner also checks it first to skip has_identity_glyph_map().
+    lower.identity_gids |= plan
+        .subset_flags
+        .contains(SubsetFlags::SUBSET_FLAGS_RETAIN_GIDS);
+    trim_composite_glyph::<true>(g, plan, lower)
+}
+
+fn trim_composite_glyph<'a, const EXTENDED: bool>(
+    g: &CompositeGlyph<'a>,
+    plan: &Plan,
+    lower: LowerGid24,
+) -> Option<(&'a [u8], usize)> {
     let glyph_bytes = g.offset_data().as_bytes();
     let len = glyph_bytes.len();
     if len < 10 {
@@ -340,6 +408,7 @@ fn trim_composite_glyph<'a>(g: &CompositeGlyph<'a>, plan: &Plan) -> Option<&'a [
     let mut more = true;
     let mut we_have_instructions = false;
     let mut i: usize = 10;
+    let mut lowered: usize = 0;
 
     while more {
         if i + 4 > len {
@@ -357,23 +426,15 @@ fn trim_composite_glyph<'a>(g: &CompositeGlyph<'a>, plan: &Plan) -> Option<&'a [
         // Leave unmapped component GIDs for serialize_composite_glyph to reject
         // rather than turning the composite into an empty glyph.
         // ref: <https://github.com/harfbuzz/harfbuzz/commit/491068d61dda1afbba60f7878a5c79b9897fb5da>
-        let (_, gid_len) = component_gid(glyph_bytes.get(i + 2..)?, flags)?;
-
-        i += 2 + gid_len;
-
-        if flags.contains(CompositeGlyphFlags::ARG_1_AND_2_ARE_WORDS) {
-            i += 4;
-        } else {
-            i += 2;
+        let (old_gid, gid_len) = component_gid(glyph_bytes.get(i + 2..)?, flags, EXTENDED)?;
+        if EXTENDED
+            && gid_len == 3
+            && (lower.all_fit_u16 || lowers_gid_24(old_gid, plan, lower.identity_gids))
+        {
+            lowered += 1;
         }
 
-        if flags.contains(CompositeGlyphFlags::WE_HAVE_A_SCALE) {
-            i += 2;
-        } else if flags.contains(CompositeGlyphFlags::WE_HAVE_AN_X_AND_Y_SCALE) {
-            i += 4;
-        } else if flags.contains(CompositeGlyphFlags::WE_HAVE_A_TWO_BY_TWO) {
-            i += 8;
-        }
+        i += 2 + gid_len + component_args_len(flags);
 
         more = flags.contains(CompositeGlyphFlags::MORE_COMPONENTS);
     }
@@ -394,19 +455,52 @@ fn trim_composite_glyph<'a>(g: &CompositeGlyph<'a>, plan: &Plan) -> Option<&'a [
         return None;
     }
 
-    glyph_bytes.get(..i)
+    Some((glyph_bytes.get(..i)?, i - lowered))
 }
 
-fn serialize_composite_glyph(
+fn adjusted_component_flags(
+    orig_flags: u16,
+    is_first: bool,
+    drop_hinting: bool,
+    set_overlaps_flag: bool,
+) -> u16 {
+    let mut flags = orig_flags;
+    if drop_hinting {
+        flags &= !CompositeGlyphFlags::WE_HAVE_INSTRUCTIONS.bits();
+    }
+    // only set overlaps flag on the first component
+    if set_overlaps_flag && is_first {
+        flags |= CompositeGlyphFlags::OVERLAP_COMPOUND.bits();
+    }
+    flags
+}
+
+// Keep extended composite serialization out of `SubsetGlyph::serialize` so
+// the lowercase `glyf` path stays specialized on `EXTENDED = false`.
+#[inline(never)]
+fn serialize_extended_composite_glyph(
+    s: &mut Serializer,
+    bytes: &[u8],
+    out_len: usize,
+    plan: &Plan,
+) -> Result<(), SubsetError> {
+    if out_len < bytes.len() {
+        return serialize_composite_glyph_compacted(s, bytes, out_len, plan);
+    }
+    if out_len != bytes.len() {
+        return Err(SubsetTableError(GLYF));
+    }
+    serialize_composite_glyph::<true>(s, bytes, plan)
+}
+
+fn serialize_composite_glyph<const EXTENDED: bool>(
     s: &mut Serializer,
     bytes: &[u8],
     plan: &Plan,
 ) -> Result<(), SubsetError> {
-    let map_err = |_| SubsetTableError(Glyf::TAG);
-    let start = s.embed_bytes(bytes).map_err(map_err)?;
-    let out = s
-        .get_mut_data(start..start + bytes.len())
-        .ok_or(SubsetTableError(Glyf::TAG))?;
+    let err = || SubsetTableError(if EXTENDED { GLYF } else { Glyf::TAG });
+    let start = s.embed_bytes(bytes).map_err(|_| err())?;
+    let out = s.get_mut_data(start..start + bytes.len()).ok_or_else(err)?;
 
     let drop_hinting = plan
         .subset_flags
@@ -421,65 +515,197 @@ fn serialize_composite_glyph(
 
     while more {
         if i + 4 > len {
-            return Err(SubsetTableError(Glyf::TAG));
+            return Err(err());
         }
         let orig_flags = u16::from_be_bytes([out[i], out[i + 1]]);
-        let mut flags = orig_flags;
-
-        if drop_hinting {
-            flags &= !CompositeGlyphFlags::WE_HAVE_INSTRUCTIONS.bits();
-        }
-
-        // only set overlaps flag on the first component
-        if set_overlaps_flag && i == 10 {
-            flags |= CompositeGlyphFlags::OVERLAP_COMPOUND.bits();
-        }
-
+        let flags = adjusted_component_flags(orig_flags, i == 10, drop_hinting, set_overlaps_flag);
         if flags != orig_flags {
             out[i..i + 2].copy_from_slice(&flags.to_be_bytes());
         }
 
         let comp_flags = CompositeGlyphFlags::from_bits_truncate(orig_flags);
         let (old_gid, gid_len) =
-            component_gid(&out[i + 2..], comp_flags).ok_or(SubsetTableError(Glyf::TAG))?;
-        let new_gid = plan
-            .glyph_map
-            .get(&old_gid)
-            .ok_or(SubsetTableError(Glyf::TAG))?
-            .to_u32();
-        if gid_len == 3 {
-            let new_gid =
-                Uint24::try_from(new_gid as usize).map_err(|_| SubsetTableError(Glyf::TAG))?;
+            component_gid(&out[i + 2..], comp_flags, EXTENDED).ok_or_else(err)?;
+        let new_gid = plan.glyph_map.get(&old_gid).ok_or_else(err)?.to_u32();
+        if EXTENDED && gid_len == 3 {
+            let new_gid = Uint24::try_from(new_gid as usize).map_err(|_| err())?;
             out[i + 2..i + 5].copy_from_slice(&new_gid.to_be_bytes());
         } else {
-            let new_gid = u16::try_from(new_gid).map_err(|_| SubsetTableError(Glyf::TAG))?;
+            let new_gid = u16::try_from(new_gid).map_err(|_| err())?;
             out[i + 2..i + 4].copy_from_slice(&new_gid.to_be_bytes());
         }
 
-        i += 2 + gid_len;
-
-        if comp_flags.contains(CompositeGlyphFlags::ARG_1_AND_2_ARE_WORDS) {
-            i += 4;
-        } else {
-            i += 2;
-        }
-
-        if comp_flags.contains(CompositeGlyphFlags::WE_HAVE_A_SCALE) {
-            i += 2;
-        } else if comp_flags.contains(CompositeGlyphFlags::WE_HAVE_AN_X_AND_Y_SCALE) {
-            i += 4;
-        } else if comp_flags.contains(CompositeGlyphFlags::WE_HAVE_A_TWO_BY_TWO) {
-            i += 8;
-        }
-
+        i += 2 + gid_len + component_args_len(comp_flags);
         more = comp_flags.contains(CompositeGlyphFlags::MORE_COMPONENTS);
     }
 
     Ok(())
 }
 
-fn component_gid(bytes: &[u8], flags: CompositeGlyphFlags) -> Option<(GlyphId, usize)> {
-    if flags.contains(CompositeGlyphFlags::GID_IS_24_BIT) {
+#[inline]
+fn copy_fixed<const N: usize>(dst: &mut [u8], src: &[u8]) {
+    if let (Ok(d), Ok(s)) = (
+        <&mut [u8; N]>::try_from(&mut *dst),
+        <&[u8; N]>::try_from(src),
+    ) {
+        *d = *s;
+    } else {
+        dst.copy_from_slice(src);
+    }
+}
+
+#[inline]
+fn copy_component_args(dst: &mut [u8], src: &[u8]) {
+    // `component_args_len` returns 2, 4, 6, 8, 10, or 12 bytes; dispatch on
+    // fixed widths to avoid per-component `memcpy` calls and register spills.
+    debug_assert_eq!(dst.len(), src.len());
+    match src.len() {
+        2 => copy_fixed::<2>(dst, src),
+        4 => copy_fixed::<4>(dst, src),
+        6 => copy_fixed::<6>(dst, src),
+        8 => copy_fixed::<8>(dst, src),
+        10 => copy_fixed::<10>(dst, src),
+        12 => copy_fixed::<12>(dst, src),
+        _ => dst.copy_from_slice(src),
+    }
+}
+
+// Lower 24-bit GLYF component IDs to 16-bit when at least one remapped ID fits
+// in u16 (`out_len < bytes.len()`, so `extended` is always true). Unlike
+// HarfBuzz (SubsetGlyph.hh), skera computes `out_len` before writing LOCA, so
+// the glyph shrinks directly without trailing padding.
+// ref: <https://github.com/harfbuzz/harfbuzz/commit/219e739c9f21a16942162a53935f1dfbaf0414fa>
+// ref: <https://github.com/harfbuzz/harfbuzz/commit/5864b07dcf021e62e5686666c73c1839f62edc82>
+#[inline(never)]
+fn serialize_composite_glyph_compacted(
+    s: &mut Serializer,
+    bytes: &[u8],
+    out_len: usize,
+    plan: &Plan,
+) -> Result<(), SubsetError> {
+    let err = || SubsetTableError(GLYF);
+    let (src_header, mut src) = bytes.split_at_checked(10).ok_or_else(err)?;
+    if out_len < 10 {
+        return Err(err());
+    }
+    let start = s.allocate_size(out_len, false).map_err(|_| err())?;
+    let out = s.get_mut_data(start..start + out_len).ok_or_else(err)?;
+    let (dst_header, mut dst) = out.split_at_mut_checked(10).ok_or_else(err)?;
+    dst_header.copy_from_slice(src_header);
+
+    let drop_hinting = plan
+        .subset_flags
+        .contains(SubsetFlags::SUBSET_FLAGS_NO_HINTING);
+    let set_overlaps_flag = plan
+        .subset_flags
+        .contains(SubsetFlags::SUBSET_FLAGS_SET_OVERLAPS_FLAG);
+
+    let mut is_first = true;
+    let mut more = true;
+
+    while more {
+        let (flags_bytes, after_flags) = src.split_at_checked(2).ok_or_else(err)?;
+        let orig_flags = u16::from_be_bytes([flags_bytes[0], flags_bytes[1]]);
+        let mut flags =
+            adjusted_component_flags(orig_flags, is_first, drop_hinting, set_overlaps_flag);
+        is_first = false;
+
+        let comp_flags = CompositeGlyphFlags::from_bits_truncate(orig_flags);
+        let (old_gid, gid_len) = component_gid(after_flags, comp_flags, true).ok_or_else(err)?;
+        let after_gid = &after_flags[gid_len..];
+        let new_gid = plan.glyph_map.get(&old_gid).ok_or_else(err)?.to_u32();
+
+        let (src_args, next_src) = after_gid
+            .split_at_checked(component_args_len(comp_flags))
+            .ok_or_else(err)?;
+        let after_dst_gid = match (gid_len, u16::try_from(new_gid)) {
+            (3, Err(_)) => {
+                let wide = Uint24::try_from(new_gid as usize).map_err(|_| err())?;
+                let (head, rest) = dst.split_at_mut_checked(5).ok_or_else(err)?;
+                head[..2].copy_from_slice(&flags.to_be_bytes());
+                head[2..5].copy_from_slice(&wide.to_be_bytes());
+                rest
+            }
+            (_, Ok(narrow)) => {
+                if gid_len == 3 {
+                    flags &= !CompositeGlyphFlags::GID_IS_24_BIT.bits();
+                }
+                let (head, rest) = dst.split_at_mut_checked(4).ok_or_else(err)?;
+                head[..2].copy_from_slice(&flags.to_be_bytes());
+                head[2..4].copy_from_slice(&narrow.to_be_bytes());
+                rest
+            }
+            (_, Err(_)) => return Err(err()),
+        };
+        let (dst_args, next_dst) = after_dst_gid
+            .split_at_mut_checked(src_args.len())
+            .ok_or_else(err)?;
+        copy_component_args(dst_args, src_args);
+
+        src = next_src;
+        dst = next_dst;
+        more = comp_flags.contains(CompositeGlyphFlags::MORE_COMPONENTS);
+    }
+
+    if dst.len() != src.len() {
+        return Err(err());
+    }
+    if !src.is_empty() {
+        dst.copy_from_slice(src);
+    }
+    Ok(())
+}
+
+/// Iterates component glyph IDs of a composite glyph, honoring
+/// `GID_IS_24_BIT` only when `extended` is true (uppercase `GLYF`).
+// ref: <https://github.com/harfbuzz/harfbuzz/commit/5864b07dcf021e62e5686666c73c1839f62edc82>
+pub(crate) fn composite_component_gids<'a>(
+    g: &CompositeGlyph<'a>,
+    extended: bool,
+) -> impl Iterator<Item = GlyphId> + 'a {
+    let mut rest = g.component_data();
+    core::iter::from_fn(move || {
+        let flags_bytes = rest.get(..2)?;
+        let flags = CompositeGlyphFlags::from_bits_truncate(u16::from_be_bytes([
+            flags_bytes[0],
+            flags_bytes[1],
+        ]));
+        let (gid, gid_len) = component_gid(&rest[2..], flags, extended)?;
+        let step = 2 + gid_len + component_args_len(flags);
+        rest = rest.get(step..)?;
+        if !flags.contains(CompositeGlyphFlags::MORE_COMPONENTS) {
+            rest = &[];
+        }
+        Some(gid)
+    })
+}
+
+fn component_args_len(flags: CompositeGlyphFlags) -> usize {
+    let args = if flags.contains(CompositeGlyphFlags::ARG_1_AND_2_ARE_WORDS) {
+        4
+    } else {
+        2
+    };
+    let transform = if flags.contains(CompositeGlyphFlags::WE_HAVE_A_SCALE) {
+        2
+    } else if flags.contains(CompositeGlyphFlags::WE_HAVE_AN_X_AND_Y_SCALE) {
+        4
+    } else if flags.contains(CompositeGlyphFlags::WE_HAVE_A_TWO_BY_TWO) {
+        8
+    } else {
+        0
+    };
+    args + transform
+}
+
+// GID_IS_24_BIT is only defined in uppercase GLYF; bit 13 is reserved in glyf.
+// ref: <https://github.com/harfbuzz/harfbuzz/commit/5864b07dcf021e62e5686666c73c1839f62edc82>
+fn component_gid(
+    bytes: &[u8],
+    flags: CompositeGlyphFlags,
+    extended: bool,
+) -> Option<(GlyphId, usize)> {
+    if extended && flags.contains(CompositeGlyphFlags::GID_IS_24_BIT) {
         Some((GlyphId::new(Uint24::read(bytes.get(..3)?)?.to_u32()), 3))
     } else {
         Some((GlyphId::new(u32::from(u16::read(bytes.get(..2)?)?)), 2))

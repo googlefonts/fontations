@@ -114,23 +114,31 @@ impl<'a> SubsetTable<'a> for VariationRegionList<'a> {
         s: &mut Serializer,
         region_map: &IncBiMap,
     ) -> Result<(), SerializeErrorFlags> {
+        // VariationRegionList.regionCount must be less than 32,768.
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/a945625923036dc640158dc6828c2fd99eab384c>
+        let Some(region_count) = u16::try_from(region_map.len())
+            .ok()
+            .filter(|&n| n <= 0x7FFF)
+        else {
+            return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW));
+        };
+
         let axis_count = self.axis_count();
         s.embed(axis_count)?;
-
-        let region_count = region_map.len() as u16;
         s.embed(region_count)?;
 
         if region_count == 0 {
             return Ok(());
         }
-        //Fixed size of a VariationRegion
-        let var_region_size = 3 * axis_count as usize * F2Dot14::RAW_BYTE_LEN;
-        if var_region_size.checked_mul(region_count as usize).is_none() {
-            return Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER);
-        }
+        // Fixed size of a VariationRegion (at most 6 * 65,535 = 393,210 bytes).
+        let var_region_size = 3 * u32::from(axis_count) * F2Dot14::RAW_BYTE_LEN as u32;
+        let Some(subset_var_regions_size) = var_region_size.checked_mul(u32::from(region_count))
+        else {
+            return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW));
+        };
 
-        let subset_var_regions_size = var_region_size * region_count as usize;
-        let var_regions_pos = s.allocate_size(subset_var_regions_size, false)?;
+        let var_region_size = var_region_size as usize;
+        let var_regions_pos = s.allocate_size(subset_var_regions_size as usize, false)?;
 
         let src_region_count = self.region_count() as u32;
         let Some(src_var_regions_bytes) = self
@@ -216,7 +224,10 @@ impl<'a> SubsetTable<'a> for ItemVariationData<'_> {
         args: (&IncBiMap, &IncBiMap),
     ) -> Result<(), SerializeErrorFlags> {
         let (inner_map, region_map) = args;
-        let new_item_count = inner_map.len() as u16;
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/91085cd9904aaba9b529f3e3ffaa6da4bcb7f89f>
+        let Ok(new_item_count) = u16::try_from(inner_map.len()) else {
+            return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW));
+        };
         s.embed(new_item_count)?;
 
         // optimize word count
@@ -277,6 +288,13 @@ impl<'a> SubsetTable<'a> for ItemVariationData<'_> {
             }
         }
 
+        // Bit 15 of wordDeltaCount is the LONG_WORDS flag, leaving 15 bits
+        // (0..=0x7FFF) for the count. A LONG_WORDS subtable whose retained
+        // deltas all fit in i16 can exceed 0x7FFF when downgraded to !has_long.
+        if new_word_count > 0x7FFF {
+            return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW));
+        }
+
         let mut word_index: u16 = 0;
         let mut non_word_index = new_word_count;
         let mut new_ri_count: u16 = 0;
@@ -303,6 +321,16 @@ impl<'a> SubsetTable<'a> for ItemVariationData<'_> {
         } else {
             new_word_count
         };
+        let new_row_size = ItemVariationData::delta_row_len(new_word_delta_count, new_ri_count);
+        // Check in u32 so 32-bit targets cannot wrap the allocation size and
+        // 64-bit targets fail fast instead of retrying OUT_OF_ROOM past u32::MAX.
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/f3c6b3ab929fad6c653af8b70880c92492c8e681>
+        let Some(new_delta_bytes_len) = u32::try_from(new_row_size)
+            .ok()
+            .and_then(|row_size| row_size.checked_mul(u32::from(new_item_count)))
+        else {
+            return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW));
+        };
         s.embed(new_word_delta_count)?;
         s.embed(new_ri_count)?;
 
@@ -319,10 +347,7 @@ impl<'a> SubsetTable<'a> for ItemVariationData<'_> {
             s.copy_assign(region_indices_pos + idx * 2, *region as u16);
         }
 
-        let new_row_size = ItemVariationData::delta_row_len(new_word_delta_count, new_ri_count);
-        let new_delta_bytes_len = new_item_count as usize * new_row_size;
-
-        let delta_bytes_pos = s.allocate_size(new_delta_bytes_len, false)?;
+        let delta_bytes_pos = s.allocate_size(new_delta_bytes_len as usize, false)?;
         for i in 0..new_item_count as usize {
             let Some(old_i) = inner_map.get_backward(i as u32) else {
                 return Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER);
@@ -358,7 +383,15 @@ fn get_item_delta(
         return 0;
     }
 
-    let p = item * row_size;
+    // Slice the row first after a checked multiply so neither `item * row_size`
+    // nor `row_offset + col_offset` can wrap on 32-bit targets.
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/f3c6b3ab929fad6c653af8b70880c92492c8e681>
+    let Some(row) = item
+        .checked_mul(row_size)
+        .and_then(|p| delta_bytes.get(p..))
+    else {
+        return 0;
+    };
     let word_delta_count = var_data.word_delta_count();
     let word_count = (word_delta_count & 0x7FFF) as usize;
     let is_long = word_delta_count & 0x8000 != 0;
@@ -368,28 +401,28 @@ fn get_item_delta(
     #[allow(clippy::collapsible_else_if)]
     if is_long {
         if region < word_count {
-            let pos = p + region * 4;
-            let Some(delta_bytes) = delta_bytes.get(pos..pos + 4) else {
+            let pos = region * 4;
+            let Some(delta_bytes) = row.get(pos..pos + 4) else {
                 return 0;
             };
             BigEndian::<i32>::from_slice(delta_bytes).unwrap().get()
         } else {
-            let pos = p + 4 * word_count + 2 * (region - word_count);
-            let Some(delta_bytes) = delta_bytes.get(pos..pos + 2) else {
+            let pos = 4 * word_count + 2 * (region - word_count);
+            let Some(delta_bytes) = row.get(pos..pos + 2) else {
                 return 0;
             };
             BigEndian::<i16>::from_slice(delta_bytes).unwrap().get() as i32
         }
     } else {
         if region < word_count {
-            let pos = p + region * 2;
-            let Some(delta_bytes) = delta_bytes.get(pos..pos + 2) else {
+            let pos = region * 2;
+            let Some(delta_bytes) = row.get(pos..pos + 2) else {
                 return 0;
             };
             BigEndian::<i16>::from_slice(delta_bytes).unwrap().get() as i32
         } else {
-            let pos = p + 2 * word_count + (region - word_count);
-            let Some(delta_bytes) = delta_bytes.get(pos..pos + 1) else {
+            let pos = 2 * word_count + (region - word_count);
+            let Some(delta_bytes) = row.get(pos..pos + 1) else {
                 return 0;
             };
             BigEndian::<i8>::from_slice(delta_bytes).unwrap().get() as i32
@@ -410,32 +443,48 @@ fn set_item_delta(
     has_long: bool,
     word_count: usize,
 ) -> Result<(), SerializeErrorFlags> {
-    let p = pos + item * row_size;
-    #[allow(clippy::collapsible_else_if)]
-    if has_long {
+    let (col, width) = if has_long {
         if region < word_count {
-            let pos = p + region * 4;
-            s.copy_assign(pos, delta);
+            (region.checked_mul(4), 4)
         } else {
-            let pos = p + 4 * word_count + 2 * (region - word_count);
-            let Ok(delta) = i16::try_from(delta) else {
-                return Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER);
-            };
-            s.copy_assign(pos, delta);
+            (
+                word_count
+                    .checked_mul(4)
+                    .and_then(|w| w.checked_add((region - word_count).checked_mul(2)?)),
+                2,
+            )
         }
+    } else if region < word_count {
+        (region.checked_mul(2), 2)
     } else {
-        if region < word_count {
-            let pos = p + region * 2;
+        (
+            word_count
+                .checked_mul(2)
+                .and_then(|w| w.checked_add(region - word_count)),
+            1,
+        )
+    };
+    let Some(delta_pos) = item
+        .checked_mul(row_size)
+        .and_then(|offset| pos.checked_add(offset))
+        .and_then(|p| p.checked_add(col?))
+        .filter(|&p| p.checked_add(width).is_some())
+    else {
+        return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW));
+    };
+    match width {
+        4 => s.copy_assign(delta_pos, delta),
+        2 => {
             let Ok(delta) = i16::try_from(delta) else {
                 return Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER);
             };
-            s.copy_assign(pos, delta);
-        } else {
-            let pos = p + 2 * word_count + (region - word_count);
+            s.copy_assign(delta_pos, delta);
+        }
+        _ => {
             let Ok(delta) = i8::try_from(delta) else {
                 return Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER);
             };
-            s.copy_assign(pos, delta);
+            s.copy_assign(delta_pos, delta);
         }
     }
     Ok(())
@@ -524,6 +573,13 @@ impl<'a> Serialize<'a> for DeltaSetIndexMap<'a> {
             return Err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER);
         }
 
+        // Check in u32 so 32-bit targets cannot wrap the allocation size and
+        // 64-bit targets fail fast instead of retrying OUT_OF_ROOM past u32::MAX.
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/f3c6b3ab929fad6c653af8b70880c92492c8e681>
+        let Some(num_data_bytes) = u32::from(width).checked_mul(map_count) else {
+            return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW));
+        };
+
         let format: u8 = if map_count <= 0xFFFF { 0 } else { 1 };
         s.embed(format)?;
 
@@ -536,8 +592,7 @@ impl<'a> Serialize<'a> for DeltaSetIndexMap<'a> {
             s.embed(map_count)?;
         }
 
-        let num_data_bytes = width as usize * map_count as usize;
-        let mapdata_pos = s.allocate_size(num_data_bytes, true)?;
+        let mapdata_pos = s.allocate_size(num_data_bytes as usize, true)?;
 
         let be_byte_index_start = 4 - width as usize;
         for i in 0..map_count {
@@ -753,5 +808,271 @@ mod test {
         ];
 
         assert_eq!(subsetted_data, expected_bytes);
+    }
+
+    #[test]
+    fn rejects_var_region_list_count_above_max() {
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/a945625923036dc640158dc6828c2fd99eab384c>
+        let plan = Plan::default();
+        let region_map: IncBiMap = (0..0x7FFF_u32).collect();
+        let bytes = BeBuffer::new().extend([0_u16, 0x7FFF]).to_vec();
+        let region_list = VariationRegionList::read(FontData::new(&bytes)).unwrap();
+
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(region_list.subset(&plan, &mut s, &region_map), Ok(()));
+        assert!(!s.in_error());
+        s.end_serialize();
+        let out = s.copy_bytes();
+        let subset = VariationRegionList::read(FontData::new(&out)).unwrap();
+        assert_eq!(subset.region_count(), 0x7FFF);
+
+        let bytes = BeBuffer::new().extend([0_u16, 0x8000]).to_vec();
+        let region_list = VariationRegionList::read(FontData::new(&bytes)).unwrap();
+        let mut region_map = region_map;
+        region_map.add(0x7FFF);
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            region_list.subset(&plan, &mut s, &region_map),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW)
+        );
+        assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW);
+
+        // Also ensure counts above u16::MAX do not truncate into range.
+        region_map.extend(0x8000..=u16::MAX as u32);
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            region_list.subset(&plan, &mut s, &region_map),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW)
+        );
+        assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW);
+    }
+
+    #[test]
+    fn rejects_var_region_list_byte_size_overflow() {
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/a945625923036dc640158dc6828c2fd99eab384c>
+        // 65,535 * 6 = 393,210 bytes per region:
+        // 10,922 * 393,210 = 4,294,639,620 <= u32::MAX (hits OUT_OF_ROOM)
+        // 10,923 * 393,210 = 4,295,032,830 > u32::MAX (hits INT_OVERFLOW)
+        let plan = Plan::default();
+        let bytes = BeBuffer::new().extend([u16::MAX, 10_923]).to_vec();
+        let region_list = VariationRegionList::read(FontData::new(&bytes)).unwrap();
+        let mut region_map: IncBiMap = (0..10_922_u32).collect();
+
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            region_list.subset(&plan, &mut s, &region_map),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_OUT_OF_ROOM)
+        );
+        assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_OUT_OF_ROOM);
+
+        region_map.add(10_922);
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            region_list.subset(&plan, &mut s, &region_map),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW)
+        );
+        assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW);
+    }
+
+    #[test]
+    fn rejects_var_data_item_count_overflow() {
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/91085cd9904aaba9b529f3e3ffaa6da4bcb7f89f>
+        let plan = Plan::default();
+        let bytes = BeBuffer::new().extend([0_u16, 0, 0]).to_vec();
+        let var_data = ItemVariationData::read(FontData::new(&bytes)).unwrap();
+        let region_map = IncBiMap::default();
+        let mut inner_map: IncBiMap = (0..u16::MAX as u32).collect();
+
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            var_data.subset(&plan, &mut s, (&inner_map, &region_map)),
+            Ok(())
+        );
+        assert!(!s.in_error());
+        s.end_serialize();
+        let out = s.copy_bytes();
+        let subset = ItemVariationData::read(FontData::new(&out)).unwrap();
+        assert_eq!(subset.item_count(), u16::MAX);
+
+        inner_map.add(u16::MAX as u32);
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            var_data.subset(&plan, &mut s, (&inner_map, &region_map)),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW)
+        );
+        assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW);
+    }
+
+    #[test]
+    fn rejects_var_data_delta_bytes_overflow() {
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/f3c6b3ab929fad6c653af8b70880c92492c8e681>
+        // 32,767 long (i32) regions = 131,068 bytes per row:
+        // 32,769 * 131,068 = 4,294,967,292 <= u32::MAX (hits OUT_OF_ROOM)
+        // 32,770 * 131,068 = 4,295,098,360 > u32::MAX (hits INT_OVERFLOW)
+        let plan = Plan::default();
+        let region_count = 0x7FFF_usize;
+        let bytes = BeBuffer::new()
+            .extend([1_u16, 0xFFFF, region_count as u16])
+            .extend(std::iter::repeat_n(0_u16, region_count))
+            .extend(std::iter::repeat_n(65_536_i32, region_count))
+            .to_vec();
+        let var_data = ItemVariationData::read(FontData::new(&bytes)).unwrap();
+        let mut region_map = IncBiMap::default();
+        region_map.add(0);
+        let mut inner_map: IncBiMap = (0..32_769_u32).collect();
+
+        // Large enough for the 6-byte header + 65,534-byte region index array.
+        let mut s = Serializer::new(65_600).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            var_data.subset(&plan, &mut s, (&inner_map, &region_map)),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_OUT_OF_ROOM)
+        );
+        assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_OUT_OF_ROOM);
+
+        inner_map.add(32_769);
+        for buf_size in [65_600, 2] {
+            let mut s = Serializer::new(buf_size).unwrap();
+            s.start_serialize().unwrap();
+            assert_eq!(
+                var_data.subset(&plan, &mut s, (&inner_map, &region_map)),
+                Err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW)
+            );
+            assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW);
+        }
+    }
+
+    #[test]
+    fn item_delta_helpers_handle_offset_overflow() {
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/f3c6b3ab929fad6c653af8b70880c92492c8e681>
+        let bytes = BeBuffer::new().extend([4_u16, 0, 3]).to_vec();
+        let var_data = ItemVariationData::read(FontData::new(&bytes)).unwrap();
+        let delta_bytes = [7_u8, 8, 9, 10];
+        // 2 * (usize::MAX / 2 + 1) wraps to 0 without checked_mul.
+        assert_eq!(
+            get_item_delta(&var_data, 2, 0, usize::MAX / 2 + 1, &delta_bytes),
+            0
+        );
+        // 1 * (usize::MAX - 1) + 2 wraps to 0 without slicing the row first.
+        assert_eq!(
+            get_item_delta(&var_data, 1, 2, usize::MAX - 1, &delta_bytes),
+            0
+        );
+
+        for (pos, item, region, row_size, has_long, word_count) in [
+            (0, 2, 0, usize::MAX / 2 + 1, false, 0),
+            (usize::MAX - 1, 0, 0, 4, true, 1),
+            (usize::MAX - 1, 0, 1, 4, true, 0),
+        ] {
+            let mut s = Serializer::new(16).unwrap();
+            s.start_serialize().unwrap();
+            assert_eq!(
+                set_item_delta(&mut s, pos, item, region, 7, row_size, has_long, word_count),
+                Err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW)
+            );
+            assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW);
+        }
+    }
+
+    #[test]
+    fn rejects_delta_set_index_map_byte_size_overflow() {
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/f3c6b3ab929fad6c653af8b70880c92492c8e681>
+        let output_map = FastHashMap::default();
+        // width = 4: 4 * (u32::MAX / 4) = 4,294,967,292 <= u32::MAX.
+        let max_count = u32::MAX / 4;
+        let index_plan = DeltaSetIndexMapSerializePlan::new(16, 16, &output_map, max_count);
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            DeltaSetIndexMap::serialize(&mut s, &index_plan),
+            Err(SerializeErrorFlags::SERIALIZE_ERROR_OUT_OF_ROOM)
+        );
+        assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_OUT_OF_ROOM);
+
+        // 4 * (u32::MAX / 4 + 1) = 4,294,967,296 > u32::MAX.
+        let overflow_plan = DeltaSetIndexMapSerializePlan::new(16, 16, &output_map, max_count + 1);
+        for buf_size in [16, 2] {
+            let mut s = Serializer::new(buf_size).unwrap();
+            s.start_serialize().unwrap();
+            assert_eq!(
+                DeltaSetIndexMap::serialize(&mut s, &overflow_plan),
+                Err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW)
+            );
+            assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW);
+        }
+    }
+
+    #[test]
+    fn rejects_var_data_word_count_above_max_on_long_downgrade() {
+        let plan = Plan::default();
+        let mut region_map = IncBiMap::default();
+        region_map.add(0);
+        let mut inner_map = IncBiMap::default();
+        inner_map.add(0);
+
+        let make_var_data = |region_count: usize| {
+            // LONG_WORDS set with 0 i32 columns, so all `region_count` columns are i16.
+            BeBuffer::new()
+                .extend([1_u16, 0x8000, region_count as u16])
+                .extend(std::iter::repeat_n(0_u16, region_count))
+                .extend(std::iter::repeat_n(200_i16, region_count))
+                .to_vec()
+        };
+
+        // 0x7FFF columns outside i8 fit in the 15-bit count after downgrading.
+        let ok_bytes = make_var_data(0x7FFF);
+        let ok_var_data = ItemVariationData::read(FontData::new(&ok_bytes)).unwrap();
+        let mut s = Serializer::new(256 * 1024).unwrap();
+        s.start_serialize().unwrap();
+        assert_eq!(
+            ok_var_data.subset(&plan, &mut s, (&inner_map, &region_map)),
+            Ok(())
+        );
+        assert!(!s.in_error());
+        s.end_serialize();
+        let out = s.copy_bytes();
+        let subset = ItemVariationData::read(FontData::new(&out)).unwrap();
+        assert_eq!(subset.word_delta_count(), 0x7FFF);
+        assert_eq!(subset.region_index_count(), 0x7FFF);
+        assert_eq!(
+            get_item_delta(
+                &subset,
+                0,
+                0,
+                subset.get_delta_row_len(),
+                subset.delta_sets()
+            ),
+            200
+        );
+        assert_eq!(
+            get_item_delta(
+                &subset,
+                0,
+                0x7FFE,
+                subset.get_delta_row_len(),
+                subset.delta_sets()
+            ),
+            200
+        );
+
+        // 0x8000 columns outside i8 would collide with bit 15 (LONG_WORDS).
+        let overflow_bytes = make_var_data(0x8000);
+        let overflow_var_data = ItemVariationData::read(FontData::new(&overflow_bytes)).unwrap();
+        for buf_size in [256 * 1024, 2] {
+            let mut s = Serializer::new(buf_size).unwrap();
+            s.start_serialize().unwrap();
+            assert_eq!(
+                overflow_var_data.subset(&plan, &mut s, (&inner_map, &region_map)),
+                Err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW)
+            );
+            assert_eq!(s.error(), SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW);
+        }
     }
 }

@@ -195,9 +195,10 @@ fn subset_with_offset_type<OffsetType: GvarOffset>(
             glyph_offset = glyph_offset
                 .checked_add(u32::try_from(len).map_err(|_| SubsetError::SubsetTableError(tag))?)
                 .ok_or(SubsetError::SubsetTableError(tag))?;
-            // padding when short offset format is used
+            // padding when short offset format is used (embed a zero byte; pad() does not zero-fill)
+            // ref: <https://github.com/harfbuzz/harfbuzz/commit/1c0a3a14d35ec6695e9b914ad04987536f40e9e2>
             if off_size == 2 && len % 2 != 0 {
-                s.embed(1_u8)
+                s.embed(0_u8)
                     .map_err(|_| SubsetError::SubsetTableError(tag))?;
                 glyph_offset = glyph_offset
                     .checked_add(1)

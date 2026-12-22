@@ -168,7 +168,10 @@ fn planner_limits_extended_glyph_count_to_font_size() {
         let bytes = builder.build();
         let font = FontRef::new(&bytes).unwrap();
         let num_glyphs = bytes.len().clamp(0xFFFF, 0xFFFFFF);
-        assert_eq!(crate::get_font_num_glyphs(&font), num_glyphs);
+        assert_eq!(
+            crate::get_font_num_glyphs(&font, &Default::default()),
+            num_glyphs
+        );
 
         // a request for every glyph retains no more than that
         let plan = Plan::new(
