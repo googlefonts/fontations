@@ -31,7 +31,7 @@ impl<'a> SubsetTable<'a> for ClassDef<'a> {
             {
                 return;
             }
-            if let Some(mapped) = map_gsub_glyph(&plan.glyph_map_gsub, gid) {
+            if let Some(mapped) = plan.glyph_map_gsub.get(gid) {
                 pairs.push((mapped.to_u32(), class));
             }
         };
@@ -350,7 +350,7 @@ mod tests {
             .max()
             .unwrap_or(0);
         let mut plan = Plan {
-            glyph_map_gsub: vec![INVALID_GID; len],
+            glyph_map_gsub: GsubGlyphMap::Flat(vec![INVALID_GID; len]),
             font_num_glyphs: len,
             ..Default::default()
         };
@@ -698,7 +698,7 @@ mod tests {
         // Small filter, large glyph_set (65535 glyphs): walks filter.
         let mut large_plan = Plan {
             font_num_glyphs: 65535,
-            glyph_map_gsub: (0..=65534u32).map(GlyphId::new).collect(),
+            glyph_map_gsub: GsubGlyphMap::Flat((0..=65534u32).map(GlyphId::new).collect()),
             ..Default::default()
         };
         large_plan

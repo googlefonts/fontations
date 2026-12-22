@@ -15,48 +15,48 @@ pub(super) fn subset_coverage(
     // and a range of them takes a few bytes.
     s.check_ops(population)?;
     let glyph_set = &plan.glyphset_gsub;
-    let retained_glyphs: Vec<_> =
-        if population as u64 > glyph_set.len() * coverage.cost() as u64 {
-            glyph_set
-                .iter()
-                .filter(|&gid| coverage.get(gid).is_some())
-                .filter_map(|gid| map_gsub_glyph(&plan.glyph_map_gsub, gid))
-                .collect()
-        } else {
-            let mut retained = Vec::new();
-            match coverage {
-                CoverageTable::Format4(sub) => {
-                    let mut last = 0u32;
-                    let mut glyphs_left = population;
-                    for r in sub.range_records() {
-                        if glyphs_left == 0 {
-                            break;
-                        }
-                        // Break out of loop for overlapping/reversed/broken tables.
-                        let start = r.start_glyph_id().to_u32();
-                        let end = r.end_glyph_id().to_u32();
-                        if start < last || end < start {
-                            break;
-                        }
-                        last = end + 1;
-                        let count = r.population().min(glyphs_left);
-                        glyphs_left -= count;
-                        retained.extend((start..start + count as u32).filter_map(|gid| {
-                            map_gsub_glyph(&plan.glyph_map_gsub, GlyphId::new(gid))
-                        }));
+    let retained_glyphs: Vec<_> = if population as u64 > glyph_set.len() * coverage.cost() as u64 {
+        glyph_set
+            .iter()
+            .filter(|&gid| coverage.get(gid).is_some())
+            .filter_map(|gid| plan.glyph_map_gsub.get(gid))
+            .collect()
+    } else {
+        let mut retained = Vec::new();
+        match coverage {
+            CoverageTable::Format4(sub) => {
+                let mut last = 0u32;
+                let mut glyphs_left = population;
+                for r in sub.range_records() {
+                    if glyphs_left == 0 {
+                        break;
                     }
-                }
-                _ => {
+                    // Break out of loop for overlapping/reversed/broken tables.
+                    let start = r.start_glyph_id().to_u32();
+                    let end = r.end_glyph_id().to_u32();
+                    if start < last || end < start {
+                        break;
+                    }
+                    last = end + 1;
+                    let count = r.population().min(glyphs_left);
+                    glyphs_left -= count;
                     retained.extend(
-                        coverage
-                            .iter()
-                            .take(population)
-                            .filter_map(|gid| map_gsub_glyph(&plan.glyph_map_gsub, gid)),
+                        (start..start + count as u32)
+                            .filter_map(|gid| plan.glyph_map_gsub.get(GlyphId::new(gid))),
                     );
                 }
             }
-            retained
-        };
+            _ => {
+                retained.extend(
+                    coverage
+                        .iter()
+                        .take(population)
+                        .filter_map(|gid| plan.glyph_map_gsub.get(gid)),
+                );
+            }
+        }
+        retained
+    };
     if retained_glyphs.is_empty() {
         return Err(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY);
     }
@@ -191,7 +191,7 @@ mod tests {
                     font_num_glyphs: 70001,
                     ..Default::default()
                 };
-                plan.glyph_map_gsub = vec![INVALID_GID; 70001];
+                plan.glyph_map_gsub = GsubGlyphMap::Sparse(Default::default());
                 for (old, new) in [65536, 70000].into_iter().zip(new_glyphs) {
                     plan.glyphset_gsub.insert(GlyphId::new(old));
                     plan.glyph_map_gsub[old as usize] = GlyphId::new(new);

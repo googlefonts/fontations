@@ -11,8 +11,8 @@ fn subset_pairs(
     let (glyphs, substitutes): (Vec<_>, Vec<_>) = pairs
         .filter_map(|(gid, substitute)| {
             Some((
-                map_gsub_glyph(&plan.glyph_map_gsub, gid)?,
-                map_gsub_glyph(&plan.glyph_map_gsub, substitute)?,
+                plan.glyph_map_gsub.get(gid)?,
+                plan.glyph_map_gsub.get(substitute)?,
             ))
         })
         .unzip();
@@ -86,7 +86,7 @@ impl SubsetTable<'_> for SingleSubstFormat4<'_> {
             |idx, new_g| {
                 let Some(new_sub_g) = substitutes
                     .get(idx as usize)
-                    .and_then(|sub_g| map_gsub_glyph(glyph_map, GlyphId::from(sub_g.get())))
+                    .and_then(|sub_g| glyph_map.get(GlyphId::from(sub_g.get())))
                 else {
                     return Ok(());
                 };
@@ -236,7 +236,7 @@ mod tests {
             let table = SingleSubst::read(FontData::new(bytes)).unwrap();
             for (mapped, format) in [([1, 2, 3, 4], 1), ([65535, 65536, 70000, 70002], 4)] {
                 let mut plan = Plan {
-                    glyph_map_gsub: vec![crate::INVALID_GID; 70002],
+                    glyph_map_gsub: crate::GsubGlyphMap::Sparse(Default::default()),
                     ..Default::default()
                 };
                 for (old, new) in [65535, 65536, 70000, 70001].into_iter().zip(mapped) {
@@ -274,7 +274,7 @@ mod tests {
             .extend([0, 65536, 0].map(Uint24::new));
         let table = SingleSubstFormat4::read(FontData::new(&input)).unwrap();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 70001],
+            glyph_map_gsub: crate::GsubGlyphMap::Sparse(Default::default()),
             ..Default::default()
         };
         plan.glyphset_gsub.insert(GlyphId::new(65536));
@@ -306,7 +306,7 @@ mod tests {
             .push(Uint24::new(65536));
         let table = SingleSubstFormat4::read(FontData::new(&input)).unwrap();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 70001],
+            glyph_map_gsub: crate::GsubGlyphMap::Sparse(Default::default()),
             ..Default::default()
         };
         plan.glyphset_gsub
@@ -335,7 +335,7 @@ mod tests {
             .push(0u16);
         let table = SingleSubstFormat1::read(FontData::new(&input)).unwrap();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 65536],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 65536]),
             ..Default::default()
         };
         plan.glyphset_gsub.insert(GlyphId::new(0));

@@ -94,7 +94,7 @@ fn input(gpos: bool, wide: [bool; 3], large_offsets: bool) -> Vec<u8> {
 
 fn plan() -> Plan {
     let mut plan = Plan {
-        glyph_map_gsub: vec![crate::INVALID_GID; 70001],
+        glyph_map_gsub: crate::GsubGlyphMap::Sparse(Default::default()),
         ..Default::default()
     };
     for (old, new) in [(65536, 1), (70000, 2)] {

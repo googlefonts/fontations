@@ -880,7 +880,11 @@ mod test {
                 layout_scripts: IntSet::all(),
                 layout_features: IntSet::all(),
                 glyphset_gsub: IntSet::from([GlyphId::new(1), GlyphId::new(2)]),
-                glyph_map_gsub: vec![GlyphId::new(0), GlyphId::new(1), GlyphId::new(2)],
+                glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![
+                    GlyphId::new(0),
+                    GlyphId::new(1),
+                    GlyphId::new(2),
+                ]),
                 ..Default::default()
             };
             font.gsub()

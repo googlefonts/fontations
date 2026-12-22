@@ -37,7 +37,7 @@ fn input(wide: bool) -> Vec<u8> {
 
 fn plan() -> Plan {
     let mut plan = Plan {
-        glyph_map_gsub: vec![INVALID_GID; 70001],
+        glyph_map_gsub: GsubGlyphMap::Sparse(Default::default()),
         ..Default::default()
     };
     for (old, new) in [(65536, 1), (70000, 2)] {

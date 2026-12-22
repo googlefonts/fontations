@@ -51,7 +51,7 @@ fn input(wide: bool) -> Vec<u8> {
 fn plan() -> Plan {
     let mut plan = Plan {
         font_num_glyphs: 0x1000000,
-        glyph_map_gsub: vec![crate::INVALID_GID; 0x1000000],
+        glyph_map_gsub: crate::GsubGlyphMap::Sparse(Default::default()),
         ..Default::default()
     };
     for (old, new) in [(65536, 1), (70000, 2), (0xffffff, 3)] {
@@ -171,7 +171,7 @@ fn extended_ligature_carets_keep_24bit_counts_offsets_and_32bit_coverage_offset(
         .push(123i16);
     let mut plan = Plan {
         font_num_glyphs: 262144 + count,
-        glyph_map_gsub: vec![crate::INVALID_GID; 262144 + count],
+        glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 262144 + count]),
         ..Default::default()
     };
     for (new, old) in (262144..262144 + count as u32).enumerate() {

@@ -415,7 +415,7 @@ mod test {
 
         let subset_state = SubsetState::default();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 69],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 69]),
             ..Default::default()
         };
 
@@ -463,7 +463,7 @@ mod test {
 
         let subset_state = SubsetState::default();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 988],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 988]),
             ..Default::default()
         };
 

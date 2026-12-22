@@ -4,7 +4,7 @@ use crate::{
     layout::{for_each_intersected_coverage_index, for_each_intersected_glyph_and_index},
     offset::SerializeSubset,
     serialize::{SerializeErrorFlags, SerializeResultEmpty, Serializer},
-    CollectVariationIndices, CollectVariationIndicesContext, Plan, SubsetTable,
+    CollectVariationIndices, CollectVariationIndicesContext, GsubGlyphMap, Plan, SubsetTable,
 };
 use read_fonts::{
     collections::IntSet,
@@ -90,7 +90,7 @@ pub(crate) fn retained_marks(
     coverage: &CoverageTable,
     mark_records: &[impl MarkRecordData],
     glyph_set: &IntSet<GlyphId>,
-    glyph_map: &[GlyphId],
+    glyph_map: &GsubGlyphMap,
     mark_class_map: &FastHashMap<u16, u16>,
 ) -> (Vec<GlyphId>, Vec<u32>) {
     let cap = coverage

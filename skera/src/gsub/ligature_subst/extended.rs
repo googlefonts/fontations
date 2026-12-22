@@ -8,11 +8,13 @@ use read_fonts::{
 };
 
 fn retains_ligature(ligature: &Ligature2, plan: &Plan) -> bool {
-    map_gsub_glyph(&plan.glyph_map_gsub, ligature.ligature_glyph().into()).is_some()
+    plan.glyph_map_gsub
+        .get(ligature.ligature_glyph().into())
+        .is_some()
         && ligature
             .component_glyph_ids()
             .iter()
-            .all(|gid| map_gsub_glyph(&plan.glyph_map_gsub, gid.get().into()).is_some())
+            .all(|gid| plan.glyph_map_gsub.get(gid.get().into()).is_some())
 }
 
 impl SubsetTable<'_> for LigatureSubstFormat2<'_> {
@@ -141,14 +143,18 @@ impl SubsetTable<'_> for Ligature2<'_> {
         s: &mut Serializer,
         coverage_idx: ObjIdx,
     ) -> Result<(), SerializeErrorFlags> {
-        let mapped = map_gsub_glyph(&plan.glyph_map_gsub, self.ligature_glyph().into())
+        let mapped = plan
+            .glyph_map_gsub
+            .get(self.ligature_glyph().into())
             .ok_or(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY)?;
         let mapped = GlyphId24::checked_new(mapped.to_u32())
             .ok_or_else(|| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW))?;
         s.embed(mapped)?;
         s.embed(self.component_count())?;
         for gid in self.component_glyph_ids() {
-            let mapped = map_gsub_glyph(&plan.glyph_map_gsub, gid.get().into())
+            let mapped = plan
+                .glyph_map_gsub
+                .get(gid.get().into())
                 .ok_or(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY)?;
             let mapped = GlyphId24::checked_new(mapped.to_u32())
                 .ok_or_else(|| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW))?;
@@ -186,7 +192,7 @@ mod tests {
 
     fn plan(mapped: [u32; 4]) -> Plan {
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 70003],
+            glyph_map_gsub: crate::GsubGlyphMap::Sparse(Default::default()),
             ..Default::default()
         };
         for (old, new) in [65536, 70000, 70001, 70002].into_iter().zip(mapped) {

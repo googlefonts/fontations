@@ -121,7 +121,9 @@ fn serialize_glyph_sequence24(
     s: &mut Serializer,
 ) -> Result<(), SerializeErrorFlags> {
     for gid in sequence {
-        let mapped = map_gsub_glyph(&plan.glyph_map_gsub, gid.get().into())
+        let mapped = plan
+            .glyph_map_gsub
+            .get(gid.get().into())
             .ok_or(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY)?;
         let mapped = GlyphId24::checked_new(mapped.to_u32())
             .ok_or_else(|| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW))?;
@@ -258,7 +260,7 @@ mod tests {
     fn make_plan(mapped: [u32; 5]) -> Plan {
         let mut plan = Plan {
             font_num_glyphs: 70003,
-            glyph_map_gsub: vec![crate::INVALID_GID; 70003],
+            glyph_map_gsub: crate::GsubGlyphMap::Sparse(Default::default()),
             ..Default::default()
         };
         for (old, new) in [65535, 65536, 70000, 70001, 70002].into_iter().zip(mapped) {
@@ -518,8 +520,9 @@ mod tests {
         let sequence = [BigEndian::from(GlyphId16::new(1))];
         let mut s = Serializer::new(32).unwrap();
         s.start_serialize().unwrap();
+        let glyph_map = crate::GsubGlyphMap::Flat(vec![GlyphId::new(0), GlyphId::new(65536)]);
         assert_eq!(
-            serialize_glyph_sequence(&sequence, &[GlyphId::new(0), GlyphId::new(65536)], &mut s),
+            serialize_glyph_sequence(&sequence, &glyph_map, &mut s),
             Err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW)
         );
     }

@@ -47,9 +47,7 @@ impl SubsetTable<'_> for ReverseChainSingleSubstFormat2<'_> {
                 let Some(substitute) = substitutes.get(index as usize) else {
                     return Ok(());
                 };
-                let Some(substitute) =
-                    map_gsub_glyph(&plan.glyph_map_gsub, substitute.get().into())
-                else {
+                let Some(substitute) = plan.glyph_map_gsub.get(substitute.get().into()) else {
                     return Ok(());
                 };
                 let substitute = GlyphId24::checked_new(substitute.to_u32())
@@ -102,7 +100,7 @@ mod tests {
     fn plan(mapped: [u32; 4]) -> Plan {
         let mut plan = Plan {
             font_num_glyphs: 70003,
-            glyph_map_gsub: vec![crate::INVALID_GID; 70003],
+            glyph_map_gsub: crate::GsubGlyphMap::Sparse(Default::default()),
             ..Default::default()
         };
         for (old, new) in [65536, 70000, 70001, 70002].into_iter().zip(mapped) {
