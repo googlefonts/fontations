@@ -31,11 +31,13 @@ impl<'a> Decoder<'a> {
     /// Decodes the next instruction.
     ///
     /// Returns `None` at the end of the bytecode stream.
+    #[inline(always)]
     pub fn decode(&mut self) -> Option<Result<Instruction<'a>, DecodeError>> {
         let opcode = Opcode::from_byte(*self.bytecode.get(self.pc)?);
         Some(self.decode_inner(opcode))
     }
 
+    #[inline(always)]
     fn decode_inner(&mut self, opcode: Opcode) -> Result<Instruction<'a>, DecodeError> {
         let mut opcode_len = opcode.len();
         let mut count_len = 0;
