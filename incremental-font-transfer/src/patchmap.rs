@@ -448,6 +448,7 @@ impl<'a, 'b> EntryDecoder<'a, 'b> {
             let max_index = self.entries.len();
             let it = child_indices.iter().map(|v| Into::<usize>::into(v.get()));
             for i in it.clone() {
+                // VALIDATES_INVARIANT: `child_index < entry_index` (required by IFT).
                 if i >= max_index {
                     return Err(ReadError::MalformedData(
                         "Child index must refer to only prior entries.",
@@ -3216,11 +3217,16 @@ mod tests {
     fn has_intersecting_patches_ift_and_iftx_with_child_indices() {
         let base = FontRef::new(test_data::ift::IFT_BASE).unwrap();
 
-        // IFT table (3 live entries):
-        // entries[0]: ignored, codepoints [0..17]
-        // entries[1]: ignored, feature `liga`
-        // entries[2]: non-ignored, feature `dlig`, conjunctive children [0, 1]
-        let ift = format2_table_header(3)
+        // IFT table (4 entries, 3 reachable after compaction):
+        // entries[0]: ignored, unused feature `kern` (omitted by compaction)
+        // entries[1]: ignored, codepoints [0..17]
+        // entries[2]: ignored, feature `liga`
+        // entries[3]: non-ignored, feature `dlig`, conjunctive children [1, 2]
+        let ift = format2_table_header(4)
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::FEATURES_AND_DESIGN_SPACE).bits())
+            .push(1u8)
+            .push(Tag::new(b"kern"))
+            .push(0u16)
             .push((EntryFormatFlags::IGNORED | EntryFormatFlags::CODEPOINTS_BIT_1).bits())
             .extend([0b00001101u8, 0b00000011, 0b00110001])
             .push((EntryFormatFlags::IGNORED | EntryFormatFlags::FEATURES_AND_DESIGN_SPACE).bits())
@@ -3235,14 +3241,20 @@ mod tests {
             .push(Tag::new(b"dlig"))
             .push(0u16)
             .push(0b10000000u8 | 2u8)
-            .push(Uint24::new(0))
-            .push(Uint24::new(1));
+            .push(Uint24::new(1))
+            .push(Uint24::new(2));
 
-        // IFTX table (3 live entries, local child indices [0, 1] must be shifted past IFT):
-        // entries[0]: ignored, codepoints [50..67]
-        // entries[1]: ignored, feature `smcp`
-        // entries[2]: non-ignored, conjunctive children [0, 1]
-        let iftx = format2_table_header(3)
+        // IFTX table (4 entries, 3 reachable after compaction; local child indices [1, 2] must be
+        // compacted and shifted past IFT's compacted length):
+        // entries[0]: ignored, unused feature `calt` (omitted by compaction)
+        // entries[1]: ignored, codepoints [50..67]
+        // entries[2]: ignored, feature `smcp`
+        // entries[3]: non-ignored, conjunctive children [1, 2]
+        let iftx = format2_table_header(4)
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::FEATURES_AND_DESIGN_SPACE).bits())
+            .push(1u8)
+            .push(Tag::new(b"calt"))
+            .push(0u16)
             .push((EntryFormatFlags::IGNORED | EntryFormatFlags::CODEPOINTS_BIT_2).bits())
             .push(50u16)
             .extend([0b00001101u8, 0b00000011, 0b00110001])
@@ -3252,13 +3264,24 @@ mod tests {
             .push(0u16)
             .push(EntryFormatFlags::CHILD_INDICES.bits())
             .push(0b10000000u8 | 2u8)
-            .push(Uint24::new(0))
-            .push(Uint24::new(1));
+            .push(Uint24::new(1))
+            .push(Uint24::new(2));
 
         let font_bytes = create_ift_font(base, Some(&ift), Some(&iftx));
         let font = FontRef::new(&font_bytes).unwrap();
 
-        // IFTX matches via its own offset children (catches false negative if offset is missing).
+        // Unused ignored entries in both tables do not match.
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::new(
+                IntSet::empty(),
+                FeatureSet::from([Tag::new(b"kern"), Tag::new(b"calt")]),
+                DesignSpace::empty(),
+            ),
+            false,
+        );
+        // IFTX matches via its own compacted and offset children (catches missing/wrong offset
+        // after IFT shrinks).
         assert_intersection_matches(
             &font,
             &SubsetDefinition::new(
@@ -3268,8 +3291,8 @@ mod tests {
             ),
             true,
         );
-        // Satisfies IFT's children [0, 1] but not IFT's own `dlig` feature and not IFTX
-        // (catches false positive if IFTX's child indices [0, 1] are not offset).
+        // Satisfies IFT's children [1, 2] but not IFT's own `dlig` feature and not IFTX
+        // (catches false positive if IFTX's child indices are not offset past compacted IFT).
         assert_intersection_matches(
             &font,
             &SubsetDefinition::new(
@@ -3718,6 +3741,119 @@ mod tests {
             &SubsetDefinition::new(
                 IntSet::empty(),
                 FeatureSet::from([Tag::new(b"smcp")]),
+                DesignSpace::empty(),
+            ),
+            true,
+        );
+    }
+
+    #[test]
+    fn has_intersecting_patches_chained_conjunctive_child_indices() {
+        let base = FontRef::new(test_data::ift::IFT_BASE).unwrap();
+
+        // Multi-level conjunctive chain with unused ignored and single-axis entries interspersed
+        // before and between levels:
+        // entries[0]: ignored, unused feature `kern`
+        // entries[1]: ignored, codepoints [0..17] (referenced via 6 -> 4 -> 1)
+        // entries[2]: ignored, feature `liga` (referenced via 6 -> 4 -> 2)
+        // entries[3]: non-ignored, codepoints [50..67]
+        // entries[4]: ignored, conjunctive [1, 2] (referenced via 6 -> 4)
+        // entries[5]: ignored, feature `smcp` (referenced via 6 -> 5)
+        // entries[6]: non-ignored, conjunctive [4, 5]
+        // entries[7]: ignored, conjunctive [0, 1] (unused ignored parent)
+        let table = format2_table_header(8)
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::FEATURES_AND_DESIGN_SPACE).bits())
+            .push(1u8)
+            .push(Tag::new(b"kern"))
+            .push(0u16)
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::CODEPOINTS_BIT_1).bits())
+            .extend([0b00001101u8, 0b00000011, 0b00110001])
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::FEATURES_AND_DESIGN_SPACE).bits())
+            .push(1u8)
+            .push(Tag::new(b"liga"))
+            .push(0u16)
+            .push(EntryFormatFlags::CODEPOINTS_BIT_2.bits())
+            .push(50u16)
+            .extend([0b00001101u8, 0b00000011, 0b00110001])
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::CHILD_INDICES).bits())
+            .push(0b10000000u8 | 2u8)
+            .push(Uint24::new(1))
+            .push(Uint24::new(2))
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::FEATURES_AND_DESIGN_SPACE).bits())
+            .push(1u8)
+            .push(Tag::new(b"smcp"))
+            .push(0u16)
+            .push(EntryFormatFlags::CHILD_INDICES.bits())
+            .push(0b10000000u8 | 2u8)
+            .push(Uint24::new(4))
+            .push(Uint24::new(5))
+            .push((EntryFormatFlags::IGNORED | EntryFormatFlags::CHILD_INDICES).bits())
+            .push(0b10000000u8 | 2u8)
+            .push(Uint24::new(0))
+            .push(Uint24::new(1));
+
+        let font_bytes = create_ift_font(base, Some(&table), None);
+        let font = FontRef::new(&font_bytes).unwrap();
+
+        // Single-axis non-ignored entry still matches.
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::codepoints(IntSet::from([52])),
+            true,
+        );
+        // Unused ignored leaf and unused ignored parent do not match.
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::new(
+                IntSet::empty(),
+                FeatureSet::from([Tag::new(b"kern")]),
+                DesignSpace::empty(),
+            ),
+            false,
+        );
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::new(
+                IntSet::from([0x02]),
+                FeatureSet::from([Tag::new(b"kern")]),
+                DesignSpace::empty(),
+            ),
+            false,
+        );
+        // Partial matches of the depth-2 conjunctive chain do not match.
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::new(
+                IntSet::from([0x02]),
+                FeatureSet::from([Tag::new(b"liga")]),
+                DesignSpace::empty(),
+            ),
+            false,
+        );
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::new(
+                IntSet::from([0x02]),
+                FeatureSet::from([Tag::new(b"smcp")]),
+                DesignSpace::empty(),
+            ),
+            false,
+        );
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::new(
+                IntSet::empty(),
+                FeatureSet::from([Tag::new(b"liga"), Tag::new(b"smcp")]),
+                DesignSpace::empty(),
+            ),
+            false,
+        );
+        // Full match of the depth-2 conjunctive chain (entries[6] -> [4, 5] -> [1, 2, 5]).
+        assert_intersection_matches(
+            &font,
+            &SubsetDefinition::new(
+                IntSet::from([0x02]),
+                FeatureSet::from([Tag::new(b"liga"), Tag::new(b"smcp")]),
                 DesignSpace::empty(),
             ),
             true,

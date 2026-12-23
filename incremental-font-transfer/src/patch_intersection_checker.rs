@@ -69,6 +69,8 @@ impl From<PatchMap> for PatchIntersectionChecker {
     }
 }
 
+// INVARIANT_REQUIRED: `child_index < entry_index` across all passes.
+// Validated in `patchmap::EntryDecoder::decode_next` (VALIDATES_INVARIANT).
 struct EntryOptimizer {
     entries: Vec<IntersectionEntry>,
 }
@@ -92,16 +94,61 @@ impl EntryOptimizer {
         }
     }
 
-    /// Shifts child indices to account for existing entries in `out` and appends `self.entries`.
-    fn append_to(mut self, out: &mut Vec<IntersectionEntry>) {
-        // TODO: Omit unused entries and reindex remaining child indices accordingly.
-        let offset = out.len();
-        for entry in self.entries.iter_mut() {
-            for child_idx in entry.child_indices.iter_mut() {
-                *child_idx += offset;
+    /// Appends reachable entries from `self.entries` to `out`, omitting unreachable entries and
+    /// remapping `child_indices` to their new positions in `out`.
+    fn append_to(self, out: &mut Vec<IntersectionEntry>) {
+        let (reachable_count, reachable) = self.compute_reachable();
+        if reachable_count == 0 {
+            return;
+        }
+
+        // Walk front to back: every reachable child is already mapped in `out`.
+        out.reserve(reachable_count);
+        let mut old_to_new_idx: Vec<usize> = Vec::with_capacity(self.entries.len());
+        for (mut entry, is_reachable) in self.entries.into_iter().zip(reachable) {
+            if !is_reachable {
+                // Keep indices aligned; unreachable slots are never referenced by reachable entries.
+                old_to_new_idx.push(usize::MAX);
+                continue;
+            }
+            // Defensively fall back to `usize::MAX` if a forward index ever appears.
+            for child_idx in &mut entry.child_indices {
+                *child_idx = old_to_new_idx
+                    .get(*child_idx)
+                    .copied()
+                    .unwrap_or(usize::MAX);
+            }
+            old_to_new_idx.push(out.len());
+            out.push(entry);
+        }
+    }
+
+    /// Returns the number of reachable entries along with a vector that maps `entry_index` to
+    /// `is_reachable`.
+    ///
+    /// Computes reachability either directly because `should_check` is `true` or transitively via
+    /// `child_indices`.
+    fn compute_reachable(&self) -> (usize, Vec<bool>) {
+        // Walk back to front: children are marked before they are visited.
+        let mut reachable = vec![false; self.entries.len()];
+        let mut reachable_count = 0;
+        for (i, entry) in self.entries.iter().enumerate().rev() {
+            if !entry.should_check && !reachable[i] {
+                continue;
+            }
+            reachable[i] = true;
+            reachable_count += 1;
+            for child_index in &entry.child_indices {
+                // Only check prior indices `..i` to defensively ignore forward/self refs.
+                if let Some(slot) = reachable
+                    .get_mut(..i)
+                    .and_then(|prior| prior.get_mut(*child_index))
+                {
+                    *slot = true;
+                }
             }
         }
-        out.extend(self.entries);
+        (reachable_count, reachable)
     }
 
     /// Optimizes top-level checks on accept-all entries that have disjunctive children. Does this by
@@ -114,9 +161,7 @@ impl EntryOptimizer {
                 && !entry.child_indices.is_empty()
         }
 
-        // Walk back to front via `split_last_mut`: children always have lower indices per
-        // `PatchMap::new`, so this gives disjoint mutable access to `prior` while collapsing chained
-        // disjunctive entries in a single pass.
+        // Walk back to front via `split_last_mut` to collapse chained entries in one pass.
         let mut entries = self.entries.as_mut_slice();
         while let Some((entry, prior)) = entries.split_last_mut() {
             entries = prior;
@@ -149,9 +194,7 @@ impl EntryOptimizer {
                 ChildMatchMode::Disjunctive => entry.child_indices.iter().all(child_covered),
             }
         }
-        // Walk front to back since children always have lower indices per `PatchMap::new`, so every
-        // child's coverage is finalized before its parent is visited (including disjunctive entries
-        // whose children were promoted).
+        // Walk front to back: every child's coverage is finalized before its parent.
         let mut is_covered = Vec::with_capacity(self.entries.len());
         for entry in self.entries.iter_mut() {
             let covered_by_children = is_covered_by_children(entry, &is_covered);
