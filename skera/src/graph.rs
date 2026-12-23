@@ -272,49 +272,19 @@ pub(crate) struct Vertex {
     virtual_links: Vec<Link>,
 
     distance: u64,
-    // space, start, end and incoming_edges are bounded (by MAX_SPACES, the table size and the
-    // number of links) and are stored as u32 to keep vertices small.
+    // space, start, end, incoming_edges and incoming_virtual_edges are bounded (by MAX_SPACES,
+    // the table size and the number of links) and are stored as u32 to keep vertices small.
     space: u32,
     priority: u8,
     // u32::MAX if the position doesn't fit in a u32; see update_positions().
     start: u32,
     end: u32,
     incoming_edges: u32,
-    has_incoming_virtual_edges: bool,
+    incoming_virtual_edges: u32,
     // The vertex's bytes may also be another vertex's (see Graph::duplicate_vertex), so they
     // have to be copied before they are changed.
     shares_data: bool,
     parents: Parents,
-    virtual_parents: VirtualParents,
-}
-
-/// The set of parents linking to a vertex with virtual links.
-///
-/// Few vertices have virtual parents, so the set is only allocated when needed; an inline
-/// IntSet would add 72 bytes to every vertex.
-#[derive(Default, Debug)]
-struct VirtualParents(Option<Box<IntSet<u32>>>);
-
-impl VirtualParents {
-    fn clear(&mut self) {
-        if let Some(set) = &mut self.0 {
-            set.clear();
-        }
-    }
-
-    fn insert(&mut self, parent_idx: u32) {
-        self.0
-            .get_or_insert_with(Default::default)
-            .insert(parent_idx);
-    }
-
-    fn remove(&mut self, parent_idx: u32) -> bool {
-        self.0.as_mut().is_some_and(|set| set.remove(parent_idx))
-    }
-
-    fn len(&self) -> u64 {
-        self.0.as_ref().map_or(0, |set| set.len())
-    }
 }
 
 impl Vertex {
@@ -352,8 +322,7 @@ impl Vertex {
 
     fn reset_parents(&mut self) {
         self.incoming_edges = 0;
-        self.has_incoming_virtual_edges = false;
-        self.virtual_parents.clear();
+        self.incoming_virtual_edges = 0;
         match &mut self.parents {
             Parents::Multiple(ref mut parents_map) => parents_map.clear(),
             _ => self.parents = Parents::Empty,
@@ -361,9 +330,8 @@ impl Vertex {
     }
 
     fn add_parent(&mut self, parent_idx: ObjIdx, is_virtual: bool) {
-        self.has_incoming_virtual_edges |= is_virtual;
         if is_virtual {
-            self.virtual_parents.insert(parent_idx);
+            self.incoming_virtual_edges += 1;
         }
 
         match &mut self.parents {
@@ -394,18 +362,14 @@ impl Vertex {
         }
     }
 
-    fn remove_parent(
-        &mut self,
-        parent_idx: ObjIdx,
-        num_edges_to_remove: usize,
-        remove_all_edges: bool,
-    ) {
+    fn remove_parent(&mut self, parent_idx: ObjIdx, num_edges_to_remove: usize, is_virtual: bool) {
         match &mut self.parents {
             Parents::Empty => (),
             Parents::Single(single_parent) => {
                 if *single_parent == parent_idx && num_edges_to_remove > 0 {
+                    debug_assert_eq!(self.incoming_virtual_edges > 0, is_virtual);
                     self.incoming_edges = 0;
-                    self.virtual_parents.clear();
+                    self.incoming_virtual_edges = 0;
                     self.parents = Parents::Empty;
                 }
             }
@@ -414,17 +378,20 @@ impl Vertex {
                     return;
                 };
 
-                if remove_all_edges || num_edges_to_remove > *num_edges {
-                    self.incoming_edges -= *num_edges as u32;
+                let removed = num_edges_to_remove.min(*num_edges);
+                self.incoming_edges -= removed as u32;
+                if is_virtual {
+                    debug_assert!(removed as u32 <= self.incoming_virtual_edges);
+                    self.incoming_virtual_edges =
+                        self.incoming_virtual_edges.saturating_sub(removed as u32);
                 } else {
-                    self.incoming_edges -= num_edges_to_remove as u32;
+                    debug_assert!(self.incoming_virtual_edges <= self.incoming_edges);
                 }
 
-                if *num_edges > num_edges_to_remove && !remove_all_edges {
-                    *num_edges -= num_edges_to_remove;
+                if *num_edges > removed {
+                    *num_edges -= removed;
                 } else {
                     parents_map.remove(&parent_idx);
-                    self.virtual_parents.remove(parent_idx);
                 }
             }
         }
@@ -533,14 +500,15 @@ impl Vertex {
         self.incoming_edges as usize
     }
 
-    // return if this vertex is shared by real parents
-    fn is_shared(&self) -> bool {
-        match &self.parents {
-            Parents::Multiple(parents_map) => {
-                parents_map.len() as u64 > self.virtual_parents.len() + 1
-            }
-            _ => false,
-        }
+    // Total real incoming edges, including duplicate links from the same parent.
+    fn real_incoming_edges(&self) -> usize {
+        self.incoming_edges
+            .saturating_sub(self.incoming_virtual_edges) as usize
+    }
+
+    // Return whether this vertex has more than one distinct parent (real or virtual).
+    fn has_multiple_parents(&self) -> bool {
+        matches!(&self.parents, Parents::Multiple(parents_map) if parents_map.len() > 1)
     }
 
     fn is_leaf(&self) -> bool {
@@ -1540,7 +1508,7 @@ impl Graph {
             let Some(old_v) = vertices.get_mut(*old_idx as usize) else {
                 return Err(RepackError::GraphErrorInvalidObjIndex);
             };
-            old_v.remove_parent(*parent_idx, 1, false);
+            old_v.remove_parent(*parent_idx, 1, *is_virtual);
 
             let Some(new_v) = vertices.get_mut(*new_idx as usize) else {
                 return Err(RepackError::GraphErrorInvalidObjIndex);
@@ -1818,7 +1786,7 @@ impl Graph {
 
         self.update_parents()?;
         let child_v = &self.vertices[child_idx as usize];
-        if child_v.has_incoming_virtual_edges {
+        if child_v.incoming_virtual_edges > 0 {
             return Ok(None);
         }
 
@@ -1897,7 +1865,7 @@ impl Graph {
         let mut shared_overflows: FastHashMap<ObjIdx, SharedOverflow> = FastHashMap::default();
         for overflow in overflows {
             let child_v = &self.vertices[overflow.child() as usize];
-            if child_v.is_shared() && !child_v.has_incoming_virtual_edges {
+            if child_v.incoming_virtual_edges == 0 && child_v.has_multiple_parents() {
                 *shared_overflows
                     .entry(overflow.child())
                     .or_default()
@@ -2091,13 +2059,14 @@ impl Graph {
 
     /// Ensures the child vertex is unique for the given parent at specified position.
     ///
-    /// If the child is not shared, returns the original child index.
-    /// If the child is shared, creates a newly duplicated vertex, remaps the
-    /// parent's edge to it, and returns the new index.
+    /// If the child has at most one real incoming edge, returns the original child index.
+    /// If the child has more than one real incoming edge (including duplicate links from
+    /// the same parent), creates a newly duplicated vertex, remaps the parent's edge to it,
+    /// and returns the new index.
     ///
     /// Note:
     /// Must be called with a "real" child index, as sharing logic
-    /// is restricted to real parent nodes.
+    /// is restricted to real incoming edges.
     /// User's responsible to make sure child index at specified position is correct
     fn unshared_child(
         &mut self,
@@ -2105,10 +2074,11 @@ impl Graph {
         child: ObjIdx,
         pos: u32,
     ) -> Result<ObjIdx, RepackError> {
-        if !self
+        if self
             .vertex(child)
             .ok_or(RepackError::GraphErrorInvalidVertex)?
-            .is_shared()
+            .real_incoming_edges()
+            <= 1
         {
             return Ok(child);
         }
@@ -3753,5 +3723,131 @@ pub(crate) mod test {
         assert_eq!(deep.find_root_and_space(leaf).unwrap(), (0, 0));
         deep.vertices[50_000].space = 3;
         assert_eq!(deep.find_root_and_space(leaf).unwrap(), (3, 50_000));
+    }
+
+    #[test]
+    fn test_unshared_child_real_incoming_edges() {
+        // Same-parent duplicate real links (e.g. MarkArray == BaseArray or Coverage == ClassDef1)
+        // must be unshared before mutation.
+        let mut s = Serializer::new(128).unwrap();
+        s.start_serialize().unwrap();
+        let child = add_object(&mut s, b"abcd", 4, false);
+        s.push().unwrap();
+        add_offset(&mut s, child);
+        add_offset(&mut s, child);
+        let parent = s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        graph.update_parents().unwrap();
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 2);
+        assert!(!graph.vertices[child as usize].has_multiple_parents());
+
+        let copy = graph.unshared_child(parent, child, 0).unwrap();
+        assert_ne!(copy, child);
+        assert_eq!(graph.index_for_position(parent, 0), Some(copy));
+        assert_eq!(graph.index_for_position(parent, 2), Some(child));
+        assert_eq!(graph.vertices[copy as usize].real_incoming_edges(), 1);
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 1);
+
+        graph.update_vertex_data(copy, b"wxyz").unwrap();
+        assert_eq!(graph.vertex_data(copy), Some(b"wxyz".as_slice()));
+        assert_eq!(graph.vertex_data(child), Some(b"abcd".as_slice()));
+
+        // Remaining single real link is no longer shared.
+        assert_eq!(graph.unshared_child(parent, child, 2).unwrap(), child);
+
+        // Virtual incoming links (from another parent or the same parent) do not trigger a copy.
+        let mut s = Serializer::new(128).unwrap();
+        s.start_serialize().unwrap();
+        let child = add_object(&mut s, b"abcd", 4, false);
+        s.push().unwrap();
+        s.embed_bytes(b"vv").unwrap();
+        s.add_virtual_link(child).unwrap();
+        let vparent = s.pop_pack(false).unwrap();
+        s.push().unwrap();
+        add_offset(&mut s, child);
+        add_offset(&mut s, vparent);
+        s.add_virtual_link(child).unwrap();
+        let parent = s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        graph.update_parents().unwrap();
+        assert_eq!(graph.vertices[child as usize].incoming_edges(), 3);
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 1);
+        assert!(graph.vertices[child as usize].has_multiple_parents());
+        assert_eq!(graph.unshared_child(parent, child, 0).unwrap(), child);
+
+        // Removing virtual edges preserves real_incoming_edges and clears incoming_virtual_edges.
+        graph.vertices[child as usize].remove_parent(vparent, 1, true);
+        assert_eq!(graph.vertices[child as usize].incoming_edges(), 2);
+        assert_eq!(graph.vertices[child as usize].incoming_virtual_edges, 1);
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 1);
+        assert!(!graph.vertices[child as usize].has_multiple_parents());
+        graph.vertices[child as usize].remove_parent(parent, 1, true);
+        assert_eq!(graph.vertices[child as usize].incoming_edges(), 1);
+        assert_eq!(graph.vertices[child as usize].incoming_virtual_edges, 0);
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 1);
+
+        // One real parent plus another parent with both real and virtual edges still unshares.
+        let mut s = Serializer::new(128).unwrap();
+        s.start_serialize().unwrap();
+        let child = add_object(&mut s, b"abcd", 4, false);
+        s.push().unwrap();
+        add_offset(&mut s, child);
+        s.add_virtual_link(child).unwrap();
+        let mixed = s.pop_pack(false).unwrap();
+        s.push().unwrap();
+        add_offset(&mut s, child);
+        add_offset(&mut s, mixed);
+        let parent = s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        graph.update_parents().unwrap();
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 2);
+        assert!(graph.vertices[child as usize].has_multiple_parents());
+        let copy = graph.unshared_child(parent, child, 0).unwrap();
+        assert_ne!(copy, child);
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 1);
+        assert_eq!(graph.vertices[child as usize].incoming_edges(), 2);
+
+        // Same-parent duplicate real links plus a virtual parent still unshare once.
+        let mut s = Serializer::new(128).unwrap();
+        s.start_serialize().unwrap();
+        let child = add_object(&mut s, b"abcd", 4, false);
+        s.push().unwrap();
+        s.embed_bytes(b"vv").unwrap();
+        s.add_virtual_link(child).unwrap();
+        let vparent = s.pop_pack(false).unwrap();
+        s.push().unwrap();
+        add_offset(&mut s, child);
+        add_offset(&mut s, child);
+        add_offset(&mut s, vparent);
+        let parent = s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        graph.update_parents().unwrap();
+        assert_eq!(graph.vertices[child as usize].incoming_edges(), 3);
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 2);
+        let copy = graph.unshared_child(parent, child, 0).unwrap();
+        assert_ne!(copy, child);
+        assert_eq!(graph.vertices[copy as usize].real_incoming_edges(), 1);
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 1);
+        assert_eq!(graph.vertices[child as usize].incoming_edges(), 2);
+        assert_eq!(graph.unshared_child(parent, child, 2).unwrap(), child);
+
+        // Removing the sole virtual parent (Parents::Single) clears incoming_virtual_edges.
+        let mut v = Vertex::default();
+        v.add_parent(0, true);
+        assert_eq!(v.incoming_edges(), 1);
+        assert_eq!(v.incoming_virtual_edges, 1);
+        assert_eq!(v.real_incoming_edges(), 0);
+        v.remove_parent(0, 1, true);
+        assert_eq!(v.incoming_edges(), 0);
+        assert_eq!(v.incoming_virtual_edges, 0);
+        assert_eq!(v.real_incoming_edges(), 0);
     }
 }

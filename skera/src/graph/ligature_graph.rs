@@ -453,7 +453,8 @@ fn fix_coverage_links(
     let coverage_is_shared = graph
         .vertex(coverage_idx)
         .ok_or(RepackError::GraphErrorInvalidObjIndex)?
-        .is_shared();
+        .real_incoming_edges()
+        > 1;
 
     if !coverage_is_shared {
         return Ok(coverage_idx);
@@ -585,7 +586,7 @@ fn fix_virtual_links(
         graph
             .mut_vertex(old_coverage_idx)
             .ok_or(RepackError::GraphErrorInvalidObjIndex)?
-            .remove_parent(idx, num_links_to_old_cov, false);
+            .remove_parent(idx, num_links_to_old_cov, true);
 
         graph
             .mut_vertex(coverage_idx)
@@ -877,5 +878,55 @@ mod tests {
             split_ligature_subst(&mut graph, root),
             Err(RepackError::ErrorSplitSubtable)
         ));
+    }
+
+    #[test]
+    fn fix_coverage_links_unshares_same_parent_duplicate_and_repoints_virtual_links() {
+        let mut s = Serializer::new(128).unwrap();
+        s.start_serialize().unwrap();
+        s.push().unwrap();
+        CoverageTable::serialize(&mut s, &[GlyphId::new(1)]).unwrap();
+        let coverage = s.pop_pack(false).unwrap();
+
+        s.push().unwrap();
+        s.embed(0_u16).unwrap();
+        add_virtual_offset(&mut s, coverage);
+        let set = s.pop_pack(false).unwrap();
+
+        s.push().unwrap();
+        s.embed(1_u16).unwrap();
+        add_offset(&mut s, coverage);
+        s.embed(2_u16).unwrap();
+        add_offset(&mut s, coverage);
+        add_offset(&mut s, set);
+        let table = s.pop_pack(false).unwrap();
+        s.end_serialize();
+        assert!(!s.in_error());
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        graph.update_parents().unwrap();
+        assert_eq!(graph.vertices[coverage as usize].real_incoming_edges(), 2);
+        assert_eq!(graph.vertices[coverage as usize].incoming_edges(), 3);
+
+        let new_cov = fix_coverage_links(&mut graph, table, coverage).unwrap();
+        assert_ne!(new_cov, coverage);
+        assert_eq!(
+            graph.index_for_position(table, LigatureSubstFormat1::COVERAGE_OFFSET_POS),
+            Some(new_cov)
+        );
+        assert_eq!(graph.index_for_position(table, 6), Some(coverage));
+        assert_eq!(graph.vertices[new_cov as usize].real_incoming_edges(), 1);
+        assert_eq!(graph.vertices[new_cov as usize].incoming_edges(), 2);
+        assert_eq!(graph.vertices[coverage as usize].real_incoming_edges(), 1);
+        assert_eq!(graph.vertices[coverage as usize].incoming_edges(), 1);
+        let vlinks = &graph.vertices[set as usize].virtual_links;
+        assert_eq!(vlinks.len(), 1);
+        assert_eq!(vlinks[0].obj_idx(), new_cov);
+
+        // A single remaining real edge alongside the virtual link does not duplicate again.
+        assert_eq!(
+            fix_coverage_links(&mut graph, table, new_cov).unwrap(),
+            new_cov
+        );
     }
 }
