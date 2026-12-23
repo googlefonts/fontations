@@ -1745,18 +1745,24 @@ impl Graph {
         Ok(true)
     }
 
-    fn find_root_and_space(&self, obj_idx: ObjIdx) -> Result<(usize, ObjIdx), RepackError> {
-        let Some(v) = self.vertices.get(obj_idx as usize) else {
-            return Err(RepackError::GraphErrorInvalidObjIndex);
-        };
-        if v.space > 0 {
-            return Ok((v.space as usize, obj_idx));
-        }
+    fn find_root_and_space(&self, mut obj_idx: ObjIdx) -> Result<(usize, ObjIdx), RepackError> {
+        // Bound the walk to vertices.len() + 1 visits so cycles fail instead of looping forever
+        // while an out-of-bounds parent on the last step still reports GraphErrorInvalidObjIndex.
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/91c449a64a6924afd2aee4d3eb0b80c8c7d9ad07>
+        for _ in 0..=self.vertices.len() {
+            let Some(v) = self.vertices.get(obj_idx as usize) else {
+                return Err(RepackError::GraphErrorInvalidObjIndex);
+            };
+            if v.space > 0 {
+                return Ok((v.space as usize, obj_idx));
+            }
 
-        let Some(parent_idx) = v.iter_parents().nth(0) else {
-            return Ok((0, obj_idx));
-        };
-        self.find_root_and_space(*parent_idx)
+            let Some(&parent_idx) = v.iter_parents().next() else {
+                return Ok((0, obj_idx));
+            };
+            obj_idx = parent_idx;
+        }
+        Err(RepackError::GraphErrorCycleDetected)
     }
 
     fn move_to_new_space(
@@ -3699,5 +3705,53 @@ pub(crate) mod test {
             graph.vertices[target as usize].real_links.len(),
             target_links
         );
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/91c449a64a6924afd2aee4d3eb0b80c8c7d9ad07>
+    #[test]
+    fn test_find_root_and_space_iterative() {
+        let empty = Graph::default();
+        assert!(matches!(
+            empty.find_root_and_space(0),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+
+        // 1-node self-loop vs out-of-bounds parent.
+        let mut single = Graph::default();
+        single.vertices.push(Vertex::default());
+        single.vertices[0].add_parent(0, false);
+        assert!(matches!(
+            single.find_root_and_space(0),
+            Err(RepackError::GraphErrorCycleDetected)
+        ));
+        single.vertices[0].reset_parents();
+        single.vertices[0].add_parent(ObjIdx::MAX, false);
+        assert!(matches!(
+            single.find_root_and_space(0),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+
+        // 2-node cycle.
+        let mut cycle = Graph::default();
+        cycle.vertices.push(Vertex::default());
+        cycle.vertices.push(Vertex::default());
+        cycle.vertices[0].add_parent(1, false);
+        cycle.vertices[1].add_parent(0, false);
+        assert!(matches!(
+            cycle.find_root_and_space(0),
+            Err(RepackError::GraphErrorCycleDetected)
+        ));
+
+        // Deep chain that would overflow a recursive walk in debug builds.
+        let depth = 100_000_usize;
+        let mut deep = Graph::default();
+        deep.vertices.resize_with(depth, Vertex::default);
+        for i in 1..depth {
+            deep.vertices[i].add_parent((i - 1) as ObjIdx, false);
+        }
+        let leaf = (depth - 1) as ObjIdx;
+        assert_eq!(deep.find_root_and_space(leaf).unwrap(), (0, 0));
+        deep.vertices[50_000].space = 3;
+        assert_eq!(deep.find_root_and_space(leaf).unwrap(), (3, 50_000));
     }
 }
