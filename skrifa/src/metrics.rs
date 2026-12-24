@@ -38,6 +38,10 @@ use crate::{
 
 use super::instance::{LocationRef, NormalizedCoord, Size};
 
+#[cfg(feature = "libm")]
+#[allow(unused_imports)]
+use core_maths::CoreFloat;
+
 /// Type for a bounding box with single precision floating point coordinates.
 pub type BoundingBox = read_fonts::types::BoundingBox<f32>;
 
@@ -314,7 +318,7 @@ impl<'a> GlyphMetrics<'a> {
                 .map(|delta| delta.to_i32())
                 .unwrap_or(0);
         } else if self.gvar.is_some() {
-            advance += self.metric_deltas_from_gvar(glyph_id).unwrap_or_default()[1];
+            advance += self.advance_delta_from_gvar(glyph_id).unwrap_or_default();
         }
         Some(self.fixed_scale.apply(advance.max(0)))
     }
@@ -322,7 +326,9 @@ impl<'a> GlyphMetrics<'a> {
     /// Returns the left side bearing for the specified glyph.
     ///
     /// If normalized coordinates were provided when constructing glyph metrics and
-    /// an `HVAR` table is present, applies the appropriate delta.
+    /// an `HVAR` table with side bearing deltas is present, applies the
+    /// appropriate delta. Without those, and if a `gvar` table is present, this
+    /// is measured from the varied outline.
     ///
     /// Returns `None` if `glyph_id >= self.glyph_count()` or the underlying font
     /// data is invalid.
@@ -341,16 +347,18 @@ impl<'a> GlyphMetrics<'a> {
                     .map(|lsb| lsb.get())
                     .unwrap_or_default()
             }) as i32;
-        if let Some(hvar) = &self.hvar {
-            lsb += hvar
-                .lsb_delta(glyph_id, self.coords)
-                // The delta is exact, and this rounds it to a whole design
-                // unit before it is added.
-                // https://github.com/freetype/freetype/blob/7838c78f53f206ac5b8e9cefde548aa81cb00cf4/src/truetype/ttgxvar.c#L1027
-                .map(|delta| delta.to_i32())
-                .unwrap_or(0);
-        } else if self.gvar.is_some() {
-            lsb += self.metric_deltas_from_gvar(glyph_id).unwrap_or_default()[0];
+        // The side bearing mapping is optional and most fonts omit it.
+        if let Some(delta) = self
+            .hvar
+            .as_ref()
+            .and_then(|hvar| hvar.lsb_delta(glyph_id, self.coords))
+        {
+            // The delta is exact, and this rounds it to a whole design
+            // unit before it is added.
+            // https://github.com/freetype/freetype/blob/7838c78f53f206ac5b8e9cefde548aa81cb00cf4/src/truetype/ttgxvar.c#L1027
+            lsb += delta.to_i32();
+        } else if let Some(varied_lsb) = self.lsb_from_gvar(glyph_id) {
+            lsb = varied_lsb;
         }
         Some(self.fixed_scale.apply(lsb))
     }
@@ -362,7 +370,7 @@ impl<'a> GlyphMetrics<'a> {
     pub fn bounds(&self, glyph_id: GlyphId) -> Option<BoundingBox> {
         if self.gvar.is_some() || self.font.cff().ok().is_some() || self.font.cff2().ok().is_some()
         {
-            return self.bounds_from_outline(glyph_id);
+            return self.bounds_from_outline(glyph_id, self.size);
         }
         let (loca, glyf) = self.loca_glyf.as_ref()?;
         Some(match loca.get(glyph_id, glyf)?.glyph() {
@@ -386,19 +394,32 @@ impl GlyphMetrics<'_> {
         (glyph.number_of_contours() != 0).then(|| glyph.y_min())
     }
 
-    fn metric_deltas_from_gvar(&self, glyph_id: GlyphId) -> Option<[i32; 2]> {
+    fn advance_delta_from_gvar(&self, glyph_id: GlyphId) -> Option<i32> {
         let (loca, glyf) = self.loca_glyf.as_ref()?;
-        let mut deltas =
-            self.gvar
-                .as_ref()?
-                .phantom_point_deltas(glyf, loca, self.coords, glyph_id)?;
-        deltas[1] -= deltas[0];
-        Some([deltas[0], deltas[1]].map(|delta| delta.x.to_i32()))
+        let deltas = self
+            .gvar
+            .as_ref()?
+            .phantom_point_deltas(glyf, loca, self.coords, glyph_id)?;
+        Some((deltas[1].x - deltas[0].x).to_i32())
     }
 
-    fn bounds_from_outline(&self, glyph_id: GlyphId) -> Option<BoundingBox> {
+    /// Returns the varied left side bearing in font units.
+    ///
+    /// This is the distance from the left phantom point to the left edge of
+    /// the outline. The phantom point deltas alone don't provide it because
+    /// variations usually move the edge and leave the phantom point in place.
+    fn lsb_from_gvar(&self, glyph_id: GlyphId) -> Option<i32> {
+        if self.gvar.is_none() || self.coords.is_empty() {
+            return None;
+        }
+        // Drawing places the left phantom point at the origin.
+        let bounds = self.bounds_from_outline(glyph_id, Size::unscaled())?;
+        Some(bounds.x_min.floor() as i32)
+    }
+
+    fn bounds_from_outline(&self, glyph_id: GlyphId, size: Size) -> Option<BoundingBox> {
         if let Some(outline) = self.font.outline_glyphs().get(glyph_id) {
-            let settings = DrawSettings::unhinted(self.size, self.coords);
+            let settings = DrawSettings::unhinted(size, self.coords);
             let mut pen = ControlBoundsPen::default();
             outline.draw(settings, &mut pen).ok()?;
             pen.bounding_box()
@@ -606,9 +627,9 @@ mod tests {
         // (advance_width, lsb) in glyph order
         let expected = &[
             (908.0, 100.0),
-            (1246.0, 29.0),
-            (1246.0, 29.0),
-            (556.0, 57.0),
+            (1246.0, 32.0),
+            (1246.0, 32.0),
+            (556.0, 131.0),
         ];
         let result = (0..4)
             .map(|i| {
@@ -704,6 +725,49 @@ mod tests {
                     glyph_metrics_no_hvar.left_side_bearing(gid)
                 );
             }
+        }
+    }
+
+    /// An `HVAR` table without a side bearing mapping says nothing about the
+    /// bearings, so they are measured from the varied outlines.
+    ///
+    /// <https://github.com/googlefonts/fontations/issues/1747>
+    #[test]
+    fn left_side_bearing_missing_hvar_mapping() {
+        let font = FontRef::new(VAZIRMATN_VAR).unwrap();
+        assert!(font.hvar().unwrap().lsb_mapping().is_none());
+        let upem = font.head().unwrap().units_per_em() as f32;
+        // (coord, lsbs in glyph order), matching hmtx in static instances
+        // generated by fontTools
+        for (coord, expected) in [
+            (-1.0, [100.0, 33.0, 33.0, 149.0]),
+            (0.0, [100.0, 29.0, 29.0, 57.0]),
+            (1.0, [100.0, -4.0, -4.0, 55.0]),
+        ] {
+            let coords = &[NormalizedCoord::from_f32(coord)];
+            for (size, scale) in [(Size::unscaled(), 1.0), (Size::new(upem / 2.0), 0.5)] {
+                let glyph_metrics = font.glyph_metrics(size, LocationRef::new(coords));
+                for (gid, lsb) in (0..).map(GlyphId::new).zip(expected) {
+                    assert_eq!(
+                        glyph_metrics.left_side_bearing(gid),
+                        Some(lsb * scale),
+                        "glyph {gid} at {coord}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The bearing is relative to the left phantom point, which can also vary.
+    #[test]
+    fn left_side_bearing_with_varied_phantom_point() {
+        let font = FontRef::new(font_test_data::COLRV0V1_VARIABLE).unwrap();
+        // The deltas of this glyph only move its phantom points
+        let gid = GlyphId::new(158);
+        for (value, expected) in [(-500.0, 0.0), (0.0, 500.0), (500.0, 1000.0)] {
+            let location = font.axes().location([("CLXI", value)]);
+            let glyph_metrics = font.glyph_metrics(Size::unscaled(), &location);
+            assert_eq!(glyph_metrics.left_side_bearing(gid), Some(expected));
         }
     }
 
