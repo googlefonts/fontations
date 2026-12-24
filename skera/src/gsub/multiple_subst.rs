@@ -1,7 +1,7 @@
 //! impl subset() for MultipleSubst subtable
 use crate::FastHashMap;
 use crate::{
-    layout::{for_each_intersected_glyph_and_index, map_gsub_glyph},
+    layout::for_each_intersected_glyph_and_index,
     offset::SerializeSerialize,
     offset_array::SubsetOffsetArray,
     serialize::{SerializeErrorFlags, SerializeResultEmpty, Serializer},
@@ -91,7 +91,8 @@ impl SubsetTable<'_> for Sequence<'_> {
         let glyph_map = &plan.glyph_map_gsub;
         let sub_glyphs = self.substitute_glyph_ids();
         for g in sub_glyphs {
-            let new_g = map_gsub_glyph(glyph_map, GlyphId::from(g.get()))
+            let new_g = glyph_map
+                .get(GlyphId::from(g.get()))
                 .ok_or(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY)?;
 
             s.copy_assign(pos, new_g.to_u32() as u16);
@@ -139,7 +140,7 @@ mod test {
         };
         let multiplesubst_table = sub_tables.get(0).unwrap();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 967],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 967]),
             ..Default::default()
         };
 

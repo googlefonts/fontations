@@ -5,6 +5,7 @@ use crate::{
         layout::DataBytes,
         Graph, RepackError,
     },
+    layout::{select_class_def_format_and_size, CLASSDEF_EMPTY_SIZE},
     serialize::{LinkWidth, ObjIdx, Serializer},
     Serialize,
 };
@@ -31,7 +32,7 @@ pub(crate) fn split_pairpos(
         .vertex_data(table_idx)
         .ok_or(RepackError::GraphErrorInvalidObjIndex)?
         .get(0..2)
-        .unwrap();
+        .ok_or(RepackError::ErrorReadTable)?;
     let format = u16::read(format_bytes).ok_or(RepackError::ErrorReadTable)?;
     match format {
         1 => split_format1(graph, table_idx),
@@ -420,8 +421,11 @@ fn compute_format2_split_points(
         let total = if table_info.layout.format == 4 {
             accumulated
         } else {
-            accumulated + coverage_size + class_def_1_size + class_def_2_size
-                - coverage_size.max(class_def_1_size.max(class_def_2_size))
+            let mut children = [coverage_size, class_def_1_size, class_def_2_size];
+            children.sort_unstable();
+            accumulated
+                .saturating_add(children[0])
+                .saturating_add(children[1])
         };
 
         if total >= (1 << 16) {
@@ -552,77 +556,60 @@ fn shrink_format2(
     )
 }
 
+// ref: <https://github.com/harfbuzz/harfbuzz/commit/8a7a5e9baaf92b289256a92bbb603cfaf9d00b3c>
+// ref: <https://github.com/harfbuzz/harfbuzz/commit/2a543ecdd482f076dc981f50650a98b408d87e41>
+// ref: <https://github.com/harfbuzz/harfbuzz/commit/d2e218ac266415ff11f8db0ef0f49432a206cfba>
 struct ClassDefSizeEstimator {
     class_to_glyphs: Vec<IntSet<u32>>,
-    num_ranges_per_class: Vec<usize>,
     included_classes: IntSet<u16>,
     included_glyphs: IntSet<u32>,
     // The number of ranges of included_glyphs, kept up to date as classes are added.
     num_included_ranges: usize,
-    format1_size: usize,
-    format2_size: usize,
+    // Min/max glyph IDs and total range count of included non-zero classes
+    // only (class 0 is covered by Coverage, not encoded in ClassDef).
+    class_def_glyph_bounds: Option<(u32, u32)>,
+    num_class_def_ranges: usize,
+    class_def_size: usize,
+    has_wide_glyph: bool,
     coverage_size: usize,
 }
 
 impl ClassDefSizeEstimator {
     const COVERAGE_MIN_SIZE: usize = 4;
-    const BYTES_PER_GLYPH: usize = 2;
-    const BYTES_PER_RANGE: usize = 6;
-    const CLASSDEF_FORMAT1_MIN_SIZE: usize = 6;
-    const CLASSDEF_FORMAT2_MIN_SIZE: usize = 4;
 
     fn new(gid_and_class: &[(GlyphId, u16)]) -> Self {
-        if gid_and_class.is_empty() {
-            return Self {
-                class_to_glyphs: Vec::new(),
-                num_ranges_per_class: Vec::new(),
-                included_glyphs: IntSet::empty(),
-                included_classes: IntSet::empty(),
-                num_included_ranges: 0,
-                format1_size: Self::CLASSDEF_FORMAT1_MIN_SIZE,
-                format2_size: Self::CLASSDEF_FORMAT2_MIN_SIZE,
-                coverage_size: Self::COVERAGE_MIN_SIZE,
-            };
-        }
-        let num_classes = gid_and_class.iter().map(|&(_, c)| c).max().unwrap_or(0) as usize + 1;
-        let mut class_to_glyphs = vec![IntSet::empty(); num_classes];
-        let mut num_ranges_per_class = vec![0_usize; num_classes];
-
-        for (gid, class) in gid_and_class {
-            class_to_glyphs[*class as usize].insert(gid.to_u32());
-        }
-
-        for (glyphs, num_ranges) in class_to_glyphs
-            .iter()
-            .zip(num_ranges_per_class.iter_mut())
-            .skip(1)
-        {
-            *num_ranges = glyphs.iter_ranges().count();
+        let mut class_to_glyphs = Vec::new();
+        if !gid_and_class.is_empty() {
+            let num_classes = gid_and_class.iter().map(|&(_, c)| c).max().unwrap_or(0) as usize + 1;
+            class_to_glyphs.resize(num_classes, IntSet::empty());
+            for (gid, class) in gid_and_class {
+                class_to_glyphs[*class as usize].insert(gid.to_u32());
+            }
         }
         Self {
             class_to_glyphs,
-            num_ranges_per_class,
             included_glyphs: IntSet::empty(),
             included_classes: IntSet::empty(),
             num_included_ranges: 0,
-            format1_size: Self::CLASSDEF_FORMAT1_MIN_SIZE,
-            format2_size: Self::CLASSDEF_FORMAT2_MIN_SIZE,
+            class_def_glyph_bounds: None,
+            num_class_def_ranges: 0,
+            class_def_size: CLASSDEF_EMPTY_SIZE,
+            has_wide_glyph: false,
             coverage_size: Self::COVERAGE_MIN_SIZE,
         }
     }
 
     fn add_class_def_size(&mut self, class: u16) -> usize {
-        let cur_size = self.format1_size.min(self.format2_size);
         if !self.included_classes.insert(class) {
-            return cur_size;
+            return self.class_def_size;
         }
 
         let Some(glyphs) = self.class_to_glyphs.get(class as usize) else {
-            return cur_size;
+            return self.class_def_size;
         };
 
         if glyphs.is_empty() {
-            return cur_size;
+            return self.class_def_size;
         }
 
         // A glyph has one class, so none of these glyphs is included yet. Keep the number of
@@ -631,10 +618,17 @@ impl ClassDefSizeEstimator {
         // classes: each range of the class adds one, and joins each neighbour that is already
         // included.
         // ref: <https://github.com/harfbuzz/harfbuzz/blob/3225861de73b08d656f11cf08508f95d90b918cf/src/graph/classdef-graph.hh#L213-L231>
+        let mut min_gid = u32::MAX;
+        let mut max_gid = 0_u32;
+        let mut class_ranges = 0_usize;
         for range in glyphs.iter_ranges() {
+            let (start, end) = (*range.start(), *range.end());
+            min_gid = min_gid.min(start);
+            max_gid = max_gid.max(end);
+            class_ranges += 1;
             self.num_included_ranges += 1;
-            let before = range.start().checked_sub(1);
-            let after = range.end().checked_add(1);
+            let before = start.checked_sub(1);
+            let after = end.checked_add(1);
             for neighbour in [before, after].into_iter().flatten() {
                 if self.included_glyphs.contains(neighbour) {
                     self.num_included_ranges -= 1;
@@ -642,17 +636,23 @@ impl ClassDefSizeEstimator {
             }
         }
         self.included_glyphs.union(glyphs);
+        self.has_wide_glyph |= max_gid > u16::MAX as u32;
+        if class != 0 {
+            let (min_glyph, max_glyph) = match self.class_def_glyph_bounds {
+                Some((cur_min, cur_max)) => (cur_min.min(min_gid), cur_max.max(max_gid)),
+                None => (min_gid, max_gid),
+            };
+            self.class_def_glyph_bounds = Some((min_glyph, max_glyph));
+            self.num_class_def_ranges += class_ranges;
+            let span = (max_glyph - min_glyph).saturating_add(1);
+            // PairPos class1 values are u16, so max_class always fits in u16.
+            self.class_def_size =
+                select_class_def_format_and_size(max_glyph, span, self.num_class_def_ranges, 1)
+                    .map_or(usize::MAX, |(_, size)| size);
+        }
         self.compute_coverage_size();
 
-        let min_glyph = self.included_glyphs.first().unwrap();
-        let max_glyph = self.included_glyphs.last().unwrap();
-        self.format1_size = Self::CLASSDEF_FORMAT1_MIN_SIZE
-            + Self::BYTES_PER_GLYPH * (max_glyph - min_glyph + 1) as usize;
-
-        let num_ranges = self.num_ranges_per_class.get(class as usize).unwrap_or(&0);
-        self.format2_size += Self::BYTES_PER_RANGE * *num_ranges;
-
-        self.format1_size.min(self.format2_size)
+        self.class_def_size
     }
 
     fn coverage_size(&self) -> usize {
@@ -660,18 +660,22 @@ impl ClassDefSizeEstimator {
     }
 
     fn compute_coverage_size(&mut self) {
-        let format_1_size =
-            Self::COVERAGE_MIN_SIZE + Self::BYTES_PER_GLYPH * self.included_glyphs.len() as usize;
-
+        let glyph_size: usize = if self.has_wide_glyph { 3 } else { 2 };
+        let base_size = 2 + glyph_size;
+        let range_size = 3 * glyph_size;
+        let glyph_count = usize::try_from(self.included_glyphs.len()).unwrap_or(usize::MAX);
+        let format_1_size = base_size.saturating_add(glyph_size.saturating_mul(glyph_count));
         let format_2_size =
-            Self::COVERAGE_MIN_SIZE + Self::BYTES_PER_RANGE * self.num_included_ranges;
+            base_size.saturating_add(range_size.saturating_mul(self.num_included_ranges));
 
         self.coverage_size = format_1_size.min(format_2_size);
     }
 
     fn reset(&mut self) {
-        self.format1_size = Self::CLASSDEF_FORMAT1_MIN_SIZE;
-        self.format2_size = Self::CLASSDEF_FORMAT2_MIN_SIZE;
+        self.class_def_glyph_bounds = None;
+        self.num_class_def_ranges = 0;
+        self.class_def_size = CLASSDEF_EMPTY_SIZE;
+        self.has_wide_glyph = false;
         self.coverage_size = Self::COVERAGE_MIN_SIZE;
         self.included_classes.clear();
         self.included_glyphs.clear();
@@ -959,7 +963,8 @@ fn make_class_def(
     glyph_classes: &[(u32, u32)],
 ) -> Result<(), RepackError> {
     let dest_idx = graph.unshared_child(parent_idx, dest_idx, pos)?;
-    let mut s = Serializer::new(glyph_classes.len() * 8 + 8).unwrap();
+    let mut s = Serializer::new(glyph_classes.len() * 8 + 8)
+        .map_err(|_| RepackError::ErrorRepackSerialize)?;
     s.start_serialize()
         .map_err(|_| RepackError::ErrorRepackSerialize)?;
 
@@ -978,7 +983,8 @@ fn add_new_class_def(
     width: LinkWidth,
 ) -> Result<ObjIdx, RepackError> {
     let new_class_def_idx = graph.new_vertex(0)?;
-    let mut s = Serializer::new(glyph_classes.len() * 8 + 8).unwrap();
+    let mut s = Serializer::new(glyph_classes.len() * 8 + 8)
+        .map_err(|_| RepackError::ErrorRepackSerialize)?;
     s.start_serialize()
         .map_err(|_| RepackError::ErrorRepackSerialize)?;
 
@@ -1108,6 +1114,98 @@ pub(crate) mod test {
         ];
         check_add_class_def_size(&multiple_ranges, 0);
         check_add_class_def_size(&multiple_ranges, 1);
+
+        // 24-bit glyphs: Coverage formats 3/4 and ClassDef formats 3/4.
+        let high_single = [(GlyphId::new(0x10000), 1)];
+        check_add_class_def_size(&high_single, 1);
+
+        let high_consecutive = [(GlyphId::new(0x10000), 1), (GlyphId::new(0x10001), 1)];
+        check_add_class_def_size(&high_consecutive, 1);
+
+        let high_non_consecutive = [(GlyphId::new(0x10000), 1), (GlyphId::new(0x10002), 1)];
+        check_add_class_def_size(&high_non_consecutive, 1);
+
+        let high_coverage_tie = [
+            (GlyphId::new(0x10000), 1),
+            (GlyphId::new(0x10001), 1),
+            (GlyphId::new(0x10002), 1),
+        ];
+        check_add_class_def_size(&high_coverage_tie, 1);
+
+        let high_coverage_format4 = [
+            (GlyphId::new(0x10000), 1),
+            (GlyphId::new(0x10001), 1),
+            (GlyphId::new(0x10002), 1),
+            (GlyphId::new(0x10003), 1),
+        ];
+        check_add_class_def_size(&high_coverage_format4, 1);
+    }
+
+    #[test]
+    fn test_class_zero_excluded_from_classdef_span_and_width() {
+        // Class 0 widens Coverage, not ClassDef.
+        for (pairs, expected_classdef_size, expected_coverage_size) in [
+            (
+                vec![
+                    (GlyphId::new(0), 0),
+                    (GlyphId::new(1), 0),
+                    (GlyphId::new(2), 1),
+                ],
+                8,
+                10,
+            ),
+            // High class-0 glyph widens Coverage to format 3, while ClassDef stays format 1.
+            (
+                vec![(GlyphId::new(5), 1), (GlyphId::new(0x10000), 0)],
+                8,
+                11,
+            ),
+            // Low class-0 glyph does not stretch a high-glyph ClassDef span.
+            (
+                vec![
+                    (GlyphId::new(0), 0),
+                    (GlyphId::new(0x10000), 1),
+                    (GlyphId::new(0x10001), 1),
+                ],
+                13,
+                14,
+            ),
+        ] {
+            for order in [[0_u16, 1], [1, 0]] {
+                let mut estimator = ClassDefSizeEstimator::new(&pairs);
+                let mut classes = IntSet::empty();
+                for class in order {
+                    classes.insert(class);
+                    check_add_class_def_sizes(&mut estimator, &pairs, class, &classes);
+                }
+                assert_eq!(estimator.add_class_def_size(1), expected_classdef_size);
+                assert_eq!(estimator.coverage_size(), expected_coverage_size);
+            }
+        }
+
+        // Format 3 vs 4 tie (span=7, ranges=3 -> 29 bytes) and reset back to narrow.
+        let mixed = [
+            (GlyphId::new(5), 4),
+            (GlyphId::new(0x10000), 1),
+            (GlyphId::new(0x10001), 1),
+            (GlyphId::new(0x10002), 1),
+            (GlyphId::new(0x10003), 2),
+            (GlyphId::new(0x10004), 2),
+            (GlyphId::new(0x10005), 2),
+            (GlyphId::new(0x10006), 3),
+        ];
+        let mut estimator = ClassDefSizeEstimator::new(&mixed);
+        let mut classes = IntSet::empty();
+        for c in [1_u16, 2, 3] {
+            classes.insert(c);
+            check_add_class_def_sizes(&mut estimator, &mixed, c, &classes);
+        }
+        assert_eq!(estimator.add_class_def_size(3), 29);
+
+        estimator.reset();
+        classes.clear();
+        classes.insert(4);
+        check_add_class_def_sizes(&mut estimator, &mixed, 4, &classes);
     }
 
     #[test]
@@ -1293,17 +1391,16 @@ pub(crate) mod test {
         for class in 1..=NUM_CLASSES {
             estimator.add_class_def_size(class);
         }
-        // format 1: a glyph each, format 2: a range each
+        // format 1: a 2-byte glyph each, format 2: a range each
         assert_eq!(
             estimator.coverage_size(),
-            ClassDefSizeEstimator::COVERAGE_MIN_SIZE
-                + ClassDefSizeEstimator::BYTES_PER_GLYPH * NUM_CLASSES as usize
+            ClassDefSizeEstimator::COVERAGE_MIN_SIZE + 2 * NUM_CLASSES as usize
         );
         estimator.reset();
         estimator.add_class_def_size(1);
         assert_eq!(
             estimator.coverage_size(),
-            ClassDefSizeEstimator::COVERAGE_MIN_SIZE + ClassDefSizeEstimator::BYTES_PER_GLYPH
+            ClassDefSizeEstimator::COVERAGE_MIN_SIZE + 2
         );
     }
 
@@ -1521,6 +1618,24 @@ pub(crate) mod test {
                 .collect();
             let actual = get_glyph_classes(&graph, coverage_idx, class_def1_idx).unwrap();
             assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn test_split_pairpos_truncated_header() {
+        let mut s = Serializer::new(16).unwrap();
+        s.start_serialize().unwrap();
+        add_object(&mut s, &[0x00], 1, false);
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        let one_byte = graph.root_idx();
+        let empty = graph.new_vertex(0).unwrap();
+        for idx in [empty, one_byte] {
+            assert!(matches!(
+                split_pairpos(&mut graph, idx),
+                Err(RepackError::ErrorReadTable)
+            ));
         }
     }
 }

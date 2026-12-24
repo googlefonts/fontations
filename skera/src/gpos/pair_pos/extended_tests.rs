@@ -39,7 +39,7 @@ fn input() -> Vec<u8> {
 pub(super) fn plan(mapped: [u32; 3]) -> Plan {
     let mut plan = Plan {
         font_num_glyphs: 0x1000000,
-        glyph_map_gsub: vec![crate::INVALID_GID; 0x1000000],
+        glyph_map_gsub: crate::GsubGlyphMap::Sparse(Default::default()),
         ..Default::default()
     };
     for (old, new) in [65536, 70000, 0xffffff].into_iter().zip(mapped) {
@@ -210,7 +210,7 @@ fn legacy_glyph_pairs_reject_second_glyph_narrowing() {
         .push(20u16)
         .to_vec();
     let mut plan = Plan {
-        glyph_map_gsub: vec![crate::INVALID_GID; 21],
+        glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 21]),
         ..Default::default()
     };
     for (old, new) in [(10, 1), (20, 65536)] {
@@ -245,7 +245,7 @@ fn extended_glyph_pairs_keep_large_pair_counts_and_binary_search_indices() {
         .to_vec();
     for all in [false, true] {
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 131076],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 131076]),
             ..Default::default()
         };
         let glyphs: Vec<_> = if all {

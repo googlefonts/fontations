@@ -9,7 +9,7 @@ mod lig_caret_tests;
 mod attach_tests;
 
 use crate::{
-    layout::{map_gsub_glyph, ClassDefSubsetStruct},
+    layout::ClassDefSubsetStruct,
     offset::{SerializeSerialize, SerializeSubset},
     offset_array::{IterNullableHelper, SubsetOffsetArray},
     serialize::{SerializeErrorFlags, SerializeResultEmpty, Serializer},
@@ -285,7 +285,7 @@ impl SubsetTable<'_> for AttachList<'_> {
             .enumerate()
             .take(plan.font_num_glyphs.min(src_glyph_count))
         {
-            let Some(new_gid) = map_gsub_glyph(&plan.glyph_map_gsub, glyph) else {
+            let Some(new_gid) = plan.glyph_map_gsub.get(glyph) else {
                 continue;
             };
 
@@ -358,7 +358,7 @@ macro_rules! subset_lig_caret_list {
                     .enumerate()
                     .take(plan.font_num_glyphs.min(src_lig_glyph_count))
                 {
-                    let Some(new_gid) = map_gsub_glyph(&plan.glyph_map_gsub, glyph) else {
+                    let Some(new_gid) = plan.glyph_map_gsub.get(glyph) else {
                         continue;
                     };
 

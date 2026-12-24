@@ -3,7 +3,6 @@ mod extended;
 
 use crate::FastHashMap;
 use crate::{
-    layout::map_gsub_glyph,
     offset::SerializeSerialize,
     serialize::{SerializeErrorFlags, Serializer},
     Plan, SubsetState, SubsetTable,
@@ -49,8 +48,8 @@ impl<'a> SubsetTable<'a> for ReverseChainSingleSubstFormat1<'_> {
             .iter()
             .zip(sub_glyphs)
             .filter_map(|(cov_g, sub_g)| {
-                let new_cov_g = map_gsub_glyph(glyph_map, cov_g)?;
-                let new_sub_g = map_gsub_glyph(glyph_map, GlyphId::from(sub_g.get()))?;
+                let new_cov_g = glyph_map.get(cov_g)?;
+                let new_sub_g = glyph_map.get(GlyphId::from(sub_g.get()))?;
                 Some((new_cov_g, new_sub_g))
             })
         {
@@ -109,7 +108,7 @@ mod test {
             ..Default::default()
         };
 
-        plan.glyph_map_gsub = vec![crate::INVALID_GID; 99];
+        plan.glyph_map_gsub = crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 99]);
         plan.glyph_map_gsub[49] = GlyphId::from(1_u32);
         plan.glyph_map_gsub[50] = GlyphId::from(2_u32);
         plan.glyph_map_gsub[51] = GlyphId::from(3_u32);

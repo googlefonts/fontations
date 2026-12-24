@@ -196,7 +196,7 @@ fn subset_gsub(
     s: &mut Serializer,
 ) -> Result<(), SerializeErrorFlags> {
     // HarfBuzz fails to subset a table that its sanitizer rejects.
-    if plan.layout_ops_exceeded.contains(Gsub::TAG) {
+    if plan.layout_ops_exceeded.contains(Gsub::TAG) || gsub.version().major != 1 {
         return Err(s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR));
     }
     s.set_layout_walk(OpsWalk::new(gsub.offset_data()));
@@ -880,7 +880,11 @@ mod test {
                 layout_scripts: IntSet::all(),
                 layout_features: IntSet::all(),
                 glyphset_gsub: IntSet::from([GlyphId::new(1), GlyphId::new(2)]),
-                glyph_map_gsub: vec![GlyphId::new(0), GlyphId::new(1), GlyphId::new(2)],
+                glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![
+                    GlyphId::new(0),
+                    GlyphId::new(1),
+                    GlyphId::new(2),
+                ]),
                 ..Default::default()
             };
             font.gsub()
