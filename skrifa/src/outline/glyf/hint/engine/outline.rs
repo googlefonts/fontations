@@ -45,22 +45,22 @@ impl Engine<'_> {
     /// See <https://learn.microsoft.com/en-us/typography/opentype/spec/tt_instructions#flip-point>
     /// and <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L5002>
     pub(super) fn op_flippt(&mut self) -> OpResult {
-        let count = self.graphics.loop_counter as usize;
-        self.graphics.loop_counter = 1;
+        let count = core::mem::replace(&mut self.graphics.loop_counter, 1);
+        let points = self.value_stack.pop_loop_points(count)?;
         // In backward compatibility mode, don't flip points after IUP has
         // been done.
         if self.graphics.backward_compatibility
             && self.graphics.did_iup_x
             && self.graphics.did_iup_y
         {
-            for _ in 0..count {
-                self.value_stack.pop()?;
-            }
             return Ok(());
         }
+        let pedantic = self.graphics.is_pedantic;
         let zone = self.graphics.zone_mut(ZonePointer::Glyph);
-        for _ in 0..count {
-            let p = self.value_stack.pop_usize()?;
+        for p in points {
+            if !pedantic && p >= zone.points.len() {
+                continue;
+            }
             zone.flip_on_curve(p)?;
         }
         Ok(())
@@ -121,11 +121,16 @@ impl Engine<'_> {
     /// and <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L5211>
     pub(super) fn op_shp(&mut self, opcode: u8) -> OpResult {
         let gs = &mut self.graphics;
-        let PointDisplacement { dx, dy, .. } = gs.point_displacement(opcode)?;
-        let count = gs.loop_counter;
+        let points = self.value_stack.pop_loop_points(gs.loop_counter)?;
+        let Some(PointDisplacement { dx, dy, .. }) = gs.shift_displacement(opcode)? else {
+            // FreeType returns before resetting the loop count in this case.
+            return Ok(());
+        };
         gs.loop_counter = 1;
-        for _ in 0..count {
-            let p = self.value_stack.pop_usize()?;
+        for p in points {
+            if !gs.is_pedantic && !gs.in_bounds([(gs.zp2, p)]) {
+                continue;
+            }
             gs.move_zp2_point(p, dx, dy, true)?;
         }
         Ok(())
@@ -157,7 +162,9 @@ impl Engine<'_> {
         if !gs.is_pedantic && contour_ix >= gs.zp2().contours.len() {
             return Ok(());
         }
-        let point_disp = gs.point_displacement(opcode)?;
+        let Some(point_disp) = gs.shift_displacement(opcode)? else {
+            return Ok(());
+        };
         let start = if contour_ix != 0 {
             gs.zp2().contour(contour_ix - 1)? as usize + 1
         } else {
@@ -195,9 +202,13 @@ impl Engine<'_> {
     /// See <https://learn.microsoft.com/en-us/typography/opentype/spec/tt_instructions#shift-zone-by-the-last-pt>
     /// and <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L5318>
     pub(super) fn op_shz(&mut self, opcode: u8) -> OpResult {
-        let _e = ZonePointer::try_from(self.value_stack.pop()?)?;
+        if self.pop_zone()?.is_none() {
+            return Ok(());
+        }
         let gs = &mut self.graphics;
-        let point_disp = gs.point_displacement(opcode)?;
+        let Some(point_disp) = gs.shift_displacement(opcode)? else {
+            return Ok(());
+        };
         let end = if gs.zp2.is_twilight() {
             gs.zp2().points.len()
         } else {
@@ -239,8 +250,10 @@ impl Engine<'_> {
         let count = gs.loop_counter;
         gs.loop_counter = 1;
         let did_iup = gs.did_iup_x && gs.did_iup_y;
-        for _ in 0..count {
-            let p = self.value_stack.pop_usize()?;
+        for p in self.value_stack.pop_loop_points(count)? {
+            if !gs.is_pedantic && !gs.in_bounds([(gs.zp2, p)]) {
+                continue;
+            }
             if gs.backward_compatibility {
                 if in_twilight
                     || (!did_iup
@@ -360,6 +373,12 @@ impl Engine<'_> {
         let gs = &mut self.graphics;
         let cvt_entry = self.value_stack.pop_usize()?;
         let point_ix = self.value_stack.pop_usize()?;
+        if !gs.is_pedantic && (!gs.in_bounds([(gs.zp0, point_ix)]) || cvt_entry >= self.cvt.len()) {
+            // MIAP sets the reference points even when it skips the move.
+            gs.rp0 = point_ix;
+            gs.rp1 = point_ix;
+            return Ok(());
+        }
         let mut distance = self.cvt.get(cvt_entry)?;
         if gs.zp0.is_twilight() {
             // Special behavior for twilight zone.
@@ -622,10 +641,15 @@ impl Engine<'_> {
     /// and <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L5882>
     pub(super) fn op_alignrp(&mut self) -> OpResult {
         let gs = &mut self.graphics;
-        let count = gs.loop_counter;
-        gs.loop_counter = 1;
-        for _ in 0..count {
-            let p = self.value_stack.pop_usize()?;
+        let count = core::mem::replace(&mut gs.loop_counter, 1);
+        let points = self.value_stack.pop_loop_points(count)?;
+        if !gs.is_pedantic && !gs.in_bounds([(gs.zp0, gs.rp0)]) {
+            return Ok(());
+        }
+        for p in points {
+            if !gs.is_pedantic && !gs.in_bounds([(gs.zp1, p)]) {
+                continue;
+            }
             let distance = gs.project(gs.zp1().point(p)?, gs.zp0().point(gs.rp0)?);
             gs.move_point(gs.zp1, p, -distance)?;
         }
@@ -655,6 +679,17 @@ impl Engine<'_> {
         let a1 = self.value_stack.pop_usize()?;
         let a0 = self.value_stack.pop_usize()?;
         let point_ix = self.value_stack.pop_usize()?;
+        if !gs.is_pedantic
+            && !gs.in_bounds([
+                (gs.zp2, point_ix),
+                (gs.zp1, a0),
+                (gs.zp1, a1),
+                (gs.zp0, b0),
+                (gs.zp0, b1),
+            ])
+        {
+            return Ok(());
+        }
         // Lots of funky fixed point math so just map these to i32 to avoid
         // a bunch of wrapping/unwrapping.
         // To shreds you say!
@@ -732,6 +767,9 @@ impl Engine<'_> {
         let p2 = self.value_stack.pop_usize()?;
         let p1 = self.value_stack.pop_usize()?;
         let gs = &mut self.graphics;
+        if !gs.is_pedantic && !gs.in_bounds([(gs.zp1, p1), (gs.zp0, p2)]) {
+            return Ok(());
+        }
         let distance = F26Dot6::from_bits(
             gs.project(gs.zp0().point(p2)?, gs.zp1().point(p1)?)
                 .to_bits()
@@ -868,6 +906,9 @@ impl Engine<'_> {
     /// and <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L6222>
     pub(super) fn op_utp(&mut self) -> OpResult {
         let p = self.value_stack.pop_usize()?;
+        if !self.graphics.is_pedantic && !self.graphics.in_bounds([(self.graphics.zp0, p)]) {
+            return Ok(());
+        }
         let coord_axis = match (
             self.graphics.freedom_vector.x != 0,
             self.graphics.freedom_vector.y != 0,
@@ -887,6 +928,12 @@ impl Engine<'_> {
     fn set_on_curve_for_range(&mut self, on: bool) -> OpResult {
         let high_point = self.value_stack.pop_usize()?;
         let low_point = self.value_stack.pop_usize()?;
+        if !self.graphics.is_pedantic
+            && (low_point > high_point
+                || high_point >= self.graphics.zone(ZonePointer::Glyph).points.len())
+        {
+            return Ok(());
+        }
         // high_point is inclusive but Zone::set_on_curve takes an exclusive
         // range
         let high_point = high_point
@@ -908,11 +955,36 @@ impl Engine<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::MockEngine, math, CoordAxis, Engine, ZonePointer};
+    use super::{
+        super::{MockEngine, Program, ProgramState},
+        math, CoordAxis, Engine, HintErrorKind, ZonePointer,
+    };
     use raw::{
         tables::glyf::{bytecode::Opcode, PointMarker},
         types::{F26Dot6, Point},
     };
+
+    #[test]
+    fn invalid_outline_references() {
+        use HintErrorKind::*;
+        use Opcode::*;
+        // The mock has 32 glyph points and 16 CVT entries.
+        MockEngine::check_invalid_references(&[
+            (SHP0, &[32], InvalidPointIndex(32)),
+            (SHPIX, &[32, 64], InvalidPointIndex(32)),
+            (ALIGNRP, &[32], InvalidPointIndex(32)),
+            (ALIGNPTS, &[0, 32], InvalidPointIndex(32)),
+            (UTP, &[32], InvalidPointIndex(32)),
+            (FLIPPT, &[32], InvalidPointIndex(32)),
+            (ISECT, &[32, 0, 1, 2, 3], InvalidPointIndex(32)),
+            (ISECT, &[0, 1, 2, 32, 3], InvalidPointIndex(32)),
+            (MIAP0, &[32, 0], InvalidPointIndex(32)),
+            (MIAP1, &[3, 16], InvalidCvtIndex(16)),
+            (FLIPRGON, &[0, 32], InvalidPointRange(0, 33)),
+            (FLIPRGOFF, &[32, 33], InvalidPointRange(32, 34)),
+            (SHZ0, &[2], InvalidZoneIndex(2)),
+        ]);
+    }
 
     #[test]
     fn flip_point() {
@@ -1045,6 +1117,76 @@ mod tests {
         untouch(1, 0, 1, PointMarker::TOUCHED_Y);
         // untouch point 2 in both axes
         untouch(2, 1, 1, PointMarker::TOUCHED);
+    }
+
+    #[test]
+    fn bad_loop_point_does_not_skip_other_points() {
+        for opcode in [Opcode::SHP0, Opcode::SHPIX, Opcode::ALIGNRP, Opcode::FLIPPT] {
+            let code = [opcode as u8];
+            let mut mock = MockEngine::new();
+            let mut engine = mock.engine();
+            engine.program = ProgramState::new(&[], &[], &code, Program::Glyph);
+            engine.graphics.backward_compatibility = false;
+            engine.graphics.loop_counter = 3;
+            // SHP and ALIGNRP both use point 0 as their reference here.
+            let distance = F26Dot6::from_bits(64);
+            engine.graphics.zp0_mut().point_mut(0).unwrap().x = distance;
+            for point in [1, 32, 2] {
+                engine.value_stack.push(point).unwrap();
+            }
+            if opcode == Opcode::SHPIX {
+                engine.value_stack.push(distance.to_bits()).unwrap();
+            }
+            engine.run().unwrap();
+            assert_eq!(engine.value_stack.len(), 0);
+            assert_eq!(engine.graphics.loop_counter, 1);
+            let zone = engine.graphics.zp2();
+            for point in [1, 2] {
+                if opcode == Opcode::FLIPPT {
+                    assert!(zone.flags[point].is_on_curve());
+                } else {
+                    assert_eq!(zone.point(point).unwrap().x, distance, "{opcode:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_shift_and_alignment_references() {
+        for opcode in [
+            Opcode::SHP0,
+            Opcode::SHP1,
+            Opcode::SHC0,
+            Opcode::SHZ1,
+            Opcode::ALIGNRP,
+        ] {
+            for pedantic in [false, true] {
+                let code = [opcode as u8, Opcode::DEPTH as u8];
+                let mut mock = MockEngine::new();
+                let mut engine = mock.engine();
+                engine.program = ProgramState::new(&[], &[], &code, Program::Glyph);
+                let gs = &mut engine.graphics;
+                gs.is_pedantic = pedantic;
+                gs.rp0 = 32;
+                gs.rp1 = 32;
+                gs.rp2 = 32;
+                if matches!(opcode, Opcode::SHP0 | Opcode::SHP1 | Opcode::ALIGNRP) {
+                    gs.loop_counter = 2;
+                    engine.value_stack.push(1).unwrap();
+                }
+                engine.value_stack.push(0).unwrap();
+                let result = engine.run();
+                if pedantic {
+                    assert_eq!(
+                        result.unwrap_err().kind,
+                        HintErrorKind::InvalidPointIndex(32)
+                    );
+                } else {
+                    result.unwrap();
+                    assert_eq!(engine.value_stack.values(), &[0], "{opcode:?}");
+                }
+            }
+        }
     }
 
     #[test]

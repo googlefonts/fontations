@@ -200,11 +200,12 @@ mod mock {
             cow_slice::CowSlice,
             definition::{Definition, DefinitionMap, DefinitionState},
             program::{Program, ProgramState},
-            zone::Zone,
+            zone::{Zone, ZonePointer},
             Point, PointFlags,
         },
-        Engine, F26Dot6, GraphicsState, ValueStack, WorkBudget,
+        Engine, F26Dot6, GraphicsState, HintErrorKind, ValueStack, WorkBudget,
     };
+    use raw::tables::glyf::bytecode::Opcode;
 
     /// Mock engine for testing.
     pub(super) struct MockEngine {
@@ -220,6 +221,35 @@ mod mock {
     }
 
     impl MockEngine {
+        /// Run each instruction in both modes. DEPTH verifies that a
+        /// non-pedantic program continued with only the sentinel left.
+        pub(super) fn check_invalid_references(cases: &[(Opcode, &[i32], HintErrorKind)]) {
+            for (opcode, args, error) in cases {
+                for pedantic in [false, true] {
+                    let code = [*opcode as u8, Opcode::DEPTH as u8];
+                    let mut mock = MockEngine::new();
+                    let mut engine = mock.engine();
+                    engine.program = ProgramState::new(&[], &[], &code, Program::Glyph);
+                    engine.value_stack.push(42).unwrap();
+                    for &arg in *args {
+                        engine.value_stack.push(arg).unwrap();
+                    }
+                    let result = engine.run_program(Program::Glyph, pedantic);
+                    if pedantic {
+                        assert_eq!(&result.unwrap_err().kind, error, "{opcode:?}");
+                    } else {
+                        result.unwrap();
+                        assert_eq!(engine.value_stack.values(), &[42, 1], "{opcode:?}");
+                        let gs = &engine.graphics;
+                        assert_eq!([gs.zp0, gs.zp1, gs.zp2], [ZonePointer::Glyph; 3]);
+                        if matches!(opcode, Opcode::MIAP0 | Opcode::MIAP1) {
+                            assert_eq!((gs.rp0, gs.rp1), (args[0] as usize, args[0] as usize));
+                        }
+                    }
+                }
+            }
+        }
+
         pub fn new() -> Self {
             Self {
                 cvt_storage: vec![0; 32],
