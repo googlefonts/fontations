@@ -71,6 +71,18 @@ impl<'a> BlendState<'a> {
         Ok(self.region_indices.len())
     }
 
+    /// Each region is visited once. Uncached scalars also scan the axes.
+    pub(crate) fn scalar_cost(&self) -> Result<u32, Error> {
+        let count = self.region_indices.len();
+        let uncached = count.saturating_sub(MAX_PRECOMPUTED_SCALARS);
+        if uncached == 0 {
+            return Ok(count as u32);
+        }
+        let axes = self.store.variation_region_list()?.axis_count();
+        // Both the region count and axis count are u16 fields.
+        Ok(count as u32 + uncached as u32 * u32::from(axes))
+    }
+
     /// Returns an iterator yielding scalars for each variation region of
     /// the currently active variation store index.
     pub fn scalars(&self) -> Result<impl Iterator<Item = Result<Fixed, Error>> + '_, Error> {
