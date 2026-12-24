@@ -18,6 +18,7 @@ use super::{CompositeGlyph, Glyf, Glyph, SimpleGlyph};
 ///
 /// ```
 /// use write_fonts::tables::glyf::{Glyph, GlyfLocaBuilder};
+/// use write_fonts::tables::head::Head;
 /// # fn get_glyphs() -> Vec<(String, Glyph)> { Vec::new() }
 ///
 /// let names_and_glyphs: Vec<(String, Glyph)> = get_glyphs();
@@ -30,7 +31,9 @@ use super::{CompositeGlyph, Glyf, Glyph, SimpleGlyph};
 ///     }
 /// }
 ///
-/// let (_glyf, _loca, _loca_format) = builder.build();
+/// let (_glyf, _loca, loca_format) = builder.build();
+/// let mut head = Head::default();
+/// head.set_loca_format(loca_format);
 /// // store the results somewhere
 /// ```
 pub struct GlyfLocaBuilder {
@@ -68,10 +71,10 @@ impl GlyfLocaBuilder {
 
     /// Construct the final glyf and loca tables.
     ///
-    /// This method also returns the loca format; the caller is responsible for
-    /// setting this field in the ['head'] table.
+    /// Use the returned loca format to update the font header with
+    /// [`Head::set_loca_format`].
     ///
-    /// [`head`]: crate::tables::head::Head::index_to_loc_format
+    /// [`Head::set_loca_format`]: crate::tables::head::Head::set_loca_format
     #[must_use]
     pub fn build(self) -> (Glyf, Loca, LocaFormat) {
         let glyph_data = self.glyph_writer.into_data().bytes;
