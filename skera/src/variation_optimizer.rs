@@ -1,8 +1,6 @@
 //! Optimize residual item stores using HarfBuzz's original encoding groups.
 use crate::{FastHashMap, SubsetError};
 use read_fonts::types::Tag;
-#[cfg(test)]
-use read_fonts::{tables::variations::ItemVariationStore as ReadStore, FontData, FontRead};
 use std::{cmp::Reverse, collections::BinaryHeap, sync::Arc};
 use write_fonts::tables::variations::{ItemVariationData, ItemVariationStore};
 
@@ -344,7 +342,11 @@ pub(super) fn optimize(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use read_fonts::{tables::variations::DeltaSetIndex, types::F2Dot14};
+    use read_fonts::{
+        tables::variations::{DeltaSetIndex, ItemVariationStore as ReadStore},
+        types::F2Dot14,
+        FontData, FontRead,
+    };
     use write_fonts::tables::variations::{
         RegionAxisCoordinates, VariationRegion, VariationRegionList,
     };
