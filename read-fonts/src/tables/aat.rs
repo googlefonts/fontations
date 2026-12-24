@@ -4,6 +4,9 @@
 
 include!("../../generated/generated_aat.rs");
 
+use crate::bsearch::bsearch_by;
+use core::cmp::Ordering;
+
 /// Predefined classes.
 ///
 /// See <https://developer.apple.com/fonts/TrueType-Reference-Manual/RM06/Chap6Tables.html>
@@ -52,20 +55,44 @@ impl<T: LookupValue> FixedSize for LookupSegment2<T> {
     const RAW_BYTE_LEN: usize = std::mem::size_of::<Self>();
 }
 
+/// The glyph index that marks the optional last unit of a binary search table,
+/// which isn't data.
+const TERMINATOR: u16 = 0xFFFF;
+
+/// Finds the segment that contains `index`, given the first and last glyph
+/// of each.
+///
+/// If segments overlap, this finds the same one as HarfBuzz. That requires
+/// leaving out a terminator, which would otherwise shift the search.
+#[inline]
+fn find_segment<T>(segments: &[T], index: u16, bounds: impl Fn(&T) -> (u16, u16)) -> Option<&T> {
+    let len = match segments.last() {
+        Some(last) if bounds(last) == (TERMINATOR, TERMINATOR) => segments.len() - 1,
+        _ => segments.len(),
+    };
+    bsearch_by(len, |i| {
+        let (first, last) = bounds(&segments[i]);
+        if first > index {
+            Ordering::Greater
+        } else if last < index {
+            Ordering::Less
+        } else {
+            Ordering::Equal
+        }
+    })
+    .map(|i| &segments[i])
+}
+
 impl Lookup2<'_> {
     #[inline]
     pub fn value<T: LookupValue>(&self, index: u16) -> Result<T, ReadError> {
         let segments = self.segments::<T>()?;
-        let ix = match segments.binary_search_by(|segment| segment.first_glyph.get().cmp(&index)) {
-            Ok(ix) => ix,
-            Err(ix) => ix.saturating_sub(1),
-        };
-        let segment = segments.get(ix).ok_or(ReadError::OutOfBounds)?;
-        if (segment.first_glyph.get()..=segment.last_glyph.get()).contains(&index) {
-            let value = segment.value;
-            return Ok(value.get());
-        }
-        Err(ReadError::OutOfBounds)
+        let segment = find_segment(segments, index, |segment| {
+            (segment.first_glyph.get(), segment.last_glyph.get())
+        })
+        .ok_or(ReadError::OutOfBounds)?;
+        let value = segment.value;
+        Ok(value.get())
     }
 
     pub fn segments<T: LookupValue>(&self) -> Result<&[LookupSegment2<T>], ReadError> {
@@ -79,21 +106,17 @@ impl Lookup4<'_> {
     #[inline]
     pub fn value<T: LookupValue>(&self, index: u16) -> Result<T, ReadError> {
         let segments = self.segments();
-        let ix = match segments.binary_search_by(|segment| segment.first_glyph.get().cmp(&index)) {
-            Ok(ix) => ix,
-            Err(ix) => ix.saturating_sub(1),
-        };
-        let segment = segments.get(ix).ok_or(ReadError::OutOfBounds)?;
-        if (segment.first_glyph.get()..=segment.last_glyph.get()).contains(&index) {
-            let base_offset = segment.value_offset() as usize;
-            let offset = base_offset
-                + index
-                    .checked_sub(segment.first_glyph())
-                    .ok_or(ReadError::OutOfBounds)? as usize
-                    * T::RAW_BYTE_LEN;
-            return self.offset_data().read_at(offset);
-        }
-        Err(ReadError::OutOfBounds)
+        let segment = find_segment(segments, index, |segment| {
+            (segment.first_glyph.get(), segment.last_glyph.get())
+        })
+        .ok_or(ReadError::OutOfBounds)?;
+        let base_offset = segment.value_offset() as usize;
+        let offset = base_offset
+            + index
+                .checked_sub(segment.first_glyph())
+                .ok_or(ReadError::OutOfBounds)? as usize
+                * T::RAW_BYTE_LEN;
+        self.offset_data().read_at(offset)
     }
     pub fn segment_values<T: LookupValue>(
         &self,
@@ -136,12 +159,14 @@ impl Lookup6<'_> {
     #[inline]
     pub fn value<T: LookupValue>(&self, index: u16) -> Result<T, ReadError> {
         let entries = self.entries::<T>()?;
-        if let Ok(ix) = entries.binary_search_by_key(&index, |entry| entry.glyph.get()) {
-            let entry = &entries[ix];
-            let value = entry.value;
-            return Ok(value.get());
-        }
-        Err(ReadError::OutOfBounds)
+        let len = match entries.last() {
+            Some(last) if last.glyph.get() == TERMINATOR => entries.len() - 1,
+            _ => entries.len(),
+        };
+        let ix = bsearch_by(len, |i| entries[i].glyph.get().cmp(&index))
+            .ok_or(ReadError::OutOfBounds)?;
+        let value = entries[ix].value;
+        Ok(value.get())
     }
 
     pub fn entries<T: LookupValue>(&self) -> Result<&[LookupSingle<T>], ReadError> {
@@ -807,6 +832,65 @@ mod tests {
         for fail in [0, 10, 49, 52, 203, 0xFFFF] {
             assert!(lookup.value(fail).is_err());
         }
+    }
+
+    /// Builds a lookup of the given format from units of `u16`s, followed by
+    /// a terminator if asked for.
+    fn bsearch_lookup(format: u16, units: &[Vec<u16>], terminated: bool) -> Vec<u8> {
+        let unit_len = units[0].len();
+        let n_units = units.len() + usize::from(terminated);
+        let mut buf =
+            BeBuffer::new()
+                .push(format)
+                .extend([unit_len as u16 * 2, n_units as u16, 0, 0, 0]);
+        for unit in units {
+            buf = buf.extend(unit.iter().copied());
+        }
+        if terminated {
+            buf = buf.extend(vec![0xFFFFu16; unit_len]);
+        }
+        buf.to_vec()
+    }
+
+    /// HarfBuzz finds the middle unit, rounding down, of those that all
+    /// contain a glyph, not counting a terminator.
+    #[test]
+    fn repeated_glyph_matches_harfbuzz() {
+        for terminated in [false, true] {
+            for n in 1u16..=8 {
+                let expected = (n - 1) / 2;
+                let check = |format, unit: &dyn Fn(u16) -> Vec<u16>| {
+                    let units: Vec<_> = (0..n).map(unit).collect();
+                    let mut data = bsearch_lookup(format, &units, terminated);
+                    // The values of format 4, which others ignore.
+                    data.resize(100, 0);
+                    for i in 0..n {
+                        data.extend(i.to_be_bytes());
+                    }
+                    let lookup = Lookup::read(FontData::new(&data)).unwrap();
+                    assert_eq!(
+                        lookup.value::<u16>(5).unwrap(),
+                        expected,
+                        "format {format}, {n} units, terminated: {terminated}"
+                    );
+                    assert!(lookup.value::<u16>(4).is_err());
+                    assert!(lookup.value::<u16>(6).is_err());
+                    assert!(lookup.value::<u16>(0xFFFF).is_err());
+                };
+                check(2, &|i| vec![5, 5, i]);
+                check(4, &|i| vec![5, 5, 100 + 2 * i]);
+                check(6, &|i| vec![5, i]);
+            }
+        }
+    }
+
+    /// A wide segment is found even if a later one starts closer to the glyph.
+    #[test]
+    fn overlapping_segments_match_harfbuzz() {
+        let data = bsearch_lookup(2, &[vec![9, 1, 10], vec![4, 3, 20]], false);
+        let lookup = Lookup::read(FontData::new(&data)).unwrap();
+        assert_eq!(lookup.value::<u16>(3).unwrap(), 10);
+        assert_eq!(lookup.value::<u16>(7).unwrap(), 10);
     }
 
     #[test]
