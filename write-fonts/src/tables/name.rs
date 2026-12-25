@@ -64,14 +64,17 @@ impl NameRecord {
 
     fn compile_name_string(&self) -> NameStringAndLenWriter<'_> {
         NameStringAndLenWriter(NameStringWriter {
-            encoding: Encoding::new(self.platform_id, self.encoding_id),
+            encoding: self.encoding(),
             string: self.string(),
         })
     }
 
+    fn encoding(&self) -> Encoding {
+        Encoding::for_record(self.platform_id, self.encoding_id, self.language_id)
+    }
+
     fn validate_string_data(&self, ctx: &mut ValidationCtx) {
-        let encoding = Encoding::new(self.platform_id, self.encoding_id);
-        match encoding {
+        match self.encoding() {
             Encoding::Unknown => ctx.report(format!(
                 "Unhandled platform/encoding id pair: ({}, {})",
                 self.platform_id, self.encoding_id
@@ -82,6 +85,17 @@ impl NameRecord {
                     if MacRomanMapping.encode(c).is_none() {
                         ctx.report(format!(
                             "char {c} {} not representable in MacRoman encoding",
+                            c.escape_unicode()
+                        ))
+                    }
+                }
+            }
+            Encoding::Ascii => {
+                for c in self.string().chars() {
+                    if !c.is_ascii() {
+                        ctx.report(format!(
+                            "char {c} {} not representable in ASCII, which is \
+                             used for this language's Mac encoding",
                             c.escape_unicode()
                         ))
                     }
@@ -117,7 +131,7 @@ impl NameStringWriter<'_> {
         match self.encoding {
             Encoding::Utf16Be => self.string.chars().map(|c| c.len_utf16() as u16 * 2).sum(),
             // this will be correct assuming we pass validation
-            Encoding::MacRoman => self.string.chars().count().try_into().unwrap(),
+            Encoding::MacRoman | Encoding::Ascii => self.string.chars().count().try_into().unwrap(),
             Encoding::Unknown => 0,
         }
     }
@@ -144,6 +158,13 @@ impl FontWrite for NameStringWriter<'_> {
                     MacRomanMapping
                         .encode(c)
                         .expect("invalid char for MacRoman")
+                        .write_into(writer);
+                }
+                Encoding::Ascii => {
+                    u8::try_from(c)
+                        .ok()
+                        .filter(u8::is_ascii)
+                        .expect("invalid char for ASCII")
                         .write_into(writer);
                 }
                 Encoding::Unknown => panic!("unknown encoding"),
@@ -238,6 +259,27 @@ mod tests {
 
         let data = load.name_record()[0].string(load.string_data()).unwrap();
         assert_eq!(data.chars().collect::<String>(), "cé");
+    }
+
+    #[test]
+    fn mac_roman_variants_are_ascii() {
+        // English decodes Mac OS Roman; Turkish, a variant, only ASCII.
+        let mut table = Name::default();
+        for language in [0, 17] {
+            let name = NameRecord::new(1, 0, language, NameId::new(9), String::from("A").into());
+            table.name_record.push(name);
+        }
+        let bytes = crate::dump_table(&table).unwrap();
+        let load = read_fonts::tables::name::Name::read(FontData::new(&bytes)).unwrap();
+        for record in load.name_record() {
+            let data = record.string(load.string_data()).unwrap();
+            assert_eq!(data.chars().collect::<String>(), "A");
+        }
+
+        let name = NameRecord::new(1, 0, 17, NameId::new(9), String::from("\u{011E}").into());
+        assert!(name.validate().is_err());
+        let name = NameRecord::new(1, 0, 0, NameId::new(9), String::from("\u{00C7}").into());
+        assert!(name.validate().is_ok());
     }
 
     #[test]
