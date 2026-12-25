@@ -74,6 +74,7 @@ extern crate core as std;
 extern crate alloc;
 
 pub mod array;
+mod bsearch;
 pub(crate) use array::impl_font_read_at;
 #[cfg(any(test, feature = "codegen_test"))]
 pub mod codegen_test;
