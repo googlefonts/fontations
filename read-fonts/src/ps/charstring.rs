@@ -352,6 +352,8 @@ struct Evaluator<'a> {
     stem_count: usize,
     x: Fixed,
     y: Fixed,
+    /// Origin of the current seac component, or zero outside of seac
+    origin: [Fixed; 2],
     /// X side-bearing
     sbx: Fixed,
     /// X width
@@ -388,6 +390,7 @@ impl<'a> Evaluator<'a> {
             stack: Stack::new(),
             x: Fixed::ZERO,
             y: Fixed::ZERO,
+            origin: [Fixed::ZERO; 2],
             sbx: Fixed::ZERO,
             wx: Fixed::ZERO,
             stack_ix: 0,
@@ -1041,8 +1044,10 @@ impl<'a> Evaluator<'a> {
             SetCurrentPoint => {
                 if self.is_type1 {
                     let [x, y] = self.stack.fixed_array(0)?;
-                    self.x = x;
-                    self.y = y;
+                    // The operands are absolute in the charstring's own
+                    // coordinates, so add the offset applied by seac
+                    self.x = self.origin[0] + x;
+                    self.y = self.origin[1] + y;
                     self.reset_stack();
                 }
             }
@@ -1138,12 +1143,14 @@ impl<'a> Evaluator<'a> {
             self.stem_count = 0;
             self.x = component.x;
             self.y = component.y;
+            self.origin = [component.x, component.y];
             self.evaluate_impl(component.charstring, nesting_depth + 1)?;
             if component.maybe_use_metrics && !seen_width {
                 sbx = self.sbx;
                 wx = self.wx;
             }
         }
+        self.origin = [Fixed::ZERO; 2];
         self.seen_width_command = seen_width;
         self.have_read_width = read_width;
         self.sbx = sbx;
@@ -2493,6 +2500,77 @@ mod tests {
         assert_eq!(eval.x, Fixed::from_i32(100));
         assert_eq!(eval.y, Fixed::from_i32(200));
         assert_eq!(commands.0, expected);
+    }
+
+    /// The operands of setcurrentpoint are relative to the origin of the
+    /// current seac component.
+    /// <https://github.com/googlefonts/fontations/issues/2491>
+    #[test]
+    fn flex_in_seac_accent_keeps_offset() {
+        // 0 500 hsbw 100 0 rlineto 0 100 rlineto -100 0 rlineto closepath endchar
+        const N: &[u8] = &[
+            139, 248, 136, 13, 239, 139, 5, 139, 239, 5, 39, 139, 5, 9, 14,
+        ];
+        // 20 500 hsbw 0 100 rmoveto
+        // 0 1 callothersubr
+        // 10 0 rmoveto 0 2 callothersubr 10 10 rmoveto 0 2 callothersubr
+        // 10 0 rmoveto 0 2 callothersubr 10 -10 rmoveto 0 2 callothersubr
+        // 10 -10 rmoveto 0 2 callothersubr 10 0 rmoveto 0 2 callothersubr
+        // 10 10 rmoveto 0 2 callothersubr
+        // 50 90 100 3 0 callothersubr pop pop setcurrentpoint
+        // 0 50 rlineto closepath endchar
+        const TILDE: &[u8] = &[
+            159, 248, 136, 13, 139, 239, 21, 139, 140, 12, 16, 149, 139, 21, 139, 141, 12, 16, 149,
+            149, 21, 139, 141, 12, 16, 149, 139, 21, 139, 141, 12, 16, 149, 129, 21, 139, 141, 12,
+            16, 149, 129, 21, 139, 141, 12, 16, 149, 139, 21, 139, 141, 12, 16, 149, 149, 21, 139,
+            141, 12, 16, 189, 229, 239, 142, 139, 12, 16, 12, 17, 12, 17, 12, 33, 139, 189, 5, 9,
+            14,
+        ];
+
+        struct SeacContext;
+
+        impl CharstringContext for SeacContext {
+            fn kind(&self) -> CharstringKind {
+                CharstringKind::Type1
+            }
+
+            fn seac_components(&self, base: i32, accent: i32) -> Result<[&[u8]; 2], Error> {
+                assert_eq!([base, accent], [110, 196]);
+                Ok([N, TILDE])
+            }
+
+            fn global_subr(&self, _index: i32) -> Result<&[u8], Error> {
+                Err(Error::MissingResource)
+            }
+
+            fn subr(&self, _index: i32) -> Result<&[u8], Error> {
+                Err(Error::MissingResource)
+            }
+        }
+
+        let draw = |charstring: &[u8]| {
+            let mut commands = CaptureCommandSink::default();
+            evaluate(&SeacContext, None, charstring, &mut commands).unwrap();
+            commands.0
+        };
+        let tilde_at = |dx: i32, dy: i32| {
+            let x = |x| Fixed::from_i32(x + dx);
+            let y = |y| Fixed::from_i32(y + dy);
+            [
+                Command::MoveTo(x(20), y(100)),
+                Command::CurveTo(x(40), y(110), x(50), y(110), x(60), y(100)),
+                Command::CurveTo(x(70), y(90), x(80), y(90), x(90), y(100)),
+                Command::LineTo(x(90), y(150)),
+                Command::LineTo(x(20), y(100)),
+            ]
+        };
+        assert_eq!(draw(TILDE), tilde_at(0, 0));
+        // 0 600 hsbw 20 200 0 110 196 seac
+        let seac = draw(&[139, 248, 236, 13, 159, 247, 92, 139, 247, 2, 247, 88, 12, 6]);
+        assert_eq!(seac[seac.len() - 5..], tilde_at(180, 0));
+        // 0 600 hsbw 20 200 30 110 196 seac
+        let seac = draw(&[139, 248, 236, 13, 159, 247, 92, 169, 247, 2, 247, 88, 12, 6]);
+        assert_eq!(seac[seac.len() - 5..], tilde_at(180, 30));
     }
 
     struct NullContext(CharstringKind);
