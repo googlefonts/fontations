@@ -434,24 +434,39 @@ impl<'a> Cmap4<'a> {
 
 /// Iterator over all (codepoint, glyph identifier) pairs in
 /// the subtable.
+///
+/// A final segment starting at 0xFFFF is the sentinel that ends the
+/// subtable, and is skipped.
 #[derive(Clone)]
 pub struct Cmap4Iter<'a> {
     subtable: Cmap4<'a>,
     cur_range: Range<u32>,
     cur_start_code: u16,
     cur_range_ix: usize,
+    seg_count: usize,
     limits: Option<CmapIterLimits>,
 }
 
 impl<'a> Cmap4Iter<'a> {
     fn new(subtable: Cmap4<'a>, limits: Option<CmapIterLimits>) -> Self {
-        let cur_range = subtable.code_range(0).unwrap_or_default();
+        let mut seg_count = subtable.start_code().len();
+        if seg_count > 0
+            && subtable.code_range(seg_count - 1).map(|range| range.start) == Some(0xFFFF)
+        {
+            seg_count -= 1;
+        }
+        let cur_range = if seg_count > 0 {
+            subtable.code_range(0).unwrap_or_default()
+        } else {
+            Range::default()
+        };
         let cur_start_code = cur_range.start as u16;
         Self {
             subtable,
             cur_range,
             cur_start_code,
             cur_range_ix: 0,
+            seg_count,
             limits,
         }
     }
@@ -476,6 +491,9 @@ impl Iterator for Cmap4Iter<'_> {
                 return Some((codepoint, glyph_id));
             } else {
                 self.cur_range_ix += 1;
+                if self.cur_range_ix >= self.seg_count {
+                    return None;
+                }
                 let next_range = self.subtable.code_range(self.cur_range_ix)?;
                 // Groups should be in order and non-overlapping so make sure
                 // that the start code of next group is at least current_end + 1.
@@ -1735,7 +1753,7 @@ mod tests {
             assert_eq!(cmap4.map_codepoint(codepoint), Some(glyph_id));
             count += 1;
         }
-        assert_eq!(count, 4);
+        assert_eq!(count, 3);
         let font = FontRef::new(font_test_data::SIMPLE_GLYF).unwrap();
         let cmap4 = find_cmap4(&font.cmap().unwrap()).unwrap();
         let mut count = 0;
@@ -1743,18 +1761,46 @@ mod tests {
             assert_eq!(cmap4.map_codepoint(codepoint), Some(glyph_id));
             count += 1;
         }
-        assert_eq!(count, 3);
+        assert_eq!(count, 2);
     }
 
     #[test]
-    fn cmap4_iter_explicit_notdef() {
+    fn cmap4_iter_skips_sentinel_mapping_a_glyph() {
+        // 65..=66 to glyphs 1 and 2, and a final 0xFFFF segment whose delta
+        // maps it to glyph 0xFFFE, as AOTS cmap4_font3.otf has.
+        let segments: [(u16, u16, i16); 2] = [(65, 66, -64), (0xFFFF, 0xFFFF, -1)];
+        let seg_count = segments.len() as u16;
+        let mut data = alloc::vec![0, 4];
+        data.extend_from_slice(&(16 + 8 * seg_count).to_be_bytes());
+        data.extend_from_slice(&0u16.to_be_bytes());
+        data.extend_from_slice(&(2 * seg_count).to_be_bytes());
+        data.extend_from_slice(&[0, 2, 0, 0, 0, 2]);
+        for (_, end, _) in segments {
+            data.extend_from_slice(&end.to_be_bytes());
+        }
+        data.extend_from_slice(&0u16.to_be_bytes());
+        for (start, _, _) in segments {
+            data.extend_from_slice(&start.to_be_bytes());
+        }
+        for (_, _, delta) in segments {
+            data.extend_from_slice(&delta.to_be_bytes());
+        }
+        for _ in segments {
+            data.extend_from_slice(&0u16.to_be_bytes());
+        }
+        let cmap4 = Cmap4::read(FontData::new(&data)).unwrap();
+        assert_eq!(
+            cmap4.iter().collect::<Vec<_>>(),
+            [(65, GlyphId::new(1)), (66, GlyphId::new(2))]
+        );
+        assert_eq!(cmap4.map_codepoint(0xFFFF_u32), Some(GlyphId::new(0xFFFE)));
+    }
+
+    #[test]
+    fn cmap4_iter_skips_sentinel() {
         let font = FontRef::new(font_test_data::VAZIRMATN_VAR).unwrap();
         let cmap4 = find_cmap4(&font.cmap().unwrap()).unwrap();
-        let mut notdef_count = 0;
-        for (_, glyph_id) in cmap4.iter() {
-            notdef_count += (glyph_id == GlyphId::NOTDEF) as i32;
-        }
-        assert!(notdef_count > 0);
+        assert!(cmap4.iter().all(|(codepoint, _)| codepoint != 0xFFFF));
         assert_eq!(cmap4.map_codepoint(0xFFFF_u32), Some(GlyphId::NOTDEF));
     }
 
@@ -1793,7 +1839,7 @@ mod tests {
             .iter()
             .map(|(ch, gid)| (ch, gid.to_u32()))
             .collect::<Vec<_>>();
-        assert_eq!(mappings, &[(259, 236), (262, 326), (65535, 0)]);
+        assert_eq!(mappings, &[(259, 236), (262, 326)]);
     }
 
     // When two segments overlap, the iterator clamps the *iteration* range of
@@ -1858,7 +1904,6 @@ mod tests {
                 (23, 110),
                 (24, 111),
                 (25, 112),
-                (65535, 0),
             ]
         );
     }

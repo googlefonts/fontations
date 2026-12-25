@@ -985,14 +985,13 @@ mod tests {
         let bytes = dump_table(table).unwrap();
         let readcmap = read_fonts::tables::cmap::Cmap4::read(bytes.as_slice().into()).unwrap();
 
-        let mut mapping = readcmap
+        // cmap4 always ends with a 65535 => notdef entry, which iteration
+        // skips. Sanity check it.
+        assert_eq!(readcmap.map_codepoint(0xFFFF_u32), Some(GlyphId::NOTDEF));
+        readcmap
             .iter()
             .map(|(c, gid)| (char::from_u32(c).unwrap(), gid))
-            .collect::<Vec<_>>();
-        // cmap4 always ends with a 65535 => notdef entry. Sanity check
-        // this and then pop it to avoid messing with tests
-        assert_eq!(mapping.pop(), Some(('\u{FFFF}', GlyphId::NOTDEF)));
-        mapping
+            .collect::<Vec<_>>()
     }
 
     #[test]
@@ -1389,13 +1388,14 @@ mod tests {
             .iter()
             .map(|rec| {
                 let subtable = rec.subtable(font_data).unwrap();
-                let mut mappings = subtable
+                let mappings = subtable
                     .iter()
                     .map(|(c, gid)| (char::from_u32(c).unwrap(), gid))
                     .collect::<Vec<_>>();
                 if subtable.format() == 4 {
-                    // cmap4 always ends with a 65535 => notdef entry
-                    assert_eq!(mappings.pop(), Some(('\u{FFFF}', GlyphId::NOTDEF)));
+                    // cmap4 always ends with a 65535 => notdef entry, which
+                    // iteration skips
+                    assert_eq!(subtable.map_codepoint(0xFFFF_u32), Some(GlyphId::NOTDEF));
                 }
                 let key = (rec.platform_id(), rec.encoding_id(), subtable.format());
                 (key, mappings)
