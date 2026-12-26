@@ -4,7 +4,12 @@ use crate::model::Error;
 use crate::{
     model::glyph::outline::PathSink,
     ps::{
-        cff::{blend::BlendState, charset::Charset, index::Index, stack::Stack},
+        cff::{
+            blend::{BlendState, Blender},
+            charset::Charset,
+            index::Index,
+            stack::Stack,
+        },
         num,
         string::Sid,
         transform::{FontMatrix, Transform},
@@ -336,7 +341,7 @@ enum SeacMode {
 struct Evaluator<'a> {
     context: &'a dyn CharstringContext,
     is_type1: bool,
-    blend_state: Option<BlendState<'a>>,
+    blender: Blender<'a>,
     sink: &'a mut dyn CommandSink,
     is_open: bool,
     /// When the flex state is active, moveto commands simply
@@ -377,7 +382,7 @@ impl<'a> Evaluator<'a> {
         Self {
             context,
             is_type1,
-            blend_state,
+            blender: Blender::new(blend_state),
             sink,
             is_open: false,
             is_flexing: false,
@@ -421,7 +426,23 @@ impl<'a> Evaluator<'a> {
         }
         let mut cursor = crate::FontData::new(charstring_data).cursor();
         let mut seen_endchar = false;
-        while cursor.remaining_bytes() != 0 {
+        loop {
+            // Most of a charstring is integer operands, so push those that
+            // come next in one go. Each counts as an operation.
+            let stack_len = self.stack.len();
+            let int_bytes = cursor
+                .remaining()
+                .map_or(0, |rest| self.stack.push_ints(rest.as_bytes()));
+            cursor.advance_by(int_bytes);
+            self.ops_done += (self.stack.len() - stack_len) as u32;
+            if cursor.remaining_bytes() == 0 {
+                if self.ops_done > MAX_OPERATIONS {
+                    return Err(Error::LimitExceeded);
+                }
+                break;
+            }
+            // Whatever ended the run is read here. Counting it checks the
+            // integers of the run against the limit as well.
             self.ops_done += 1;
             if self.ops_done > MAX_OPERATIONS {
                 return Err(Error::LimitExceeded);
@@ -515,17 +536,18 @@ impl<'a> Evaluator<'a> {
             // <https://learn.microsoft.com/en-us/typography/opentype/spec/cff2charstr#syntax-for-font-variations-support-operators>
             VariationStoreIndex => {
                 if !self.is_type1 {
-                    let blend_state = self.blend_state.as_mut().ok_or(Error::MissingResource)?;
+                    if !self.blender.has_state() {
+                        return Err(Error::MissingResource);
+                    }
                     let store_index = self.stack.pop_i32()? as u16;
-                    blend_state.set_store_index(store_index)?;
+                    self.blender.set_store_index(store_index)?;
                 }
             }
             // Apply blending to the current operand stack
             // <https://learn.microsoft.com/en-us/typography/opentype/spec/cff2charstr#syntax-for-font-variations-support-operators>
             Blend => {
                 if !self.is_type1 {
-                    let blend_state = self.blend_state.as_ref().ok_or(Error::MissingResource)?;
-                    self.stack.apply_blend(blend_state)?;
+                    self.blender.blend(&mut self.stack)?;
                 }
             }
             // Return from the current subroutine
@@ -2356,6 +2378,94 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::LimitExceeded));
+    }
+
+    #[test]
+    fn operation_limit_counts_integers() {
+        // Three integers and a reserved operator, which clears the stack:
+        // four operations
+        let group = [139u8, 247, 0, 28, 0, 1, 0];
+        let mut charstring = group.repeat(MAX_OPERATIONS as usize / 4);
+        let mut commands = CaptureCommandSink::default();
+        // This one should succeed
+        evaluate(
+            &NullContext(CharstringKind::Type2),
+            None,
+            &charstring,
+            &mut commands,
+        )
+        .unwrap();
+        // And one more integer should fail, though no operator follows it
+        charstring.push(139);
+        let err = evaluate(
+            &NullContext(CharstringKind::Type2),
+            None,
+            &charstring,
+            &mut commands,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::LimitExceeded));
+        // The same when the last operation that is allowed is an integer:
+        // three reserved operators stand in for the last group
+        let mut charstring = group.repeat(MAX_OPERATIONS as usize / 4 - 1);
+        charstring.extend_from_slice(&[0, 0, 0, 139]);
+        evaluate(
+            &NullContext(CharstringKind::Type2),
+            None,
+            &charstring,
+            &mut commands,
+        )
+        .unwrap();
+        charstring.push(139);
+        let err = evaluate(
+            &NullContext(CharstringKind::Type2),
+            None,
+            &charstring,
+            &mut commands,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::LimitExceeded));
+    }
+
+    #[test]
+    fn integers_past_stack_limit() {
+        // As many integers as the stack holds, then a reserved operator,
+        // which clears it
+        let mut charstring = vec![139u8; 513];
+        charstring.push(0);
+        let mut commands = CaptureCommandSink::default();
+        evaluate(
+            &NullContext(CharstringKind::Type2),
+            None,
+            &charstring,
+            &mut commands,
+        )
+        .unwrap();
+        // One more integer than that should fail
+        charstring.insert(0, 139);
+        let err = evaluate(
+            &NullContext(CharstringKind::Type2),
+            None,
+            &charstring,
+            &mut commands,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::LimitExceeded));
+    }
+
+    #[test]
+    fn integer_cut_short() {
+        // A two byte and a three byte integer that lack their last byte
+        for charstring in [&[139u8, 247][..], &[139, 28, 1], &[251], &[28]] {
+            let mut commands = CaptureCommandSink::default();
+            assert!(evaluate(
+                &NullContext(CharstringKind::Type2),
+                None,
+                charstring,
+                &mut commands,
+            )
+            .is_err());
+        }
     }
 
     #[test]
