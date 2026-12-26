@@ -11,7 +11,10 @@ use crate::{
         cff::{CffFontRef, Metadata as CffMetadata},
         type1::Type1Font,
     },
-    tables::name::{language_id_to_bcp47, Encoding, Name as SfntName, NameRecord, NameString},
+    tables::{
+        name::{language_id_to_bcp47, Encoding, Name as SfntName, NameRecord, NameString},
+        os2::SelectionFlags,
+    },
     FontData, FontRead, TableProvider,
 };
 use core::cmp::Ordering;
@@ -33,6 +36,8 @@ pub use crate::types::NameId;
 #[derive(Clone, Copy)]
 pub struct Names<'a> {
     source: Source<'a>,
+    /// Whether the `WWS` bit is set in the `OS/2` table.
+    is_wws: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -48,6 +53,9 @@ impl<'a> Names<'a> {
     pub fn from_sfnt(tables: &impl TableProvider<'a>) -> Self {
         Self {
             source: Source::Sfnt(tables.name().ok().map(|name| name.offset_data())),
+            is_wws: tables
+                .os2()
+                .is_ok_and(|os2| os2.fs_selection().contains(SelectionFlags::WWS)),
         }
     }
 
@@ -55,6 +63,7 @@ impl<'a> Names<'a> {
     pub fn from_type1(font: &'a Type1Font) -> Self {
         Self {
             source: Source::Type1(font),
+            is_wws: false,
         }
     }
 
@@ -62,6 +71,7 @@ impl<'a> Names<'a> {
     pub fn from_cff(font: &CffFontRef<'a>) -> Self {
         Self {
             source: Source::StandaloneCff(font.metadata()),
+            is_wws: false,
         }
     }
 
@@ -86,6 +96,43 @@ impl<'a> Names<'a> {
             id,
             start,
         })
+    }
+
+    /// Returns the preferred family name.
+    ///
+    /// This is the first available of the WWS, typographic and legacy family
+    /// names. If the font sets the `WWS` bit in the `OS/2` table, the WWS name
+    /// is only used when the others are missing.
+    pub fn family_name(&self) -> Option<Name<'a>> {
+        self.preferred(
+            NameId::WWS_FAMILY_NAME,
+            NameId::TYPOGRAPHIC_FAMILY_NAME,
+            NameId::FAMILY_NAME,
+        )
+    }
+
+    /// Returns the preferred style name.
+    ///
+    /// This selects between the WWS, typographic and legacy style names in
+    /// the same way as [`family_name`](Self::family_name).
+    pub fn style_name(&self) -> Option<Name<'a>> {
+        self.preferred(
+            NameId::WWS_SUBFAMILY_NAME,
+            NameId::TYPOGRAPHIC_SUBFAMILY_NAME,
+            NameId::SUBFAMILY_NAME,
+        )
+    }
+
+    // See <https://learn.microsoft.com/en-us/typography/opentype/spec/os2#fsselection>
+    fn preferred(&self, wws: NameId, typographic: NameId, legacy: NameId) -> Option<Name<'a>> {
+        let ids = if self.is_wws {
+            [typographic, legacy, wws]
+        } else {
+            [wws, typographic, legacy]
+        };
+        ids.into_iter()
+            .filter_map(|id| self.get(id))
+            .find(|name| name.iter().any(|s| s.name().chars().next().is_some()))
     }
 }
 
@@ -363,6 +410,7 @@ mod tests {
     use super::*;
     use crate::{model::Font, types::Tag, FontData};
     use alloc::vec::Vec;
+    use font_test_data::bebuffer::BeBuffer;
 
     // The iterators borrow the font, not the name or string they came from,
     // so they outlive both.
@@ -543,6 +591,100 @@ mod tests {
             .english_or_first()
             .unwrap();
         assert_eq!(value.language().unwrap(), long_tag);
+    }
+
+    struct WwsProvider<'a> {
+        name: &'a [u8],
+        os2: Option<&'a [u8]>,
+    }
+
+    impl<'a> TableProvider<'a> for WwsProvider<'a> {
+        fn data_for_tag(&self, tag: Tag) -> Option<FontData<'a>> {
+            match &tag.to_be_bytes() {
+                b"name" => Some(FontData::new(self.name)),
+                b"OS/2" => self.os2.map(FontData::new),
+                _ => None,
+            }
+        }
+    }
+
+    const WWS: [(NameId, &str); 2] = [
+        (NameId::WWS_FAMILY_NAME, "WWS Family"),
+        (NameId::WWS_SUBFAMILY_NAME, "WWS Style"),
+    ];
+    const TYPOGRAPHIC: [(NameId, &str); 2] = [
+        (NameId::TYPOGRAPHIC_FAMILY_NAME, "Typographic Family"),
+        (NameId::TYPOGRAPHIC_SUBFAMILY_NAME, "Typographic Style"),
+    ];
+    const LEGACY: [(NameId, &str); 2] = [
+        (NameId::FAMILY_NAME, "Legacy Family"),
+        (NameId::SUBFAMILY_NAME, "Legacy Style"),
+    ];
+
+    /// Checks the preferred names of a font with the given names, where
+    /// `wws_bit` is `None` if it has no `OS/2` table.
+    #[track_caller]
+    fn check_preferred(
+        names: &[&[(NameId, &str)]],
+        wws_bit: Option<bool>,
+        expected: Option<[(NameId, &str); 2]>,
+    ) {
+        let records: Vec<_> = names
+            .concat()
+            .iter()
+            .map(|&(id, text)| (3, 1, 0x0409, id, text))
+            .collect();
+        let name = name_table(&records, &[]);
+        let os2 = wws_bit.map(|wws| {
+            let flags = if wws {
+                SelectionFlags::WWS
+            } else {
+                SelectionFlags::REGULAR
+            };
+            BeBuffer::new()
+                .push(4u16)
+                .extend([0u8; 60])
+                .push(flags)
+                .extend([0u8; 32])
+        });
+        let names = Names::from_sfnt(&WwsProvider {
+            name: &name,
+            os2: os2.as_deref(),
+        });
+        for (i, name) in [names.family_name(), names.style_name()].iter().enumerate() {
+            let actual = name.map(|name| (name.id(), name.english_or_first().unwrap().name()));
+            match (actual, expected) {
+                (Some((id, text)), Some(expected)) => {
+                    assert_eq!(id, expected[i].0);
+                    assert_eq!(text, expected[i].1);
+                }
+                (actual, expected) => assert!(actual.is_none() && expected.is_none()),
+            }
+        }
+    }
+
+    #[test]
+    fn prefers_wws_names() {
+        for wws_bit in [Some(false), None] {
+            check_preferred(&[&LEGACY, &TYPOGRAPHIC, &WWS], wws_bit, Some(WWS));
+            check_preferred(&[&LEGACY, &TYPOGRAPHIC], wws_bit, Some(TYPOGRAPHIC));
+            check_preferred(&[&LEGACY], wws_bit, Some(LEGACY));
+            check_preferred(&[], wws_bit, None);
+        }
+    }
+
+    #[test]
+    fn wws_bit_deprioritizes_wws_names() {
+        let wws_bit = Some(true);
+        check_preferred(&[&LEGACY, &TYPOGRAPHIC, &WWS], wws_bit, Some(TYPOGRAPHIC));
+        check_preferred(&[&LEGACY, &WWS], wws_bit, Some(LEGACY));
+        check_preferred(&[&WWS], wws_bit, Some(WWS));
+    }
+
+    #[test]
+    fn preferred_names_skip_empty_strings() {
+        let empty = WWS.map(|(id, _)| (id, ""));
+        check_preferred(&[&LEGACY, &empty], None, Some(LEGACY));
     }
 
     #[test]
