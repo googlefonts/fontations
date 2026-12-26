@@ -73,6 +73,9 @@ impl<'a> CffGlyph<'a> {
         let mut filter = NopFilterSink::new(&mut sink);
         let transform = self.cff.transform(&self.subfont, options.ppem);
         let mut transformer = TransformSink::new(&mut filter, transform);
+        if self.cff.keeps_fractions(self.coords, options.ppem) {
+            transformer = transformer.with_fractions(self.cff.upem());
+        }
         let width = self.cff.evaluate_charstring(
             &self.subfont,
             self.glyph,

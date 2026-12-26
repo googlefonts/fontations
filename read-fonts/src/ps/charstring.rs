@@ -1594,11 +1594,21 @@ impl Operator {
 // Used for scaling sink below
 const ONE_OVER_64: Fixed = Fixed::from_bits(0x400);
 
+/// The largest size in pixels per em that FreeType's charstring interpreter
+/// accepts.
+///
+/// See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/6f7aa4817bfc145dccb2514314d1d6d539ded019/src/psaux/psft.c#L64>
+const CF2_MAX_SIZE: i32 = 2000;
+
 /// Command sink adapter that applies a matrix and optional scale.
 pub struct TransformSink<'a, S> {
     inner: &'a mut S,
     matrix: Option<FontMatrix>,
     scale: Option<Fixed>,
+    /// The number of times a font unit is halved before points are rounded
+    /// to 26.6, or `None` to truncate them to whole font units. Set by
+    /// [`with_fractions`](Self::with_fractions).
+    unit_shift: Option<u8>,
 }
 
 impl<'a, S> TransformSink<'a, S> {
@@ -1613,10 +1623,96 @@ impl<'a, S> TransformSink<'a, S> {
             inner: sink,
             matrix: (matrix != FontMatrix::IDENTITY).then_some(matrix),
             scale,
+            unit_shift: None,
         }
     }
 
+    /// Keeps the fractions of the coordinates until the scale is applied,
+    /// instead of truncating them to whole font units first.
+    ///
+    /// FreeType does this for a `CFF2` glyph that is drawn unhinted, at a
+    /// size, and at a location other than the default, where `blend` leaves
+    /// fractions that are worth keeping. Every other unhinted glyph is
+    /// truncated to whole font units, so this should be requested for those
+    /// glyphs only.
+    ///
+    /// `upem` is the number of font units per em. A sink without a scale is
+    /// left as it is.
+    ///
+    /// See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/6f7aa4817bfc145dccb2514314d1d6d539ded019/src/psaux/psft.c#L299>
+    pub fn with_fractions(mut self, upem: i32) -> Self {
+        if self.scale.is_none() || self.unit_shift.is_some() {
+            return self;
+        }
+        // FreeType runs the charstring at one pixel per font unit, halved
+        // until the em fits the size limit of its interpreter. The units per
+        // em are 16 bits there, so six halvings are always enough.
+        let mut shift = 0;
+        while shift < 6 && upem > CF2_MAX_SIZE << shift {
+            shift += 1;
+        }
+        // The offset of the matrix is in whole font units. FreeType converts
+        // it to the units of the points.
+        // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/6f7aa4817bfc145dccb2514314d1d6d539ded019/src/cff/cffgload.c#L779>
+        if let Some(matrix) = self.matrix.as_mut() {
+            matrix.dx = Fixed::from_bits(matrix.dx.to_bits().wrapping_mul(64 >> shift));
+            matrix.dy = Fixed::from_bits(matrix.dy.to_bits().wrapping_mul(64 >> shift));
+        }
+        self.unit_shift = Some(shift);
+        self
+    }
+
+    /// Transforms a point whose fraction is kept.
+    ///
+    /// This follows the path FreeType takes for the glyphs described in
+    /// [`with_fractions`](Self::with_fractions).
+    fn transform_with_fractions(
+        &self,
+        x: Fixed,
+        y: Fixed,
+        shift: u32,
+        scale: Fixed,
+    ) -> (Fixed, Fixed) {
+        // 1. Multiply by the scale of the interpreter: one, which leaves the
+        // coordinates as they are, or a negative power of two.
+        // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/6f7aa4817bfc145dccb2514314d1d6d539ded019/src/psaux/psft.c#L308>
+        let (ax, ay) = if shift == 0 {
+            (x, y)
+        } else {
+            let unit_scale = Fixed::from_bits(0x10000 >> shift);
+            (x * unit_scale, y * unit_scale)
+        };
+        // 2. Round to 26.6. FreeType adds the half as a translation and then
+        // truncates the bottom 10 bits as it does for every other glyph.
+        // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/6f7aa4817bfc145dccb2514314d1d6d539ded019/src/psaux/psft.c#L463>
+        let bx = Fixed::from_bits(ax.to_bits().wrapping_add(0x200) >> 10);
+        let by = Fixed::from_bits(ay.to_bits().wrapping_add(0x200) >> 10);
+        // 3. Apply the transform, whose offset `with_fractions` converted.
+        let (cx, cy) = self
+            .matrix
+            .as_ref()
+            .map(|mat| mat.transform(bx, by))
+            .unwrap_or((bx, by));
+        // 4. Undo the halving and multiply by the original scale factor.
+        // The points are 26.6 here, so the result has 12 fractional bits.
+        // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/6f7aa4817bfc145dccb2514314d1d6d539ded019/src/cff/cffgload.c#L804>
+        let dx = Fixed::from_bits(cx.to_bits().wrapping_shl(shift)) * scale;
+        let dy = Fixed::from_bits(cy.to_bits().wrapping_shl(shift)) * scale;
+        // 5. Round to 26.6 and convert to 16.16
+        (
+            Fixed::from_bits((dx.to_bits().wrapping_add(32) >> 6) << 10),
+            Fixed::from_bits((dy.to_bits().wrapping_add(32) >> 6) << 10),
+        )
+    }
+
+    // Always inlined into the path commands, as the compiler chose to before
+    // the path that keeps fractions made this larger. Otherwise every point
+    // costs a call.
+    #[inline(always)]
     fn transform(&self, x: Fixed, y: Fixed) -> (Fixed, Fixed) {
+        if let (Some(shift), Some(scale)) = (self.unit_shift, self.scale) {
+            return self.transform_with_fractions(x, y, shift.into(), scale);
+        }
         // The following dance is necessary to exactly match FreeType's
         // application of scaling factors. This seems to be the result
         // of merging the contributed Adobe code while not breaking the
@@ -2634,6 +2730,167 @@ mod tests {
                 "scaling coord {coord}"
             );
         }
+    }
+
+    // The corners of the rectangle in FreeType's test for keeping the
+    // fractions of unhinted CFF2 blends, as the blends leave them at wght
+    // 300 and at wght 112.5.
+    // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/6f7aa4817bfc145dccb2514314d1d6d539ded019/tests/issue-1488/make-fonts.py#L48>
+    const BLENDED_QUARTERS: [(f64, f64); 4] = [
+        (117.25, 98.25),
+        (117.25, 780.75),
+        (219.25, 780.75),
+        (219.25, 98.25),
+    ];
+    const BLENDED_SIXTY_FOURTHS: [(f64, f64); 4] = [
+        (110.453125, 99.890625),
+        (110.453125, 798.796875),
+        (191.828125, 798.796875),
+        (191.828125, 99.890625),
+    ];
+
+    /// Scales points of a font with `upem` units per em to `ppem` and
+    /// returns them in 26.6, as FreeType has them.
+    fn scale_points(
+        matrix: FontMatrix,
+        upem: i32,
+        ppem: f32,
+        fractions: bool,
+        points: [(f64, f64); 4],
+    ) -> [(i32, i32); 4] {
+        let nothing = &mut ();
+        let scale = Transform::compute_scale(ppem, upem);
+        let mut sink = TransformSink::from_matrix_scale(nothing, matrix, Some(scale));
+        if fractions {
+            sink = sink.with_fractions(upem);
+        }
+        points.map(|(x, y)| {
+            let (x, y) = sink.transform(Fixed::from_f64(x), Fixed::from_f64(y));
+            (x.to_bits() >> 10, y.to_bits() >> 10)
+        })
+    }
+
+    #[test]
+    fn transform_sink_with_fractions() {
+        // Expected values extracted from FreeType. At one pixel per font
+        // unit they are the points its test expects.
+        // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/6f7aa4817bfc145dccb2514314d1d6d539ded019/tests/issue-1488/main.c#L24>
+        let identity = FontMatrix::IDENTITY;
+        assert_eq!(
+            scale_points(identity, 1000, 1000.0, true, BLENDED_QUARTERS),
+            [(7504, 6288), (7504, 49968), (14032, 49968), (14032, 6288)]
+        );
+        assert_eq!(
+            scale_points(identity, 1000, 16.0, true, BLENDED_QUARTERS),
+            [(120, 101), (120, 799), (225, 799), (225, 101)]
+        );
+        assert_eq!(
+            scale_points(identity, 1000, 1000.0, true, BLENDED_SIXTY_FOURTHS),
+            [(7069, 6393), (7069, 51123), (12277, 51123), (12277, 6393)]
+        );
+        assert_eq!(
+            scale_points(identity, 1000, 16.0, true, BLENDED_SIXTY_FOURTHS),
+            [(113, 102), (113, 818), (196, 818), (196, 102)]
+        );
+        // Without, the points are whole font units, as FreeType had them
+        // before that change
+        assert_eq!(
+            scale_points(identity, 1000, 1000.0, false, BLENDED_QUARTERS),
+            [(7488, 6272), (7488, 49920), (14016, 49920), (14016, 6272)]
+        );
+    }
+
+    #[test]
+    fn transform_sink_with_fractions_halves_large_em() {
+        // FreeType halves the scale of its interpreter until an em is at
+        // most 2000 pixels, so a font with 4000 units per em keeps 1/32 of
+        // a font unit. Expected values extracted from FreeType.
+        let identity = FontMatrix::IDENTITY;
+        assert_eq!(
+            scale_points(identity, 4000, 4000.0, true, BLENDED_QUARTERS),
+            [(7504, 6288), (7504, 49968), (14032, 49968), (14032, 6288)]
+        );
+        assert_eq!(
+            scale_points(identity, 4000, 4000.0, true, BLENDED_SIXTY_FOURTHS),
+            [(7070, 6394), (7070, 51124), (12278, 51124), (12278, 6394)]
+        );
+        assert_eq!(
+            scale_points(identity, 4000, 16.0, true, BLENDED_QUARTERS),
+            [(30, 25), (30, 200), (56, 200), (56, 25)]
+        );
+        assert_eq!(
+            scale_points(identity, 4000, 16.0, true, BLENDED_SIXTY_FOURTHS),
+            [(28, 26), (28, 205), (49, 205), (49, 26)]
+        );
+    }
+
+    #[test]
+    fn transform_sink_with_fractions_and_matrix() {
+        // The same rectangle in fonts whose Font DICT has a matrix with an
+        // offset of 12 and -7 font units: [0.001 0 0.000167 0.001 0.012
+        // -0.007] with 1000 units per em and [0.00025 0 0.00004175 0.00025
+        // 0.003 -0.00175] with 4000. Expected values extracted from FreeType.
+        let matrix = |xy| {
+            FontMatrix::from_elements([
+                Fixed::ONE,
+                Fixed::ZERO,
+                Fixed::from_bits(xy),
+                Fixed::ONE,
+                Fixed::from_bits(12),
+                Fixed::from_bits(-7),
+            ])
+        };
+        assert_eq!(
+            scale_points(matrix(10945), 1000, 1000.0, true, BLENDED_QUARTERS),
+            [(9322, 5840), (16617, 49520), (23145, 49520), (15850, 5840)]
+        );
+        assert_eq!(
+            scale_points(matrix(10945), 1000, 16.0, true, BLENDED_SIXTY_FOURTHS),
+            [(142, 95), (262, 811), (345, 811), (226, 95)]
+        );
+        assert_eq!(
+            scale_points(matrix(10944), 4000, 4000.0, true, BLENDED_SIXTY_FOURTHS),
+            [(8906, 5946), (16376, 50676), (21584, 50676), (14114, 5946)]
+        );
+        assert_eq!(
+            scale_points(matrix(10944), 4000, 16.0, true, BLENDED_QUARTERS),
+            [(37, 23), (66, 198), (93, 198), (63, 23)]
+        );
+        // Asking again changes nothing
+        let nothing = &mut ();
+        let scale = Transform::compute_scale(16.0, 4000);
+        let sink = TransformSink::from_matrix_scale(nothing, matrix(10944), Some(scale))
+            .with_fractions(4000)
+            .with_fractions(4000);
+        let (x, y) = BLENDED_QUARTERS[0];
+        let (x, y) = sink.transform(Fixed::from_f64(x), Fixed::from_f64(y));
+        assert_eq!((x.to_bits() >> 10, y.to_bits() >> 10), (37, 23));
+    }
+
+    #[test]
+    fn unscaled_transform_sink_has_no_fractions_to_keep() {
+        let nothing = &mut ();
+        let sink = TransformSink::new(nothing, Transform::default()).with_fractions(1000);
+        for coord in [50.0, 50.1, 50.125, 50.5, 50.9] {
+            assert_eq!(
+                sink.transform(Fixed::from_f64(coord), Fixed::ZERO)
+                    .0
+                    .to_f32(),
+                50.0
+            );
+        }
+        // and the offset of its matrix stays in whole font units
+        let matrix = FontMatrix::from_elements([
+            Fixed::ONE,
+            Fixed::ZERO,
+            Fixed::ZERO,
+            Fixed::ONE,
+            Fixed::from_bits(12),
+            Fixed::from_bits(-7),
+        ]);
+        let sink = TransformSink::from_matrix_scale(nothing, matrix, None).with_fractions(1000);
+        let (x, y) = sink.transform(Fixed::from_f64(50.5), Fixed::ZERO);
+        assert_eq!((x.to_f32(), y.to_f32()), (62.0, -7.0));
     }
 
     #[test]
