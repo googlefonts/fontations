@@ -61,6 +61,19 @@ impl<'a, T: ComputeSize> ComputedArray<'a, T> {
     }
 }
 
+impl<'a, T: ReadArgs> ComputedArray<'a, T> {
+    /// Returns the bytes of the item at `idx`, without reading it.
+    #[inline]
+    pub(crate) fn item_bytes(&self, idx: usize) -> Option<&'a [u8]> {
+        if idx >= self.len {
+            return None;
+        }
+        let start = idx.checked_mul(self.item_len)?.checked_add(self.start)?;
+        let end = start.checked_add(self.item_len)?;
+        self.data.as_bytes().get(start..end)
+    }
+}
+
 impl<T: ReadArgs> ReadArgs for ComputedArray<'_, T> {
     type Args = T::Args;
 }
@@ -318,6 +331,34 @@ mod tests {
                 "start {start} item_len {item_len} len {len} -> {bounded}"
             );
         }
+    }
+
+    #[test]
+    fn computed_array_item_bytes() {
+        use crate::tables::variations::Tuple;
+
+        // Three tuples of two coordinates each, after two other bytes
+        let buf = BeBuffer::new()
+            .push(0xFFFFu16)
+            .extend([1i16, 2, 3, 4, 5, 6]);
+        let data = FontData::new(buf.data());
+        let array = ComputedArray::<Tuple>::new(data, 2..14, 2).unwrap();
+        assert_eq!(array.len(), 3);
+        for (i, bytes) in [[0, 1, 0, 2], [0, 3, 0, 4], [0, 5, 0, 6]]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(array.item_bytes(i), Some(bytes.as_slice()));
+            let item = array.get(i).unwrap();
+            let item_bytes = item.values.iter().flat_map(|value| value.be_bytes());
+            assert!(item_bytes.eq(bytes));
+        }
+        assert_eq!(array.item_bytes(3), None);
+        assert_eq!(array.item_bytes(usize::MAX), None);
+        // Items of no length are not there
+        let array = ComputedArray::<Tuple>::new(data, 2..14, 0).unwrap();
+        assert_eq!(array.len(), 0);
+        assert_eq!(array.item_bytes(0), None);
     }
 
     impl VarSize for VarLenItem<'_> {

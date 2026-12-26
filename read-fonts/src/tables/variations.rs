@@ -90,6 +90,24 @@ impl TupleIndex {
     pub fn tuple_records_index(self) -> Option<u16> {
         (!self.embedded_peak_tuple()).then_some(self.0 & Self::TUPLE_INDEX_MASK)
     }
+
+    /// The length in bytes of a tuple variation header with this index
+    #[inline(always)]
+    fn header_len(self, axis_count: u16) -> usize {
+        const FIXED_LEN: usize = u16::RAW_BYTE_LEN + TupleIndex::RAW_BYTE_LEN;
+        let tuple_byte_len = F2Dot14::RAW_BYTE_LEN * axis_count as usize;
+        FIXED_LEN
+            + if self.embedded_peak_tuple() {
+                tuple_byte_len
+            } else {
+                Default::default()
+            }
+            + if self.intermediate_region() {
+                tuple_byte_len * 2
+            } else {
+                Default::default()
+            }
+    }
 }
 
 impl types::Scalar for TupleIndex {
@@ -212,20 +230,7 @@ impl<'a> TupleVariationHeader<'a> {
     /// Compute the actual length of this table in bytes
     #[inline(always)]
     fn byte_len(&self, axis_count: u16) -> usize {
-        const FIXED_LEN: usize = u16::RAW_BYTE_LEN + TupleIndex::RAW_BYTE_LEN;
-        let tuple_byte_len = F2Dot14::RAW_BYTE_LEN * axis_count as usize;
-        let index = self.tuple_index();
-        FIXED_LEN
-            + if index.embedded_peak_tuple() {
-                tuple_byte_len
-            } else {
-                Default::default()
-            }
-            + if index.intermediate_region() {
-                tuple_byte_len * 2
-            } else {
-                Default::default()
-            }
+        self.tuple_index().header_len(axis_count)
     }
 }
 
@@ -764,6 +769,30 @@ impl<'a> TupleVariationHeaderIter<'a> {
             axis_count,
         }
     }
+
+    /// Steps over the next header without making a table for it.
+    ///
+    /// Returns the data that starts at the header, the header's tuple index
+    /// and the size of its serialized data. Those two fields are all that
+    /// most headers hold, so a caller that skips a tuple reads nothing else.
+    ///
+    /// Ends where [`next`](Iterator::next) ends or yields an error.
+    #[inline(always)]
+    fn next_raw(&mut self) -> Option<(FontData<'a>, TupleIndex, u16)> {
+        if self.current == self.n_headers {
+            return None;
+        }
+        self.current += 1;
+        let &[size_hi, size_lo, index_hi, index_lo] = self.data.as_bytes().first_chunk()?;
+        let tuple_index = TupleIndex::from_bits(u16::from_be_bytes([index_hi, index_lo]));
+        let header_data = self.data;
+        self.data = header_data.split_off(tuple_index.header_len(self.axis_count))?;
+        Some((
+            header_data,
+            tuple_index,
+            u16::from_be_bytes([size_hi, size_lo]),
+        ))
+    }
 }
 
 impl<'a> Iterator for TupleVariationHeaderIter<'a> {
@@ -936,32 +965,56 @@ where
 
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
+        let axis_count = self.parent.axis_count;
         loop {
-            let header = self.header_iter.next()?.ok()?;
-            let data_len = header.variation_data_size() as usize;
+            let (header_data, tuple_index, data_len) = self.header_iter.next_raw()?;
             let data_start = self.data_offset;
-            let data_end = data_start.checked_add(data_len)?;
+            let data_end = data_start.checked_add(data_len as usize)?;
             self.data_offset = data_end;
-            if let Some(scalar) = compute_scalar(
-                &header,
-                self.parent.axis_count as usize,
-                &self.parent.shared_tuples,
-                self.coords,
-                self.scalars,
-            ) {
-                let var_data = self.serialized_data.slice(data_start..data_end)?;
-                return Some((
-                    TupleVariation {
-                        axis_count: self.parent.axis_count,
-                        header,
-                        shared_tuples: self.parent.shared_tuples.clone(),
-                        serialized_data: var_data,
-                        shared_point_numbers: self.parent.shared_point_numbers.clone(),
-                        _marker: std::marker::PhantomData,
-                    },
-                    scalar,
-                ));
-            }
+            // Most tuples do not apply at any one location, and most name a
+            // shared peak and have no intermediate region. The two fields
+            // just read are then the whole header, so find out whether such
+            // a tuple applies before making a table for its header.
+            let shared_peak = tuple_index
+                .tuple_records_index()
+                .filter(|_| !tuple_index.intermediate_region());
+            let (header, scalar) = if let Some(shared_index) = shared_peak {
+                let Some(scalar) = shared_peak_scalar(
+                    shared_index,
+                    axis_count as usize,
+                    &self.parent.shared_tuples,
+                    self.coords,
+                    self.scalars,
+                ) else {
+                    continue;
+                };
+                let header = TupleVariationHeader::read(header_data, axis_count).ok()?;
+                (header, scalar)
+            } else {
+                let header = TupleVariationHeader::read(header_data, axis_count).ok()?;
+                let Some(scalar) = compute_scalar(
+                    &header,
+                    axis_count as usize,
+                    &self.parent.shared_tuples,
+                    self.coords,
+                    self.scalars,
+                ) else {
+                    continue;
+                };
+                (header, scalar)
+            };
+            let var_data = self.serialized_data.slice(data_start..data_end)?;
+            return Some((
+                TupleVariation {
+                    axis_count,
+                    header,
+                    shared_tuples: self.parent.shared_tuples.clone(),
+                    serialized_data: var_data,
+                    shared_point_numbers: self.parent.shared_point_numbers.clone(),
+                    _marker: std::marker::PhantomData,
+                },
+                scalar,
+            ));
         }
     }
 }
@@ -1151,22 +1204,22 @@ impl TupleVariation<'_, GlyphDelta> {
         scalar: Fixed,
     ) -> Result<(), ReadError> {
         let (_, packed_deltas) = self.point_numbers_and_packed_deltas();
-        let mut cursor = packed_deltas.cursor();
+        let x_deltas = packed_deltas.as_bytes();
         if scalar == Fixed::ONE {
             // scalar of 1.0 is common so avoid the costly conversions and
             // multiplications per coord
-            read_dense_deltas(&mut cursor, deltas, |delta, new_delta| {
+            let y_deltas = read_dense_deltas(x_deltas, deltas, |delta, new_delta| {
                 delta.x += D::from_i32(new_delta);
             })?;
-            read_dense_deltas(&mut cursor, deltas, |delta, new_delta| {
+            read_dense_deltas(y_deltas, deltas, |delta, new_delta| {
                 delta.y += D::from_i32(new_delta);
             })?;
         } else {
-            read_dense_deltas(&mut cursor, deltas, |delta, new_delta| {
-                delta.x += D::from_fixed(Fixed::from_i32(new_delta) * scalar);
+            let y_deltas = read_dense_deltas(x_deltas, deltas, |delta, new_delta| {
+                delta.x += D::from_fixed(scaled_delta(new_delta, scalar));
             })?;
-            read_dense_deltas(&mut cursor, deltas, |delta, new_delta| {
-                delta.y += D::from_fixed(Fixed::from_i32(new_delta) * scalar);
+            read_dense_deltas(y_deltas, deltas, |delta, new_delta| {
+                delta.y += D::from_fixed(scaled_delta(new_delta, scalar));
             })?;
         }
         Ok(())
@@ -1233,48 +1286,86 @@ impl TupleVariation<'_, GlyphDelta> {
     }
 }
 
+/// Returns `Fixed::from_i32(delta) * scalar`, for any `delta` and `scalar`,
+/// with one 32-bit multiplication.
+///
+/// `Fixed::from_i32` shifts its argument left by 16 bits. That gives
+/// `k << 16`, where `k` is the low 16 bits of `delta` as a signed number:
+/// `delta` itself if it comes from a run of 8-bit or 16-bit values.
+///
+/// `Fixed` multiplication takes the 64-bit product of the bits of its two
+/// operands, adds `0x8000` to it, or `0x7FFF` if it is negative, shifts
+/// the sum right by 16 bits and keeps the low 32 bits. Here that product
+/// is `(k * s) << 16`, where `s` is the bits of `scalar`. It is exact,
+/// since `k` is at most 2^15 in magnitude and `s` at most 2^31, and so is
+/// the sum. Its low 16 bits are zero, so what is added to it changes those
+/// bits only, and they are the ones that the shift drops: the rounding has
+/// nothing to round, and the result is the low 32 bits of `k * s`.
+#[inline(always)]
+fn scaled_delta(delta: i32, scalar: Fixed) -> Fixed {
+    Fixed::from_bits(((delta << 16) >> 16).wrapping_mul(scalar.to_bits()))
+}
+
 /// This is basically a manually applied loop unswitching optimization
 /// for reading deltas. It reads each typed run into a slice for processing
 /// instead of handling each delta individually with all the necessary
 /// branching that implies.
-fn read_dense_deltas<T>(
-    cursor: &mut Cursor,
-    deltas: &mut [T],
+///
+/// Reads a delta for each of `deltas` from the front of `data` and returns
+/// the data that follows them.
+#[inline(always)]
+fn read_dense_deltas<'a, T>(
+    mut data: &'a [u8],
+    mut deltas: &mut [T],
     mut f: impl FnMut(&mut T, i32),
-) -> Result<(), ReadError> {
-    let count = deltas.len();
-    let mut cur = 0;
-    while cur < count {
-        let control: u8 = cursor.read()?;
-        let value_type = DeltaRunType::new(control);
+) -> Result<&'a [u8], ReadError> {
+    while !deltas.is_empty() {
+        let (&control, values) = data.split_first().ok_or(ReadError::OutOfBounds)?;
         let run_count = ((control & DELTA_RUN_COUNT_MASK) + 1) as usize;
-        let dest = deltas
-            .get_mut(cur..cur + run_count)
+        let (dest, rest) = deltas
+            .split_at_mut_checked(run_count)
             .ok_or(ReadError::OutOfBounds)?;
-        match value_type {
-            DeltaRunType::Zero => {}
-            DeltaRunType::I8 => {
-                let packed_deltas = cursor.read_array::<i8>(run_count)?;
-                for (delta, new_delta) in dest.iter_mut().zip(packed_deltas) {
-                    f(delta, *new_delta as i32);
+        deltas = rest;
+        // Runs are short, so what is done once for each of them costs as
+        // much as what is done for each delta. Testing the two flags of the
+        // control byte is all it takes to tell the type of the run.
+        data = if control & DELTAS_ARE_ZERO == 0 {
+            if control & DELTAS_ARE_WORDS == 0 {
+                let (values, rest) = values
+                    .split_at_checked(run_count)
+                    .ok_or(ReadError::OutOfBounds)?;
+                for (delta, new_delta) in dest.iter_mut().zip(values) {
+                    f(delta, *new_delta as i8 as i32);
                 }
-            }
-            DeltaRunType::I16 => {
-                let packed_deltas = cursor.read_array::<BigEndian<i16>>(run_count)?;
-                for (delta, new_delta) in dest.iter_mut().zip(packed_deltas) {
-                    f(delta, new_delta.get() as i32);
+                rest
+            } else {
+                let (values, rest) = values
+                    .split_at_checked(run_count * 2)
+                    .ok_or(ReadError::OutOfBounds)?;
+                for (delta, new_delta) in dest.iter_mut().zip(values.chunks_exact(2)) {
+                    f(
+                        delta,
+                        i16::from_be_bytes([new_delta[0], new_delta[1]]) as i32,
+                    );
                 }
+                rest
             }
-            DeltaRunType::I32 => {
-                let packed_deltas = cursor.read_array::<BigEndian<i32>>(run_count)?;
-                for (delta, new_delta) in dest.iter_mut().zip(packed_deltas) {
-                    f(delta, new_delta.get());
-                }
+        } else if control & DELTAS_ARE_WORDS == 0 {
+            values
+        } else {
+            let (values, rest) = values
+                .split_at_checked(run_count * 4)
+                .ok_or(ReadError::OutOfBounds)?;
+            for (delta, new_delta) in dest.iter_mut().zip(values.chunks_exact(4)) {
+                f(
+                    delta,
+                    i32::from_be_bytes([new_delta[0], new_delta[1], new_delta[2], new_delta[3]]),
+                );
             }
-        }
-        cur += run_count;
+            rest
+        };
     }
-    Ok(())
+    Ok(data)
 }
 
 /// See [read_dense_deltas] docs.
@@ -1341,15 +1432,8 @@ fn compute_scalar<'a>(
     let tuple_idx = header.tuple_index();
     let intermediate = header.intermediate_tuples();
     let peak = if let Some(shared_index) = tuple_idx.tuple_records_index() {
-        // A shared peak with no range of its own has the same scalar
-        // wherever it is named, so a cached value applies.
         if intermediate.is_none() {
-            match scalars.get(shared_index as usize) {
-                Some(scalar) if *scalar != NOT_COMPUTED => {
-                    return (*scalar != Fixed::ZERO).then_some(*scalar);
-                }
-                _ => {}
-            }
+            return shared_peak_scalar(shared_index, axis_count, shared_tuples, coords, scalars);
         }
         shared_tuples.as_ref()?.get(shared_index as usize).ok()?
     } else {
@@ -1359,6 +1443,90 @@ fn compute_scalar<'a>(
         return None;
     }
     scalar_for(&peak, intermediate, coords)
+}
+
+/// Computes the scalar for a tuple that names a shared peak and has no
+/// intermediate region.
+///
+/// Returns `None` if the tuple is not applicable at the provided
+/// coordinates (e.g. if the resulting scalar is zero).
+#[inline(always)]
+fn shared_peak_scalar<'a>(
+    shared_index: u16,
+    axis_count: usize,
+    shared_tuples: &Option<ComputedArray<'a, Tuple<'a>>>,
+    coords: &[F2Dot14],
+    scalars: &[Fixed],
+) -> Option<Fixed> {
+    // A shared peak with no range of its own has the same scalar
+    // wherever it is named, so a cached value applies.
+    match scalars.get(shared_index as usize) {
+        Some(scalar) if *scalar != NOT_COMPUTED => {
+            return (*scalar != Fixed::ZERO).then_some(*scalar);
+        }
+        _ => {}
+    }
+    let peak = shared_tuples.as_ref()?.item_bytes(shared_index as usize)?;
+    if peak.len() != axis_count * F2Dot14::RAW_BYTE_LEN {
+        return None;
+    }
+    scalar_for_peak_bytes(peak, coords)
+}
+
+/// Computes the scalar at `coords` for a peak with no intermediate region,
+/// given the big-endian bytes of the peak's coordinates.
+///
+/// Returns what [`scalar_for`] returns for the same peak.
+#[inline(always)]
+fn scalar_for_peak_bytes(peak: &[u8], coords: &[F2Dot14]) -> Option<Fixed> {
+    const GROUP: usize = 4;
+    const GROUP_LEN: usize = GROUP * F2Dot14::RAW_BYTE_LEN;
+    let mut scalar = Fixed::ONE;
+    let mut axis = 0;
+    let mut groups = peak.chunks_exact(GROUP_LEN);
+    for group in groups.by_ref() {
+        // A peak is zero on every axis its tuple does not vary along. In a
+        // font with many axes that is most of them, so skip four at a time.
+        if group != [0; GROUP_LEN] {
+            for (i, peak) in group.chunks_exact(F2Dot14::RAW_BYTE_LEN).enumerate() {
+                scalar = peak_axis_scalar(scalar, [peak[0], peak[1]], coords.get(axis + i))?;
+            }
+        }
+        axis += GROUP;
+    }
+    for (i, peak) in groups
+        .remainder()
+        .chunks_exact(F2Dot14::RAW_BYTE_LEN)
+        .enumerate()
+    {
+        scalar = peak_axis_scalar(scalar, [peak[0], peak[1]], coords.get(axis + i))?;
+    }
+    (scalar != Fixed::ZERO).then_some(scalar)
+}
+
+/// Multiplies `scalar` by the factor that one axis of a peak with no
+/// intermediate region contributes at `coord`, where `peak` holds the
+/// big-endian bytes of the peak's coordinate on that axis.
+///
+/// Returns `None` if the tuple does not apply at `coord`. A missing
+/// coordinate is at the default.
+#[inline(always)]
+fn peak_axis_scalar(scalar: Fixed, peak: [u8; 2], coord: Option<&F2Dot14>) -> Option<Fixed> {
+    let peak = F2Dot14::from_bits(i16::from_be_bytes(peak));
+    if peak == F2Dot14::ZERO {
+        return Some(scalar);
+    }
+    let coord = coord.copied().unwrap_or_default();
+    if coord == F2Dot14::ZERO {
+        return None;
+    }
+    if peak == coord {
+        return Some(scalar);
+    }
+    if coord < peak.min(F2Dot14::ZERO) || coord > peak.max(F2Dot14::ZERO) {
+        return None;
+    }
+    Some(scalar.mul_div(coord.to_fixed(), peak.to_fixed()))
 }
 
 /// Computes the scalar for a peak at `coords`, interpolating over the tuple's
@@ -2174,6 +2342,258 @@ mod tests {
         assert!((scalar.to_f32() - 0.5).abs() < 1e-4);
     }
 
+    // Scalar from the bytes of a peak should match the one from its tuple
+    #[test]
+    fn scalar_for_peak_bytes_matches_scalar_for() {
+        // The default, both signs, the extremes, and values that are equal
+        // to or beyond each other
+        const VALUES: [i16; 11] = [
+            0,
+            1,
+            -1,
+            0x1000,
+            -0x1000,
+            0x2000,
+            -0x2000,
+            0x4000,
+            -0x4000,
+            i16::MAX,
+            i16::MIN,
+        ];
+        let mut state = 1;
+        let mut applied = 0;
+        let mut interpolated = 0;
+        // Few axes, four axes and their multiples, and what is left over
+        for axis_count in 0..=17 {
+            for _ in 0..1000 {
+                let mut random = |n: u32| (lcg_next(&mut state) >> 8) % n;
+                // As in real peaks, most coordinates are zero
+                let peak: Vec<BigEndian<F2Dot14>> = (0..axis_count)
+                    .map(|_| match random(4) {
+                        0 => VALUES[random(VALUES.len() as u32) as usize],
+                        _ => 0,
+                    })
+                    .map(|bits| F2Dot14::from_bits(bits).into())
+                    .collect();
+                // Coordinates that are missing are at the default
+                let coords: Vec<F2Dot14> = (0..random(axis_count + 2))
+                    .map(|i| {
+                        let peak = peak.get(i as usize).map_or(0, |peak| peak.get().to_bits());
+                        match random(8) {
+                            0 => VALUES[random(VALUES.len() as u32) as usize],
+                            1 => peak,
+                            2 => 0,
+                            // Between the default and the peak
+                            _ => peak / 2,
+                        }
+                    })
+                    .map(F2Dot14::from_bits)
+                    .collect();
+                let bytes: Vec<u8> = peak
+                    .iter()
+                    .flat_map(|coord| coord.be_bytes().to_vec())
+                    .collect();
+                let expected = scalar_for(&Tuple { values: &peak }, None, &coords);
+                assert_eq!(
+                    scalar_for_peak_bytes(&bytes, &coords),
+                    expected,
+                    "peak {peak:?} coords {coords:?}"
+                );
+                applied += expected.is_some() as u32;
+                interpolated += expected.is_some_and(|scalar| scalar != Fixed::ONE) as u32;
+            }
+        }
+        assert!(applied > 1000 && applied < 17000, "{applied}");
+        assert!(interpolated > 1000, "{interpolated}");
+    }
+
+    // Active tuples should be the ones that have a scalar, each with its
+    // own data, whatever its header holds
+    #[test]
+    fn active_tuples_match_scalar_for() {
+        const AXIS_COUNT: usize = 5;
+        const EMBEDDED: u16 = TupleIndex::EMBEDDED_PEAK_TUPLE;
+        const INTERMEDIATE: u16 = TupleIndex::INTERMEDIATE_REGION;
+        const PRIVATE: u16 = TupleIndex::PRIVATE_POINT_NUMBERS;
+        type Coords = [BigEndian<F2Dot14>; AXIS_COUNT];
+        // The tuple index, the embedded peak, the intermediate region and the
+        // size of the serialized data of a tuple
+        type Header = (u16, Option<Coords>, Option<[Coords; 2]>, u16);
+        fn tuple(values: [f32; AXIS_COUNT]) -> Coords {
+            values.map(|value| F2Dot14::from_f32(value).into())
+        }
+        fn bytes(tuples: &[Coords]) -> Vec<u8> {
+            tuples
+                .iter()
+                .flatten()
+                .flat_map(|coord| coord.be_bytes().to_vec())
+                .collect()
+        }
+        let shared = [
+            tuple([1.0, 0.0, 0.0, 0.0, 0.0]),
+            tuple([0.0, 0.0, 0.0, 0.0, -1.0]),
+            tuple([1.0, 0.0, 0.0, 0.0, 1.0]),
+        ];
+        let tuples: [Header; 7] = [
+            (0, None, None, 3),
+            (
+                EMBEDDED | 1,
+                Some(tuple([0.0, 0.5, 0.0, 0.0, 0.0])),
+                None,
+                2,
+            ),
+            (
+                INTERMEDIATE | 1,
+                None,
+                Some([
+                    tuple([0.0, 0.0, 0.0, 0.0, -1.0]),
+                    tuple([0.0, 0.0, 0.0, 0.0, -0.25]),
+                ]),
+                4,
+            ),
+            (PRIVATE | 2, None, None, 1),
+            (
+                EMBEDDED | INTERMEDIATE,
+                Some(tuple([0.5, 0.0, 0.0, 0.0, 0.0])),
+                Some([
+                    tuple([0.25, 0.0, 0.0, 0.0, 0.0]),
+                    tuple([1.0, 0.0, 0.0, 0.0, 0.0]),
+                ]),
+                5,
+            ),
+            // There is no such shared tuple
+            (7, None, None, 2),
+            (1, None, None, 3),
+        ];
+        let shared_bytes = bytes(&shared);
+        let mut header_bytes = vec![];
+        for (index, peak, region, size) in &tuples {
+            header_bytes.extend(size.to_be_bytes());
+            header_bytes.extend(index.to_be_bytes());
+            header_bytes.extend(bytes(peak.as_slice()));
+            header_bytes.extend(bytes(
+                region.as_ref().map_or(&[], |region| region.as_slice()),
+            ));
+        }
+        let serialized = (0..20).collect::<Vec<u8>>();
+        let data = |header_len: usize| TupleVariationData::<GlyphDelta> {
+            axis_count: AXIS_COUNT as u16,
+            shared_tuples: Some(
+                ComputedArray::new(
+                    FontData::new(&shared_bytes),
+                    0..shared_bytes.len(),
+                    AXIS_COUNT as u16,
+                )
+                .unwrap(),
+            ),
+            shared_point_numbers: None,
+            tuple_count: TupleVariationCount::from_bits(tuples.len() as u16),
+            header_data: FontData::new(&header_bytes[..header_len]),
+            serialized_data: FontData::new(&serialized),
+            _marker: std::marker::PhantomData,
+        };
+        type Active = Vec<(u16, Fixed, Vec<u8>)>;
+        let active = |header_len: usize, coords: &[F2Dot14], scalars: &[Fixed]| -> Active {
+            data(header_len)
+                .active_tuples_at_with_scalars(coords, scalars)
+                .map(|(tuple, scalar)| {
+                    (
+                        tuple.header.tuple_index().bits(),
+                        scalar,
+                        tuple.serialized_data.as_bytes().to_vec(),
+                    )
+                })
+                .collect()
+        };
+        // What the peaks and regions above say, with no header read
+        let expected = |coords: &[F2Dot14], scalars: &[Fixed]| -> Active {
+            let mut offset = 0;
+            let mut active = vec![];
+            for (index, peak, region, size) in &tuples {
+                let data = &serialized[offset..offset + *size as usize];
+                offset += *size as usize;
+                let shared_index = (index & TupleIndex::TUPLE_INDEX_MASK) as usize;
+                // Only a shared peak with no region of its own has a scalar
+                // that can be reused
+                let cached = scalars.get(shared_index).filter(|scalar| {
+                    peak.is_none() && region.is_none() && **scalar != NOT_COMPUTED
+                });
+                let scalar = match cached {
+                    Some(scalar) => (*scalar != Fixed::ZERO).then_some(*scalar),
+                    None => peak
+                        .as_ref()
+                        .or_else(|| shared.get(shared_index))
+                        .and_then(|peak| {
+                            let region = region.as_ref().map(|[start, end]| {
+                                (Tuple { values: start }, Tuple { values: end })
+                            });
+                            scalar_for(&Tuple { values: peak }, region, coords)
+                        }),
+                };
+                if let Some(scalar) = scalar {
+                    active.push((*index, scalar, data.to_vec()));
+                }
+            }
+            active
+        };
+        let indices = |active: &Active| active.iter().map(|tuple| tuple.0).collect::<Vec<_>>();
+        let f = F2Dot14::from_f32;
+        let all = header_bytes.len();
+
+        let coords = [f(0.5), f(0.5), f(0.0), f(0.0), f(-0.5)];
+        let found = active(all, &coords, &[]);
+        assert_eq!(found, expected(&coords, &[]));
+        assert_eq!(
+            indices(&found),
+            [
+                0,
+                EMBEDDED | 1,
+                INTERMEDIATE | 1,
+                EMBEDDED | INTERMEDIATE,
+                1
+            ]
+        );
+        assert_eq!(found[4], (1, Fixed::from_f64(0.5), vec![17, 18, 19]));
+
+        let coords = [f(1.0), f(0.0), f(0.0), f(0.0), f(0.5)];
+        let found = active(all, &coords, &[]);
+        assert_eq!(found, expected(&coords, &[]));
+        assert_eq!(indices(&found), [0, PRIVATE | 2]);
+
+        // A scalar that was computed before is taken as it is, but only for
+        // a shared peak with no region of its own
+        let scalars = [NOT_COMPUTED, Fixed::from_f64(0.25), Fixed::ZERO];
+        let found = active(all, &coords, &scalars);
+        assert_eq!(found, expected(&coords, &scalars));
+        assert_eq!(indices(&found), [0, 1]);
+        assert_eq!(found[1].1, Fixed::from_f64(0.25));
+
+        // Elsewhere, and where the headers are cut short, the tuples are
+        // those that reading every header finds
+        let mut state = 1;
+        for _ in 0..200 {
+            let mut random = |n: u32| (lcg_next(&mut state) >> 8) % n;
+            let coords: Vec<F2Dot14> = (0..random(AXIS_COUNT as u32 + 1))
+                .map(|_| f([0.0, 0.25, 0.5, 1.0, -0.25, -0.5, -1.0][random(7) as usize]))
+                .collect();
+            assert_eq!(active(all, &coords, &[]), expected(&coords, &[]));
+            assert_eq!(active(all, &coords, &scalars), expected(&coords, &scalars));
+            for header_len in 0..=all {
+                let every_header = data(header_len)
+                    .tuples()
+                    .filter_map(|tuple| {
+                        Some((
+                            tuple.header.tuple_index().bits(),
+                            tuple.compute_scalar(&coords)?,
+                            tuple.serialized_data.as_bytes().to_vec(),
+                        ))
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(active(header_len, &coords, &[]), every_header);
+            }
+        }
+    }
+
     // adapted from https://github.com/fonttools/fonttools/blob/f73220816264fc383b8a75f2146e8d69e455d398/Tests/ttLib/tables/TupleVariation_test.py#L492
     #[test]
     fn packed_points() {
@@ -2634,6 +3054,158 @@ mod tests {
             count += iter_deltas.len();
         }
         assert!(count != 0);
+    }
+
+    // Dense accumulator should scale what the iterator yields, and add it to
+    // what is there
+    #[test]
+    fn accumulate_dense_scaled() {
+        let font = FontRef::new(font_test_data::VAZIRMATN_VAR).unwrap();
+        let gvar = font.gvar().unwrap();
+        let gvar_data = gvar.glyph_variation_data(GlyphId::new(1)).unwrap().unwrap();
+        let scalar = Fixed::from_f64(0.3);
+        let mut count = 0;
+        for tuple in gvar_data.tuples() {
+            if !tuple.has_deltas_for_all_points() {
+                continue;
+            }
+            let iter_deltas = tuple
+                .deltas()
+                .map(|delta| {
+                    (
+                        Fixed::ONE + Fixed::from_i32(delta.x_delta) * scalar,
+                        Fixed::ONE + Fixed::from_i32(delta.y_delta) * scalar,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut delta_buf = vec![Point::broadcast(Fixed::ONE); iter_deltas.len()];
+            tuple
+                .accumulate_dense_deltas(&mut delta_buf, scalar)
+                .unwrap();
+            let accum_deltas = delta_buf
+                .iter()
+                .map(|delta| (delta.x, delta.y))
+                .collect::<Vec<_>>();
+            assert_eq!(iter_deltas, accum_deltas);
+            count += iter_deltas.len();
+        }
+        assert!(count != 0);
+    }
+
+    // Scaled delta should be the product of the delta and the scalar as
+    // `Fixed` computes it
+    #[test]
+    fn scaled_delta_matches_fixed_mul() {
+        // Zero, the smallest and largest magnitudes, one, and what is next
+        // to the values at which a product of 16.16 numbers rounds up
+        let mut scalars = vec![i32::MIN];
+        for bits in [
+            0,
+            1,
+            2,
+            3,
+            0x7FFF,
+            0x8000,
+            0x8001,
+            0xFFFF,
+            0x1_0000,
+            0x1_0001,
+            0x1_7FFF,
+            0x1_8000,
+            0x1_8001,
+            0x7FFF_7FFF,
+            0x7FFF_8000,
+            0x7FFF_8001,
+            i32::MAX - 1,
+            i32::MAX,
+        ] {
+            scalars.extend([bits, -bits]);
+        }
+        let mut state = 1;
+        for _ in 0..1024 {
+            // What the scalar of a tuple can be: no more than one
+            scalars.push((lcg_next(&mut state) >> 8) as i32 % 0x1_0001);
+            // Any other number
+            scalars.push(lcg_next(&mut state) as i32 ^ (lcg_next(&mut state) >> 16) as i32);
+        }
+        // Deltas of 32-bit runs, of which only the low 16 bits count
+        let long_deltas = [
+            i32::MIN,
+            i32::MIN + 1,
+            -0x1_0001,
+            -0x1_0000,
+            -0x8001,
+            0x8000,
+            0xFFFF,
+            0x1_0000,
+            0x1_0001,
+            0x1234_5678,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        for scalar in scalars.into_iter().map(Fixed::from_bits) {
+            let deltas = (i16::MIN as i32..=i16::MAX as i32).chain(long_deltas);
+            let mismatches = deltas
+                .filter(|delta| scaled_delta(*delta, scalar) != Fixed::from_i32(*delta) * scalar)
+                .count();
+            assert_eq!(mismatches, 0, "scalar {scalar:?}");
+        }
+        assert_eq!(scaled_delta(3, Fixed::from_f64(0.5)), Fixed::from_f64(1.5));
+        assert_eq!(scaled_delta(-3, Fixed::ONE), Fixed::from_i32(-3));
+    }
+
+    // Dense reader should match iterator for every type of run, and leave
+    // what follows the deltas
+    #[test]
+    fn read_dense_deltas_matches_iterator() {
+        for seed in 1..=64 {
+            let (mut bytes, expected) = generated_delta_stream(seed);
+            bytes.extend([0xAA, 0xBB]);
+            let mut deltas = vec![0; expected.len()];
+            let rest =
+                read_dense_deltas(&bytes, &mut deltas, |delta, new_delta| *delta += new_delta)
+                    .unwrap();
+            assert_eq!(deltas, expected, "seed={seed}");
+            assert_eq!(rest, [0xAA, 0xBB], "seed={seed}");
+        }
+    }
+
+    #[test]
+    fn read_dense_deltas_checks_bounds() {
+        const WORDS: u8 = DELTAS_ARE_WORDS;
+        const ZEROS: u8 = DELTAS_ARE_ZERO;
+        const LONGS: u8 = DELTAS_ARE_ZERO | DELTAS_ARE_WORDS;
+        fn read(data: &[u8], count: usize) -> Result<Vec<i32>, ReadError> {
+            let mut deltas = vec![0; count];
+            read_dense_deltas(data, &mut deltas, |delta, new_delta| *delta += new_delta)?;
+            Ok(deltas)
+        }
+        // nothing to read
+        assert_eq!(read(&[], 0), Ok(vec![]));
+        assert_eq!(read(&[ZEROS | 3], 0), Ok(vec![]));
+        // one run of each type
+        assert_eq!(read(&[1, 5, 0xFB], 2), Ok(vec![5, -5]));
+        assert_eq!(read(&[WORDS | 1, 1, 0, 0xFF, 0], 2), Ok(vec![256, -256]));
+        assert_eq!(read(&[ZEROS | 1], 2), Ok(vec![0, 0]));
+        assert_eq!(read(&[LONGS, 0xFF, 0xFE, 0, 0], 1), Ok(vec![-131072]));
+        // no control byte
+        assert_eq!(read(&[], 1), Err(ReadError::OutOfBounds));
+        assert_eq!(read(&[0, 5], 2), Err(ReadError::OutOfBounds));
+        // a run of each type that is longer than the deltas that remain
+        assert_eq!(read(&[2, 5, 6, 7], 2), Err(ReadError::OutOfBounds));
+        assert_eq!(
+            read(&[WORDS | 2, 0, 5, 0, 6, 0, 7], 2),
+            Err(ReadError::OutOfBounds)
+        );
+        assert_eq!(read(&[ZEROS | 2], 2), Err(ReadError::OutOfBounds));
+        assert_eq!(
+            read(&[LONGS | 1, 0, 0, 0, 5, 0, 0, 0, 6], 1),
+            Err(ReadError::OutOfBounds)
+        );
+        // a run of each type that is cut short
+        assert_eq!(read(&[1, 5], 2), Err(ReadError::OutOfBounds));
+        assert_eq!(read(&[WORDS | 1, 0, 5, 0], 2), Err(ReadError::OutOfBounds));
+        assert_eq!(read(&[LONGS, 0, 0, 5], 1), Err(ReadError::OutOfBounds));
     }
 
     // Sparse accumulator should match iterator
