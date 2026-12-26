@@ -1216,10 +1216,10 @@ impl TupleVariation<'_, GlyphDelta> {
             })?;
         } else {
             let y_deltas = read_dense_deltas(x_deltas, deltas, |delta, new_delta| {
-                delta.x += D::from_fixed(Fixed::from_i32(new_delta) * scalar);
+                delta.x += D::from_fixed(scaled_delta(new_delta, scalar));
             })?;
             read_dense_deltas(y_deltas, deltas, |delta, new_delta| {
-                delta.y += D::from_fixed(Fixed::from_i32(new_delta) * scalar);
+                delta.y += D::from_fixed(scaled_delta(new_delta, scalar));
             })?;
         }
         Ok(())
@@ -1284,6 +1284,26 @@ impl TupleVariation<'_, GlyphDelta> {
         }
         Ok(())
     }
+}
+
+/// Returns `Fixed::from_i32(delta) * scalar`, for any `delta` and `scalar`,
+/// with one 32-bit multiplication.
+///
+/// `Fixed::from_i32` shifts its argument left by 16 bits. That gives
+/// `k << 16`, where `k` is the low 16 bits of `delta` as a signed number:
+/// `delta` itself if it comes from a run of 8-bit or 16-bit values.
+///
+/// `Fixed` multiplication takes the 64-bit product of the bits of its two
+/// operands, adds `0x8000` to it, or `0x7FFF` if it is negative, shifts
+/// the sum right by 16 bits and keeps the low 32 bits. Here that product
+/// is `(k * s) << 16`, where `s` is the bits of `scalar`. It is exact,
+/// since `k` is at most 2^15 in magnitude and `s` at most 2^31, and so is
+/// the sum. Its low 16 bits are zero, so what is added to it changes those
+/// bits only, and they are the ones that the shift drops: the rounding has
+/// nothing to round, and the result is the low 32 bits of `k * s`.
+#[inline(always)]
+fn scaled_delta(delta: i32, scalar: Fixed) -> Fixed {
+    Fixed::from_bits(((delta << 16) >> 16).wrapping_mul(scalar.to_bits()))
 }
 
 /// This is basically a manually applied loop unswitching optimization
@@ -3070,6 +3090,68 @@ mod tests {
             count += iter_deltas.len();
         }
         assert!(count != 0);
+    }
+
+    // Scaled delta should be the product of the delta and the scalar as
+    // `Fixed` computes it
+    #[test]
+    fn scaled_delta_matches_fixed_mul() {
+        // Zero, the smallest and largest magnitudes, one, and what is next
+        // to the values at which a product of 16.16 numbers rounds up
+        let mut scalars = vec![i32::MIN];
+        for bits in [
+            0,
+            1,
+            2,
+            3,
+            0x7FFF,
+            0x8000,
+            0x8001,
+            0xFFFF,
+            0x1_0000,
+            0x1_0001,
+            0x1_7FFF,
+            0x1_8000,
+            0x1_8001,
+            0x7FFF_7FFF,
+            0x7FFF_8000,
+            0x7FFF_8001,
+            i32::MAX - 1,
+            i32::MAX,
+        ] {
+            scalars.extend([bits, -bits]);
+        }
+        let mut state = 1;
+        for _ in 0..1024 {
+            // What the scalar of a tuple can be: no more than one
+            scalars.push((lcg_next(&mut state) >> 8) as i32 % 0x1_0001);
+            // Any other number
+            scalars.push(lcg_next(&mut state) as i32 ^ (lcg_next(&mut state) >> 16) as i32);
+        }
+        // Deltas of 32-bit runs, of which only the low 16 bits count
+        let long_deltas = [
+            i32::MIN,
+            i32::MIN + 1,
+            -0x1_0001,
+            -0x1_0000,
+            -0x8001,
+            0x8000,
+            0xFFFF,
+            0x1_0000,
+            0x1_0001,
+            0x1234_5678,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        for scalar in scalars.into_iter().map(Fixed::from_bits) {
+            let deltas = (i16::MIN as i32..=i16::MAX as i32).chain(long_deltas);
+            let mismatches = deltas
+                .filter(|delta| scaled_delta(*delta, scalar) != Fixed::from_i32(*delta) * scalar)
+                .count();
+            assert_eq!(mismatches, 0, "scalar {scalar:?}");
+        }
+        assert_eq!(scaled_delta(3, Fixed::from_f64(0.5)), Fixed::from_f64(1.5));
+        assert_eq!(scaled_delta(-3, Fixed::ONE), Fixed::from_i32(-3));
     }
 
     // Dense reader should match iterator for every type of run, and leave
