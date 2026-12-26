@@ -8,7 +8,7 @@ use super::{
     metrics::{fixed_mul, pix_round, Scale, UnscaledStyleMetricsSet},
     outline::Outline,
     shape::{Shaper, ShaperMode},
-    style::{GlyphStyle, GlyphStyleMap},
+    style::{GlyphStyle, GlyphStyleMap, ScriptGroup},
     ScaleFlags,
 };
 use crate::{attribute::Style, font::Font, prelude::Size};
@@ -249,11 +249,9 @@ impl Instance {
         pen: &mut impl OutlinePen,
     ) -> Result<AdjustedMetrics, DrawError> {
         let state = &*self.state;
-        let style = state
-            .styles
-            .0
-            .style(glyph_id)
-            .ok_or(DrawError::GlyphNotFound(glyph_id))?;
+        let Some(style) = state.styles.0.style(glyph_id) else {
+            return self.draw_unstyled(context, size, glyph_id);
+        };
         let metrics = state
             .metrics
             .get(
@@ -332,6 +330,38 @@ impl Instance {
             has_overlaps,
             lsb: None,
             advance_width: Some(F26Dot6::from_bits(pix_round(advance)).to_f32()),
+        })
+    }
+
+    /// Returns the metrics of a glyph past the end of the style table.
+    ///
+    /// The table stops with the stored outlines. A glyph past the end of
+    /// `loca` is empty, so only its advance needs hinting. Any other glyph is
+    /// not found.
+    fn draw_unstyled(
+        &self,
+        context: &dyn AutohintContext,
+        size: Size,
+        glyph_id: GlyphId,
+    ) -> Result<AdjustedMetrics, DrawError> {
+        let mut outline = Outline::default();
+        let filled = context.fill_outline(glyph_id, &mut outline, super::QuirksMode::default());
+        let has_overlaps = match filled {
+            Some(Ok(has_overlaps)) if outline.points.is_empty() => has_overlaps,
+            _ => return Err(DrawError::GlyphNotFound(glyph_id)),
+        };
+        let scale = Scale::new(
+            size.ppem().unwrap_or(outline.units_per_em as f32),
+            outline.units_per_em,
+            self.state.style,
+            self.target,
+            ScriptGroup::Default,
+        );
+        let advance = pix_round(fixed_mul(outline.advance, scale.x_scale));
+        Ok(AdjustedMetrics {
+            has_overlaps,
+            lsb: None,
+            advance_width: Some(F26Dot6::from_bits(advance).to_f32()),
         })
     }
 }

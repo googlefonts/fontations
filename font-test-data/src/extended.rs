@@ -210,6 +210,29 @@ pub fn outlines_font(
 /// Builds glyph variations for glyph 1 and the last glyph, sharing one peak tuple.
 /// The last glyph has four outline points and four phantom points.
 pub fn gvar(count: u32, extended: bool, long_offsets: bool, wide_data_offset: bool) -> Vec<u8> {
+    gvar_with_deltas(count, extended, long_offsets, wide_data_offset, |gid| {
+        if gid == 1 {
+            Some((&[20, 0, 60, 0, 0], &[0; 5]))
+        } else if gid == count - 1 {
+            Some((
+                &[40, 40, 40, 40, 0, 100, 0, 0],
+                &[0, 0, 0, 0, 0, 0, 40, -20],
+            ))
+        } else {
+            None
+        }
+    })
+}
+
+/// Builds glyph variations from the x and y deltas for all points of each
+/// glyph that has any, sharing one peak tuple.
+fn gvar_with_deltas(
+    count: u32,
+    extended: bool,
+    long_offsets: bool,
+    wide_data_offset: bool,
+    deltas: impl Fn(u32) -> Option<(&'static [i8], &'static [i8])>,
+) -> Vec<u8> {
     assert!(!wide_data_offset || extended);
     let header_size = if extended { 21 } else { 20 };
     let shared_offset = header_size + (count + 1) * if long_offsets { 4 } else { 2 };
@@ -217,14 +240,7 @@ pub fn gvar(count: u32, extended: bool, long_offsets: bool, wide_data_offset: bo
     let mut offsets = Vec::new();
     for gid in 0..count {
         offsets.push(body.len() as u32);
-        let (x, y): (&[i8], &[i8]) = if gid == 1 {
-            (&[20, 0, 60, 0, 0], &[0; 5])
-        } else if gid == count - 1 {
-            (
-                &[40, 40, 40, 40, 0, 100, 0, 0],
-                &[0, 0, 0, 0, 0, 0, 40, -20],
-            )
-        } else {
+        let Some((x, y)) = deltas(gid) else {
             continue;
         };
         let mut glyph = 1u16.to_be_bytes().to_vec();
@@ -277,6 +293,21 @@ pub fn gvar(count: u32, extended: bool, long_offsets: bool, wide_data_offset: bo
     data
 }
 
+/// Builds a font variations table with one weight axis.
+fn fvar() -> Vec<u8> {
+    let mut fvar = 0x00010000u32.to_be_bytes().to_vec();
+    for value in [16u16, 2, 1, 20, 0, 8] {
+        fvar.extend_from_slice(&value.to_be_bytes());
+    }
+    fvar.extend_from_slice(b"wght");
+    for value in [100i32, 400, 900] {
+        fvar.extend_from_slice(&(value << 16).to_be_bytes());
+    }
+    fvar.extend_from_slice(&0u16.to_be_bytes());
+    fvar.extend_from_slice(&256u16.to_be_bytes());
+    fvar
+}
+
 /// Builds a one-axis variable CAPS font, optionally also carrying legacy gvar.
 pub fn variable_outlines_font(extended: bool, legacy: bool, long_offsets: bool) -> Vec<u8> {
     let base = outlines_font(true, true, true, true);
@@ -297,18 +328,8 @@ pub fn variable_outlines_font(extended: bool, legacy: bool, long_offsets: bool) 
     if legacy {
         tables.push((*b"gvar", gvar(3, false, long_offsets, false)));
     }
-    let mut fvar = 0x00010000u32.to_be_bytes().to_vec();
-    for value in [16u16, 2, 1, 20, 0, 8] {
-        fvar.extend_from_slice(&value.to_be_bytes());
-    }
-    fvar.extend_from_slice(b"wght");
-    for value in [100i32, 400, 900] {
-        fvar.extend_from_slice(&(value << 16).to_be_bytes());
-    }
-    fvar.extend_from_slice(&0u16.to_be_bytes());
-    fvar.extend_from_slice(&256u16.to_be_bytes());
     tables.extend([
-        (*b"fvar", fvar),
+        (*b"fvar", fvar()),
         (*b"VHEA", metric_header(1, true, true)),
         (*b"VMTX", {
             let mut metrics = vec![0; 4 + 65536 * 2];
@@ -321,4 +342,68 @@ pub fn variable_outlines_font(extended: bool, legacy: bool, long_offsets: bool) 
         .map(|(tag, bytes)| (*tag, bytes.as_slice()))
         .collect();
     font(&tables)
+}
+
+/// Builds pairs of CAPS fonts that differ only in where `LOCA` and `GVAR`
+/// end. The first font of a pair has an entry for each of its five glyphs in
+/// both tables, and the second leaves out the empty entries at the end.
+///
+/// Glyph 1 is a square, glyph 2 is made of glyph 1 and the empty glyph 3, whose
+/// metrics it uses, and the others are empty. The short `LOCA` covers glyphs 0
+/// to 2. The short `GVAR` covers glyphs 0 to 3 in the first pair, where the
+/// advance of glyph 3 varies, and glyphs 0 and 1 in the second. The third pair
+/// has no `GVAR`.
+pub fn fonts_with_short_tables() -> [[Vec<u8>; 2]; 3] {
+    const GLYPH_COUNT: u32 = 5;
+    let square = simple_glyph(&[(0, 0, 1), (80, 0, 1), (80, 80, 1), (0, 80, 1)]);
+    let composite: Vec<u8> = [-1i16, 0, 0, 80, 80, 0x22, 1, 0, 0x202, 3, 0]
+        .into_iter()
+        .flat_map(i16::to_be_bytes)
+        .collect();
+    let deltas: [Option<(&[i8], &[i8])>; 4] = [
+        None,
+        Some((
+            &[40, 40, 40, 40, 0, 100, 0, 0],
+            &[0, 0, 0, 0, 0, 0, 40, -20],
+        )),
+        Some((&[20, 0, 0, 60, 0, 0], &[0; 6])),
+        Some((&[0, 50, 0, 0], &[0, 0, 40, -20])),
+    ];
+    [Some(4), Some(2), None].map(|varied| {
+        [true, false].map(|full| {
+            let mut head = vec![0; 54];
+            head[..4].copy_from_slice(&0x00010000u32.to_be_bytes());
+            head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+            head[50..52].copy_from_slice(&1i16.to_be_bytes()); // Long locations.
+            let mut glyf = Vec::new();
+            let mut loca = vec![0; 4];
+            let glyphs = [&[][..], &square, &composite, &[], &[]];
+            for glyph in &glyphs[..if full { 5 } else { 3 }] {
+                glyf.extend_from_slice(glyph);
+                loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
+            }
+            let mut tables = vec![
+                (*b"head", head),
+                (*b"MAXP", maxp(GLYPH_COUNT, true)),
+                (*b"GLYF", glyf),
+                (*b"LOCA", loca),
+                (*b"HHEA", metric_header(GLYPH_COUNT, true, false)),
+                (*b"HMTX", metric_data(GLYPH_COUNT, 0, 1000)),
+                (*b"VHEA", metric_header(GLYPH_COUNT, true, true)),
+                (*b"VMTX", metric_data(GLYPH_COUNT, 0, 1200)),
+            ];
+            if let Some(varied) = varied {
+                let deltas = &deltas[..varied];
+                let count = if full { GLYPH_COUNT } else { varied as u32 };
+                let gvar =
+                    gvar_with_deltas(count, true, true, false, |gid| *deltas.get(gid as usize)?);
+                tables.extend([(*b"fvar", fvar()), (*b"GVAR", gvar)]);
+            }
+            let tables: Vec<_> = tables
+                .iter()
+                .map(|(tag, bytes)| (*tag, bytes.as_slice()))
+                .collect();
+            font(&tables)
+        })
+    })
 }

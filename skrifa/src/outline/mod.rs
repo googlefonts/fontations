@@ -1710,6 +1710,68 @@ mod tests {
         }
     }
 
+    /// Draws fonts whose `LOCA` and `GVAR` cover fewer glyphs than the font
+    /// has. The others have to draw as they do with empty entries.
+    fn check_fonts_with_short_tables(style: PathStyle, hinting: Option<HintingOptions>) {
+        let draw = |data: &[u8], coord| {
+            let font = FontRef::new(data).unwrap();
+            let glyphs = font.outline_glyphs();
+            let coords = [NormalizedCoord::from_f32(coord)];
+            let (size, location) = (Size::new(16.0), LocationRef::new(&coords));
+            let hinter = hinting
+                .clone()
+                .map(|options| HintingInstance::new(&glyphs, size, location, options).unwrap());
+            [0, 1, 2, 3, 4, 5].map(|gid| {
+                let settings = match &hinter {
+                    Some(hinter) => DrawSettings::hinted(hinter, true),
+                    None => DrawSettings::unhinted(size, location),
+                };
+                let mut pen = SvgPen::new();
+                let metrics = glyphs
+                    .get(GlyphId::new(gid))?
+                    .draw(settings.with_path_style(style), &mut pen)
+                    .unwrap();
+                Some((pen.to_string(), metrics.advance_width.unwrap()))
+            })
+        };
+        let fonts = font_test_data::extended::fonts_with_short_tables();
+        for (pair, [full, short]) in fonts.iter().enumerate() {
+            for coord in [0.0, 1.0] {
+                let drawn = draw(short, coord);
+                assert_eq!(
+                    drawn,
+                    draw(full, coord),
+                    "pair {pair}, coord {coord}, {style:?}, {hinting:?}"
+                );
+                // Glyph 3 is empty, but its advance varies in the first pair.
+                let (path, advance) = drawn[3].as_ref().unwrap();
+                let varies = pair == 0 && coord == 1.0;
+                assert_eq!(path, "");
+                assert_eq!(advance.round(), if varies { 17.0 } else { 16.0 });
+                // The font has five glyphs.
+                assert_eq!(drawn[5], None);
+            }
+        }
+    }
+
+    #[test]
+    fn glyphs_past_the_end_of_loca_or_gvar_draw_like_empty_ones() {
+        for style in [PathStyle::FreeType, PathStyle::HarfBuzz] {
+            check_fonts_with_short_tables(style, None);
+        }
+    }
+
+    #[test]
+    fn glyphs_past_the_end_of_loca_or_gvar_draw_like_empty_ones_when_hinted() {
+        for engine in [Engine::Interpreter, Engine::Auto(None)] {
+            for target in [Target::Mono, Target::default(), SmoothMode::Light.into()] {
+                let engine = engine.clone();
+                let options = HintingOptions { engine, target };
+                check_fonts_with_short_tables(PathStyle::FreeType, Some(options));
+            }
+        }
+    }
+
     /// Case where a font subset caused hinting to fail because execution
     /// budget was derived from glyph count.
     /// <https://github.com/googlefonts/fontations/issues/936>
