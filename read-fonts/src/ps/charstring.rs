@@ -426,21 +426,23 @@ impl<'a> Evaluator<'a> {
         }
         let mut cursor = crate::FontData::new(charstring_data).cursor();
         let mut seen_endchar = false;
-        while cursor.remaining_bytes() != 0 {
+        loop {
             // Most of a charstring is integer operands, so push those that
             // come next in one go. Each counts as an operation.
             let stack_len = self.stack.len();
             let int_bytes = cursor
                 .remaining()
                 .map_or(0, |rest| self.stack.push_ints(rest.as_bytes()));
-            if int_bytes != 0 {
-                cursor.advance_by(int_bytes);
-                self.ops_done += (self.stack.len() - stack_len) as u32;
+            cursor.advance_by(int_bytes);
+            self.ops_done += (self.stack.len() - stack_len) as u32;
+            if cursor.remaining_bytes() == 0 {
                 if self.ops_done > MAX_OPERATIONS {
                     return Err(Error::LimitExceeded);
                 }
-                continue;
+                break;
             }
+            // Whatever ended the run is read here. Counting it checks the
+            // integers of the run against the limit as well.
             self.ops_done += 1;
             if self.ops_done > MAX_OPERATIONS {
                 return Err(Error::LimitExceeded);
@@ -2394,6 +2396,26 @@ mod tests {
         )
         .unwrap();
         // And one more integer should fail, though no operator follows it
+        charstring.push(139);
+        let err = evaluate(
+            &NullContext(CharstringKind::Type2),
+            None,
+            &charstring,
+            &mut commands,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::LimitExceeded));
+        // The same when the last operation that is allowed is an integer:
+        // three reserved operators stand in for the last group
+        let mut charstring = group.repeat(MAX_OPERATIONS as usize / 4 - 1);
+        charstring.extend_from_slice(&[0, 0, 0, 139]);
+        evaluate(
+            &NullContext(CharstringKind::Type2),
+            None,
+            &charstring,
+            &mut commands,
+        )
+        .unwrap();
         charstring.push(139);
         let err = evaluate(
             &NullContext(CharstringKind::Type2),

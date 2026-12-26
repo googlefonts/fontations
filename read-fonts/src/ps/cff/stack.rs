@@ -86,7 +86,11 @@ impl Stack {
     /// full, leaving each of those to the caller.
     ///
     /// See "3.2 Charstring Number Encoding" <https://adobe-type-tools.github.io/font-tech-notes/pdfs/5177.Type2.pdf#page=12>
-    #[inline]
+    //
+    // Not inlined: the evaluator calls this at the top of its loop, and
+    // with this loop merged into that one, a build with `panic = "abort"`
+    // executes more instructions for the same charstrings.
+    #[inline(never)]
     pub(crate) fn push_ints(&mut self, charstring: &[u8]) -> usize {
         let mut top = self.top;
         let mut pos = 0;
