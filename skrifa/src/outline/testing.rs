@@ -171,3 +171,38 @@ where
     }
     points
 }
+
+/// Returns a `CFF2` font with a `VARC` composite that is past its
+/// charstrings: glyph 6 draws glyph 1, and the table stores glyphs 0 to 5.
+pub fn font_with_composite_past_charstrings() -> Vec<u8> {
+    let base = raw::FontRef::new(font_test_data::CANTARELL_VF_TRIMMED).unwrap();
+    #[rustfmt::skip]
+    let varc: &[u8] = &[
+        0, 1, 0, 0,  // version 1.0
+        0, 0, 0, 24, // coverage
+        0, 0, 0, 0,  // no variation store
+        0, 0, 0, 0,  // no conditions
+        0, 0, 0, 0,  // no axis indices
+        0, 0, 0, 30, // composites
+        // Coverage, format 1: glyph 6
+        0, 1, 0, 1, 0, 6,
+        // Composites: an index of one, which has one component
+        0, 0, 0, 1, 1, 1, 4,
+        // No flags, glyph 1
+        0, 0, 1,
+    ];
+    let maxp = font_test_data::extended::maxp(7, false);
+    let mut tables: Vec<([u8; 4], &[u8])> = base
+        .table_directory()
+        .table_records()
+        .iter()
+        .filter(|record| record.tag() != raw::types::Tag::new(b"maxp"))
+        .filter_map(|record| {
+            let data = base.table_data(record.tag())?;
+            Some((record.tag().to_be_bytes(), data.as_bytes()))
+        })
+        .collect();
+    tables.push((*b"VARC", varc));
+    tables.push((*b"maxp", &maxp));
+    font_test_data::extended::font(&tables)
+}

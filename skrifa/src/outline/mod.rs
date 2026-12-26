@@ -755,7 +755,7 @@ impl<'a> OutlineGlyphCollection<'a> {
         match &self.kind {
             OutlineCollectionKind::Glyf(glyf) => glyf.stored_glyph_count(),
             OutlineCollectionKind::Cff(cff) => cff.glyph_count() as u32,
-            OutlineCollectionKind::Varc(varc) => varc.glyph_count(),
+            OutlineCollectionKind::Varc(varc) => varc.stored_glyph_count(),
             OutlineCollectionKind::None => 0,
         }
     }
