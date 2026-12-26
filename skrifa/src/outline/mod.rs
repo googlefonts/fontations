@@ -681,17 +681,20 @@ impl<'a> OutlineGlyphCollection<'a> {
 
     /// Returns an iterator over all of the outline glyphs in the collection.
     pub fn iter(&self) -> impl Iterator<Item = (GlyphId, OutlineGlyph<'a>)> + 'a + Clone {
-        let len = match &self.kind {
-            OutlineCollectionKind::Glyf(glyf) => glyf.glyph_count() as u32,
-            OutlineCollectionKind::Cff(cff) => cff.glyph_count() as u32,
-            OutlineCollectionKind::Varc(varc) => varc.glyph_count(),
-            OutlineCollectionKind::None => 0,
+        let (len, base_len) = match &self.kind {
+            OutlineCollectionKind::Glyf(glyf) => (glyf.glyph_count() as u32, u32::MAX),
+            OutlineCollectionKind::Cff(cff) => (cff.glyph_count() as u32, u32::MAX),
+            OutlineCollectionKind::Varc(varc) => (varc.glyph_count(), varc.base_glyph_count()),
+            OutlineCollectionKind::None => (0, 0),
         };
         let copy = self.clone();
         (0..len).filter_map(move |gid| {
-            let gid = GlyphId::from(gid);
-            let glyph = copy.get(gid)?;
-            Some((gid, glyph))
+            let glyph = copy.get(GlyphId::from(gid))?;
+            // Past the base outlines only a composite is a glyph.
+            if gid >= base_len && !matches!(glyph.kind, OutlineKind::Varc(..)) {
+                return None;
+            }
+            Some((GlyphId::from(gid), glyph))
         })
     }
 
@@ -755,7 +758,7 @@ impl<'a> OutlineGlyphCollection<'a> {
         match &self.kind {
             OutlineCollectionKind::Glyf(glyf) => glyf.stored_glyph_count(),
             OutlineCollectionKind::Cff(cff) => cff.glyph_count() as u32,
-            OutlineCollectionKind::Varc(varc) => varc.glyph_count(),
+            OutlineCollectionKind::Varc(varc) => varc.stored_glyph_count(),
             OutlineCollectionKind::None => 0,
         }
     }

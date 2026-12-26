@@ -642,4 +642,28 @@ mod tests {
             "M12.65625,11.015625 Q11.296875,11.421875 10.078125,11.421875 Q8.140625,11.421875 6.9375,9.9375 Q5.734375,8.46875 5.734375,6.1875 L5.734375,0 L3.5625,0 L3.5625,8.421875 Q3.5625,9.328125 3.390625,10.5625 Q3.234375,11.8125 2.9375,13 L5,13 Q5.484375,11.34375 5.578125,10 L5.640625,10 Q6.25,11.25 6.828125,11.828125 Q7.40625,12.40625 8.203125,12.703125 Q9.015625,13 10.15625,13 Q11.421875,13 12.65625,13 Z"
         );
     }
+
+    // A composite needs no outline in the base table. The automatic hinter
+    // draws one that is past the outlines stored there.
+    #[test]
+    fn hint_varc_composite_past_base_outlines() {
+        let data = crate::outline::testing::font_with_composite_past_charstrings();
+        let font = FontRef::new(&data).unwrap();
+        let outlines = font.outline_glyphs();
+        let hinter = HintingInstance::new(
+            &outlines,
+            Size::new(16.0),
+            LocationRef::default(),
+            HintingOptions::default(),
+        )
+        .unwrap();
+        assert!(matches!(hinter.kind, HinterKind::Auto(_)));
+        let mut hinted = SvgPen::new();
+        outlines
+            .get(GlyphId::new(6))
+            .unwrap()
+            .draw(DrawSettings::hinted(&hinter, false), &mut hinted)
+            .unwrap();
+        assert!(!hinted.to_string().is_empty());
+    }
 }
