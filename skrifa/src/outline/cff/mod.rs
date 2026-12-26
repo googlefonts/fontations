@@ -987,6 +987,23 @@ mod tests {
                     &expected_outline.coords,
                 )
                 .unwrap();
+            // The expected outlines are extracted with a FreeType that
+            // truncates the blended coordinates of a CFF2 glyph to whole
+            // font units. At a size and at a location other than the
+            // default, FreeType has been updated to keep their fractions
+            // (https://gitlab.freedesktop.org/freetype/freetype/-/commit/6f7aa4817bfc145dccb2514314d1d6d539ded019)
+            // and so do we, so there is nothing to compare these outlines
+            // with here. `cff2_fractions_are_kept_at_a_size_and_a_location`
+            // has some from that FreeType.
+            if subfont.is_cff2
+                && size.is_some()
+                && expected_outline
+                    .coords
+                    .iter()
+                    .any(|coord| *coord != F2Dot14::ZERO)
+            {
+                continue;
+            }
             outlines
                 .draw(
                     &subfont,
