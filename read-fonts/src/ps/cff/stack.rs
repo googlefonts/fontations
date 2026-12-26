@@ -322,6 +322,27 @@ impl Stack {
         } else {
             &[]
         };
+        if active_regions.len() == region_count && region_count != 0 {
+            // Every region counts, as is usual in a font with few axes, so
+            // the deltas of a value are taken as they come.
+            let deltas = deltas
+                .chunks_exact(region_count)
+                .zip(deltas_fixed.chunks_exact(region_count));
+            for ((value, is_fixed), (deltas, deltas_fixed)) in
+                values.iter_mut().zip(values_fixed).zip(deltas)
+            {
+                let mut sum = to_fixed(*value, *is_fixed);
+                for ((delta, delta_is_fixed), region) in
+                    deltas.iter().zip(deltas_fixed).zip(active_regions)
+                {
+                    sum = sum.wrapping_add(to_fixed(*delta, *delta_is_fixed) * region.scalar);
+                }
+                *value = sum.to_bits();
+                *is_fixed = true;
+            }
+            self.top = start + target_value_count;
+            return Ok(());
+        }
         for (value_ix, (value, is_fixed)) in values.iter_mut().zip(values_fixed).enumerate() {
             let first_delta = region_count * value_ix;
             let mut sum = to_fixed(*value, *is_fixed);
@@ -573,6 +594,27 @@ mod tests {
             assert_eq!(result, expected);
             assert_eq!(stack.get_i32(0).unwrap(), 77);
         }
+    }
+
+    #[test]
+    fn blend_weighs_each_delta_by_its_region() {
+        // This coordinate will generate scalars [0.75, 0.25], so every
+        // region counts and each has its own weight.
+        // Expected values:
+        // 0: 10 + (4 * 0.75) + (-8 * 0.25) = 11
+        // 1: 20 + (-60 * 0.75) + (2 * 0.25) = -24.5
+        let coords = &[F2Dot14::from_f32(-0.625)];
+        let mut blender = example_blender(coords);
+        let mut stack = Stack::new();
+        // An operand that the blend leaves alone
+        stack.push(77).unwrap();
+        for operand in [10, 20, 4, -8, -60, 2, 2] {
+            stack.push(operand).unwrap();
+        }
+        blender.blend(&mut stack).unwrap();
+        let result: Vec<_> = stack.fixed_values().collect();
+        assert_eq!(result, [77.0, 11.0, -24.5].map(Fixed::from_f64));
+        assert_eq!(stack.get_i32(0).unwrap(), 77);
     }
 
     #[test]
