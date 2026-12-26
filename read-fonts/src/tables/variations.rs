@@ -1151,21 +1151,21 @@ impl TupleVariation<'_, GlyphDelta> {
         scalar: Fixed,
     ) -> Result<(), ReadError> {
         let (_, packed_deltas) = self.point_numbers_and_packed_deltas();
-        let mut cursor = packed_deltas.cursor();
+        let x_deltas = packed_deltas.as_bytes();
         if scalar == Fixed::ONE {
             // scalar of 1.0 is common so avoid the costly conversions and
             // multiplications per coord
-            read_dense_deltas(&mut cursor, deltas, |delta, new_delta| {
+            let y_deltas = read_dense_deltas(x_deltas, deltas, |delta, new_delta| {
                 delta.x += D::from_i32(new_delta);
             })?;
-            read_dense_deltas(&mut cursor, deltas, |delta, new_delta| {
+            read_dense_deltas(y_deltas, deltas, |delta, new_delta| {
                 delta.y += D::from_i32(new_delta);
             })?;
         } else {
-            read_dense_deltas(&mut cursor, deltas, |delta, new_delta| {
+            let y_deltas = read_dense_deltas(x_deltas, deltas, |delta, new_delta| {
                 delta.x += D::from_fixed(Fixed::from_i32(new_delta) * scalar);
             })?;
-            read_dense_deltas(&mut cursor, deltas, |delta, new_delta| {
+            read_dense_deltas(y_deltas, deltas, |delta, new_delta| {
                 delta.y += D::from_fixed(Fixed::from_i32(new_delta) * scalar);
             })?;
         }
@@ -1237,44 +1237,62 @@ impl TupleVariation<'_, GlyphDelta> {
 /// for reading deltas. It reads each typed run into a slice for processing
 /// instead of handling each delta individually with all the necessary
 /// branching that implies.
-fn read_dense_deltas<T>(
-    cursor: &mut Cursor,
-    deltas: &mut [T],
+///
+/// Reads a delta for each of `deltas` from the front of `data` and returns
+/// the data that follows them.
+#[inline(always)]
+fn read_dense_deltas<'a, T>(
+    mut data: &'a [u8],
+    mut deltas: &mut [T],
     mut f: impl FnMut(&mut T, i32),
-) -> Result<(), ReadError> {
-    let count = deltas.len();
-    let mut cur = 0;
-    while cur < count {
-        let control: u8 = cursor.read()?;
-        let value_type = DeltaRunType::new(control);
+) -> Result<&'a [u8], ReadError> {
+    while !deltas.is_empty() {
+        let (&control, values) = data.split_first().ok_or(ReadError::OutOfBounds)?;
         let run_count = ((control & DELTA_RUN_COUNT_MASK) + 1) as usize;
-        let dest = deltas
-            .get_mut(cur..cur + run_count)
+        let (dest, rest) = deltas
+            .split_at_mut_checked(run_count)
             .ok_or(ReadError::OutOfBounds)?;
-        match value_type {
-            DeltaRunType::Zero => {}
-            DeltaRunType::I8 => {
-                let packed_deltas = cursor.read_array::<i8>(run_count)?;
-                for (delta, new_delta) in dest.iter_mut().zip(packed_deltas) {
-                    f(delta, *new_delta as i32);
+        deltas = rest;
+        // Runs are short, so what is done once for each of them costs as
+        // much as what is done for each delta. Testing the two flags of the
+        // control byte is all it takes to tell the type of the run.
+        data = if control & DELTAS_ARE_ZERO == 0 {
+            if control & DELTAS_ARE_WORDS == 0 {
+                let (values, rest) = values
+                    .split_at_checked(run_count)
+                    .ok_or(ReadError::OutOfBounds)?;
+                for (delta, new_delta) in dest.iter_mut().zip(values) {
+                    f(delta, *new_delta as i8 as i32);
                 }
-            }
-            DeltaRunType::I16 => {
-                let packed_deltas = cursor.read_array::<BigEndian<i16>>(run_count)?;
-                for (delta, new_delta) in dest.iter_mut().zip(packed_deltas) {
-                    f(delta, new_delta.get() as i32);
+                rest
+            } else {
+                let (values, rest) = values
+                    .split_at_checked(run_count * 2)
+                    .ok_or(ReadError::OutOfBounds)?;
+                for (delta, new_delta) in dest.iter_mut().zip(values.chunks_exact(2)) {
+                    f(
+                        delta,
+                        i16::from_be_bytes([new_delta[0], new_delta[1]]) as i32,
+                    );
                 }
+                rest
             }
-            DeltaRunType::I32 => {
-                let packed_deltas = cursor.read_array::<BigEndian<i32>>(run_count)?;
-                for (delta, new_delta) in dest.iter_mut().zip(packed_deltas) {
-                    f(delta, new_delta.get());
-                }
+        } else if control & DELTAS_ARE_WORDS == 0 {
+            values
+        } else {
+            let (values, rest) = values
+                .split_at_checked(run_count * 4)
+                .ok_or(ReadError::OutOfBounds)?;
+            for (delta, new_delta) in dest.iter_mut().zip(values.chunks_exact(4)) {
+                f(
+                    delta,
+                    i32::from_be_bytes([new_delta[0], new_delta[1], new_delta[2], new_delta[3]]),
+                );
             }
-        }
-        cur += run_count;
+            rest
+        };
     }
-    Ok(())
+    Ok(data)
 }
 
 /// See [read_dense_deltas] docs.
@@ -2634,6 +2652,96 @@ mod tests {
             count += iter_deltas.len();
         }
         assert!(count != 0);
+    }
+
+    // Dense accumulator should scale what the iterator yields, and add it to
+    // what is there
+    #[test]
+    fn accumulate_dense_scaled() {
+        let font = FontRef::new(font_test_data::VAZIRMATN_VAR).unwrap();
+        let gvar = font.gvar().unwrap();
+        let gvar_data = gvar.glyph_variation_data(GlyphId::new(1)).unwrap().unwrap();
+        let scalar = Fixed::from_f64(0.3);
+        let mut count = 0;
+        for tuple in gvar_data.tuples() {
+            if !tuple.has_deltas_for_all_points() {
+                continue;
+            }
+            let iter_deltas = tuple
+                .deltas()
+                .map(|delta| {
+                    (
+                        Fixed::ONE + Fixed::from_i32(delta.x_delta) * scalar,
+                        Fixed::ONE + Fixed::from_i32(delta.y_delta) * scalar,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut delta_buf = vec![Point::broadcast(Fixed::ONE); iter_deltas.len()];
+            tuple
+                .accumulate_dense_deltas(&mut delta_buf, scalar)
+                .unwrap();
+            let accum_deltas = delta_buf
+                .iter()
+                .map(|delta| (delta.x, delta.y))
+                .collect::<Vec<_>>();
+            assert_eq!(iter_deltas, accum_deltas);
+            count += iter_deltas.len();
+        }
+        assert!(count != 0);
+    }
+
+    // Dense reader should match iterator for every type of run, and leave
+    // what follows the deltas
+    #[test]
+    fn read_dense_deltas_matches_iterator() {
+        for seed in 1..=64 {
+            let (mut bytes, expected) = generated_delta_stream(seed);
+            bytes.extend([0xAA, 0xBB]);
+            let mut deltas = vec![0; expected.len()];
+            let rest =
+                read_dense_deltas(&bytes, &mut deltas, |delta, new_delta| *delta += new_delta)
+                    .unwrap();
+            assert_eq!(deltas, expected, "seed={seed}");
+            assert_eq!(rest, [0xAA, 0xBB], "seed={seed}");
+        }
+    }
+
+    #[test]
+    fn read_dense_deltas_checks_bounds() {
+        const WORDS: u8 = DELTAS_ARE_WORDS;
+        const ZEROS: u8 = DELTAS_ARE_ZERO;
+        const LONGS: u8 = DELTAS_ARE_ZERO | DELTAS_ARE_WORDS;
+        fn read(data: &[u8], count: usize) -> Result<Vec<i32>, ReadError> {
+            let mut deltas = vec![0; count];
+            read_dense_deltas(data, &mut deltas, |delta, new_delta| *delta += new_delta)?;
+            Ok(deltas)
+        }
+        // nothing to read
+        assert_eq!(read(&[], 0), Ok(vec![]));
+        assert_eq!(read(&[ZEROS | 3], 0), Ok(vec![]));
+        // one run of each type
+        assert_eq!(read(&[1, 5, 0xFB], 2), Ok(vec![5, -5]));
+        assert_eq!(read(&[WORDS | 1, 1, 0, 0xFF, 0], 2), Ok(vec![256, -256]));
+        assert_eq!(read(&[ZEROS | 1], 2), Ok(vec![0, 0]));
+        assert_eq!(read(&[LONGS, 0xFF, 0xFE, 0, 0], 1), Ok(vec![-131072]));
+        // no control byte
+        assert_eq!(read(&[], 1), Err(ReadError::OutOfBounds));
+        assert_eq!(read(&[0, 5], 2), Err(ReadError::OutOfBounds));
+        // a run of each type that is longer than the deltas that remain
+        assert_eq!(read(&[2, 5, 6, 7], 2), Err(ReadError::OutOfBounds));
+        assert_eq!(
+            read(&[WORDS | 2, 0, 5, 0, 6, 0, 7], 2),
+            Err(ReadError::OutOfBounds)
+        );
+        assert_eq!(read(&[ZEROS | 2], 2), Err(ReadError::OutOfBounds));
+        assert_eq!(
+            read(&[LONGS | 1, 0, 0, 0, 5, 0, 0, 0, 6], 1),
+            Err(ReadError::OutOfBounds)
+        );
+        // a run of each type that is cut short
+        assert_eq!(read(&[1, 5], 2), Err(ReadError::OutOfBounds));
+        assert_eq!(read(&[WORDS | 1, 0, 5, 0], 2), Err(ReadError::OutOfBounds));
+        assert_eq!(read(&[LONGS, 0, 0, 5], 1), Err(ReadError::OutOfBounds));
     }
 
     // Sparse accumulator should match iterator
