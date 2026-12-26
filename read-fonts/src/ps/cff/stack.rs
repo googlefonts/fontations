@@ -29,6 +29,18 @@ pub struct Stack {
     top: usize,
 }
 
+/// Parses an integer of one, two or three bytes.
+#[inline(always)]
+fn parse_short_int(bytes: &[u8]) -> Option<(i32, usize)> {
+    Some(match *bytes {
+        [b0 @ 32..=246, ..] => (b0 as i32 - 139, 1),
+        [b0 @ 247..=250, b1, ..] => ((b0 as i32 - 247) * 256 + b1 as i32 + 108, 2),
+        [b0 @ 251..=254, b1, ..] => (-(b0 as i32 - 251) * 256 - b1 as i32 - 108, 2),
+        [28, b1, b2, ..] => (i16::from_be_bytes([b1, b2]) as i32, 3),
+        _ => return None,
+    })
+}
+
 impl Stack {
     pub fn new() -> Self {
         Self {
@@ -94,13 +106,10 @@ impl Stack {
     pub(crate) fn push_ints(&mut self, charstring: &[u8]) -> usize {
         let mut top = self.top;
         let mut pos = 0;
-        while top < MAX_STACK {
-            let (value, len) = match charstring[pos..] {
-                [b0 @ 32..=246, ..] => (b0 as i32 - 139, 1),
-                [b0 @ 247..=250, b1, ..] => ((b0 as i32 - 247) * 256 + b1 as i32 + 108, 2),
-                [b0 @ 251..=254, b1, ..] => (-(b0 as i32 - 251) * 256 - b1 as i32 - 108, 2),
-                [28, b1, b2, ..] => (i16::from_be_bytes([b1, b2]) as i32, 3),
-                _ => break,
+        while top < Self::MANY_INTS {
+            let Some((value, len)) = parse_short_int(&charstring[pos..]) else {
+                self.top = top;
+                return pos;
             };
             self.values[top] = value;
             self.value_is_fixed[top] = false;
@@ -108,7 +117,69 @@ impl Stack {
             pos += len;
         }
         self.top = top;
+        self.push_many_ints(charstring, pos)
+    }
+
+    /// The depth of the stack from which on [`push_ints`](Self::push_ints)
+    /// looks for runs of single bytes. Operators other than blends of many
+    /// regions seldom have as many operands, so most fonts do not pay for it.
+    const MANY_INTS: usize = 32;
+
+    /// Continues [`push_ints`](Self::push_ints) on a deep stack.
+    ///
+    /// In a font with many regions, most integers are deltas, and most of
+    /// those take a single byte, so runs of these are taken eight at a time.
+    #[inline(never)]
+    fn push_many_ints(&mut self, charstring: &[u8], mut pos: usize) -> usize {
+        let mut top = self.top;
+        // After a failure, there is no use in trying again before the byte
+        // that is in the way.
+        let mut try_chunk = true;
+        while top < MAX_STACK {
+            if try_chunk {
+                if let Some(chunk) = charstring[pos..].first_chunk() {
+                    if self.set_single_byte_ints(top, chunk) {
+                        top += chunk.len();
+                        pos += chunk.len();
+                        continue;
+                    }
+                }
+            }
+            let Some((value, len)) = parse_short_int(&charstring[pos..]) else {
+                break;
+            };
+            self.values[top] = value;
+            self.value_is_fixed[top] = false;
+            top += 1;
+            pos += len;
+            try_chunk = len != 1;
+        }
+        self.top = top;
         pos
+    }
+
+    /// Sets the elements from `index` on to the integers in `bytes` if each of
+    /// them takes a single byte and there is room for all.
+    #[inline(always)]
+    fn set_single_byte_ints(&mut self, index: usize, bytes: &[u8; 8]) -> bool {
+        let (Some(values), Some(is_fixed)) = (
+            self.values[index..].first_chunk_mut::<8>(),
+            self.value_is_fixed[index..].first_chunk_mut::<8>(),
+        ) else {
+            return false;
+        };
+        // Without a branch for each byte, to let the compiler use vectors
+        if !bytes
+            .iter()
+            .fold(true, |all, b0| all & (32..=246).contains(b0))
+        {
+            return false;
+        }
+        for (value, b0) in values.iter_mut().zip(bytes) {
+            *value = *b0 as i32 - 139;
+        }
+        *is_fixed = [false; 8];
+        true
     }
 
     /// Sets the element at `index` to the given `number`.
@@ -741,6 +812,54 @@ mod tests {
             let mut stack = Stack::new();
             assert_eq!(stack.push_ints(charstring), taken);
             assert_eq!(stack.len(), len);
+        }
+    }
+
+    #[test]
+    fn push_ints_takes_runs_of_single_bytes() {
+        // Runs of all lengths around the size of a chunk, with something else
+        // at each place in them
+        for len in 0..=20 {
+            for place in 0..=len {
+                for (other, value) in [(&[247u8, 5][..], Some(113)), (&[21], None), (&[], None)] {
+                    let mut charstring: Vec<u8> = (0..len).map(|i| 32 + 11 * i as u8).collect();
+                    let mut expected: Vec<i32> = (0..len).map(|i| 11 * i as i32 - 107).collect();
+                    charstring.splice(place..place, other.iter().copied());
+                    let mut taken = charstring.len();
+                    if let Some(value) = value {
+                        expected.insert(place, value);
+                    } else if !other.is_empty() {
+                        expected.truncate(place);
+                        taken = place;
+                    }
+                    let mut stack = Stack::new();
+                    // Leave fixed point values behind, which must not matter
+                    for _ in 0..30 {
+                        stack.push(Fixed::ONE).unwrap();
+                    }
+                    stack.clear();
+                    assert_eq!(stack.push_ints(&charstring), taken);
+                    let ints: Vec<_> = (0..stack.len())
+                        .map(|i| stack.get_i32(i).unwrap())
+                        .collect();
+                    assert_eq!(ints, expected);
+                }
+            }
+        }
+        // The first and last bytes of that kind, and those next to them. Two
+        // of the last make one integer.
+        for (byte, expected) in [
+            (31, &[][..]),
+            (32, &[-107; 8]),
+            (246, &[107; 8]),
+            (247, &[355; 4]),
+        ] {
+            let mut stack = Stack::new();
+            stack.push_ints(&[byte; 8]);
+            let ints: Vec<_> = (0..stack.len())
+                .map(|i| stack.get_i32(i).unwrap())
+                .collect();
+            assert_eq!(ints, expected);
         }
     }
 
