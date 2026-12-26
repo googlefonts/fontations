@@ -1,11 +1,12 @@
 //! Support for the dictionary and charstring blend operator.
 
+use alloc::sync::Arc;
 use font_types::{BigEndian, F2Dot14, Fixed};
 use smallvec::SmallVec;
 
 use super::stack::Stack;
 use crate::model::Error;
-use crate::tables::variations::{ItemVariationData, ItemVariationStore};
+use crate::tables::variations::{ItemVariationData, ItemVariationStore, VariationRegion};
 
 /// The number of active regions that are stored without allocation.
 ///
@@ -14,6 +15,45 @@ use crate::tables::variations::{ItemVariationData, ItemVariationStore};
 /// but each use of a part leaves most of the axes at zero: with 16 such axes
 /// and a weight axis, up to 33 regions are active.
 const INLINE_ACTIVE_REGIONS: usize = 64;
+
+/// The axes that the regions of a variation store depend on.
+///
+/// In a font with many axes, most regions depend on one or two of them. With
+/// this, finding the scalar of such a region reads those axes only.
+#[derive(Clone)]
+pub struct RegionAxes(Arc<[[u16; 2]]>);
+
+impl RegionAxes {
+    /// Fills the second place for a region that depends on one axis, and
+    /// both for one that depends on none.
+    const NONE: u16 = u16::MAX;
+    /// Fills both places for a region that depends on more than two axes.
+    const MANY: u16 = u16::MAX - 1;
+
+    /// Finds the axes for all regions of the store.
+    ///
+    /// Returns `None` if the store has so few axes that this would not help.
+    pub fn new(store: &ItemVariationStore) -> Option<Self> {
+        let list = store.variation_region_list().ok()?;
+        if list.axis_count() <= 2 || list.axis_count() >= Self::MANY {
+            return None;
+        }
+        let axes_of = |region: Result<VariationRegion, _>| {
+            let Ok(region) = region else {
+                return [Self::MANY; 2];
+            };
+            let mut result = [Self::NONE; 2];
+            for (i, axis) in region.active_axes().enumerate() {
+                match result.get_mut(i) {
+                    Some(place) => *place = axis as u16,
+                    None => return [Self::MANY; 2],
+                }
+            }
+            result
+        };
+        Some(Self(list.variation_regions().iter().map(axes_of).collect()))
+    }
+}
 
 /// A region with a non-zero scalar.
 #[derive(Copy, Clone)]
@@ -41,6 +81,7 @@ pub struct BlendState<'a> {
     // The following are dependent on the current `store_index`
     data: Option<ItemVariationData<'a>>,
     region_indices: &'a [BigEndian<u16>],
+    region_axes: &'a [[u16; 2]],
 }
 
 impl<'a> BlendState<'a> {
@@ -55,9 +96,17 @@ impl<'a> BlendState<'a> {
             store_index,
             data: None,
             region_indices: &[],
+            region_axes: &[],
         };
         state.update_variation_data()?;
         Ok(state)
+    }
+
+    /// Uses the given axes, which must be those of the regions of the same
+    /// store.
+    pub fn with_region_axes(mut self, region_axes: Option<&'a RegionAxes>) -> Self {
+        self.region_axes = region_axes.map(|axes| &*axes.0).unwrap_or_default();
+        self
     }
 
     /// Sets the active variation store index.
@@ -93,10 +142,16 @@ impl<'a> BlendState<'a> {
         active_regions.clear();
         let regions = self.store.variation_region_list()?.variation_regions();
         for (position, region_ix) in self.region_indices.iter().enumerate() {
-            let scalar = regions
-                .get(region_ix.get() as usize)
-                .map_err(|_| Error::Malformed)?
-                .compute_scalar(self.coords);
+            let region_ix = region_ix.get() as usize;
+            let region = regions.get(region_ix).map_err(|_| Error::Malformed)?;
+            let scalar = match self.region_axes.get(region_ix) {
+                Some(axes) if axes[0] != RegionAxes::MANY => {
+                    let axes = axes.iter().copied();
+                    let axes = axes.take_while(|axis| *axis != RegionAxes::NONE);
+                    region.compute_scalar_for_axes(self.coords, axes)
+                }
+                _ => region.compute_scalar(self.coords),
+            };
             if scalar != Fixed::ZERO {
                 active_regions.push(ActiveRegion {
                     index: position as u16,
@@ -261,8 +316,17 @@ mod test {
     /// Builds a store with one axis, the given regions as (start, peak, end),
     /// and one variation data for each list of region indices.
     fn make_ivs(regions: &[[f32; 3]], region_indices: &[&[u16]]) -> BeBuffer {
+        make_ivs_with_axes(regions.iter().map(std::slice::from_ref), 1, region_indices)
+    }
+
+    /// As [`make_ivs`], with a (start, peak, end) for each axis of a region.
+    fn make_ivs_with_axes<'a>(
+        regions: impl ExactSizeIterator<Item = &'a [[f32; 3]]>,
+        axis_count: u16,
+        region_indices: &[&[u16]],
+    ) -> BeBuffer {
         let header_len = 8 + 4 * region_indices.len() as u32;
-        let region_list_len = 4 + 6 * regions.len() as u32;
+        let region_list_len = 4 + 6 * axis_count as u32 * regions.len() as u32;
         let mut buf = BeBuffer::new()
             .push(1u16) // format
             .push(header_len) // variationRegionListOffset
@@ -273,9 +337,12 @@ mod test {
             data_offset += 6 + 2 * indices.len() as u32;
         }
         // VariationRegionList
-        buf = buf.push(1u16).push(regions.len() as u16);
-        for coord in regions.iter().flatten() {
-            buf = buf.push(F2Dot14::from_f32(*coord));
+        buf = buf.push(axis_count).push(regions.len() as u16);
+        for region in regions {
+            assert_eq!(region.len(), axis_count as usize);
+            for coord in region.iter().flatten() {
+                buf = buf.push(F2Dot14::from_f32(*coord));
+            }
         }
         // ItemVariationData, each without items
         for indices in region_indices {
@@ -315,6 +382,64 @@ mod test {
         // ... and every region still has a scalar
         let scalars: Vec<_> = state.scalars().unwrap().map(Result::unwrap).collect();
         assert_eq!(scalars, [half, Fixed::ZERO, Fixed::ONE]);
+    }
+
+    #[test]
+    fn region_axes_do_not_change_scalars() {
+        const OFF: [f32; 3] = [0.0; 3];
+        const UP: [f32; 3] = [0.0, 1.0, 1.0];
+        const DOWN: [f32; 3] = [-1.0, -1.0, 0.0];
+        const MIDDLE: [f32; 3] = [0.25, 0.5, 0.75];
+        // The peak is not within the range, so the axis has no effect
+        const INVALID: [f32; 3] = [0.5, 0.25, 1.0];
+        let regions = [
+            [OFF, OFF, OFF, OFF],
+            [UP, OFF, OFF, OFF],
+            [OFF, OFF, OFF, DOWN],
+            [OFF, UP, OFF, MIDDLE],
+            [INVALID, OFF, DOWN, OFF],
+            [UP, MIDDLE, OFF, DOWN],
+            [UP, UP, MIDDLE, UP],
+        ];
+        let indices: Vec<u16> = (0..regions.len() as u16).rev().collect();
+        let buf = make_ivs_with_axes(regions.iter().map(|region| &region[..]), 4, &[&indices]);
+        let ivs = ItemVariationStore::read(FontData::new(buf.data())).unwrap();
+        let region_axes = RegionAxes::new(&ivs).unwrap();
+        const NONE: u16 = RegionAxes::NONE;
+        const MANY: u16 = RegionAxes::MANY;
+        assert_eq!(
+            region_axes.0[..],
+            [
+                [NONE, NONE],
+                [0, NONE],
+                [3, NONE],
+                [1, 3],
+                [0, 2],
+                [MANY, MANY],
+                [MANY, MANY],
+            ]
+        );
+        let values = [-1.0, -0.3, 0.0, 0.25, 0.4, 0.5, 0.7, 1.0].map(F2Dot14::from_f32);
+        let mut most_active = 0;
+        for i in 0..values.len().pow(4) {
+            let coords: [_; 4] = std::array::from_fn(|axis| {
+                values[i / values.len().pow(axis as u32) % values.len()]
+            });
+            // Missing coordinates are zero
+            for coords in [&coords[..], &coords[..2]] {
+                let plain = BlendState::new(ivs.clone(), coords, 0).unwrap();
+                let expected = active_regions(&plain);
+                let indexed = plain.with_region_axes(Some(&region_axes));
+                assert_eq!(active_regions(&indexed), expected);
+                most_active = most_active.max(expected.len());
+            }
+        }
+        assert_eq!(most_active, 5);
+    }
+
+    #[test]
+    fn no_region_axes_for_few_axes() {
+        assert!(RegionAxes::new(&example_ivs()).is_none());
     }
 
     #[test]

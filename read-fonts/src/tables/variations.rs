@@ -1691,6 +1691,41 @@ impl ItemVariationStore<'_> {
     }
 }
 
+impl RegionAxisCoordinates {
+    /// Returns `scalar` multiplied by the factor of this axis, which has a
+    /// peak other than zero, or `None` if the factor is zero.
+    #[inline(always)]
+    fn apply(&self, coord: F2Dot14, scalar: Fixed) -> Option<Fixed> {
+        let peak = self.peak_coord();
+        // A coordinate pinned to the peak contributes a factor of one,
+        // whatever the rest of the axis says: if the axis is invalid or
+        // the peak sits at an edge, the scalar stays the same on every
+        // path below.
+        if coord == peak {
+            return Some(scalar);
+        }
+        let start = self.start_coord();
+        let end = self.end_coord();
+        if start > peak || peak > end || start < F2Dot14::ZERO && end > F2Dot14::ZERO {
+            return Some(scalar);
+        }
+        // The factor is also zero at the start and at the end. In a font
+        // with many axes, most of them are at zero, where most regions
+        // start or end.
+        if coord <= start || coord >= end {
+            return None;
+        }
+        let (coord, peak) = (coord.to_fixed(), peak.to_fixed());
+        Some(if coord < peak {
+            let start = start.to_fixed();
+            scalar.mul_div(coord - start, peak - start)
+        } else {
+            let end = end.to_fixed();
+            scalar.mul_div(end - coord, end - peak)
+        })
+    }
+}
+
 impl<'a> VariationRegion<'a> {
     /// Computes the region scalar in floating point, without quantizing each
     /// intermediate product to 16.16 precision.
@@ -1747,35 +1782,44 @@ impl<'a> VariationRegion<'a> {
     /// Computes a scalar value for this region and the specified
     /// normalized variation coordinates.
     pub fn compute_scalar(&self, coords: &[F2Dot14]) -> Fixed {
-        const ZERO: Fixed = Fixed::ZERO;
         let mut scalar = Fixed::ONE;
-        for (i, peak, axis_coords) in self.active_region_axes() {
-            // A coordinate pinned to the peak contributes a factor of one,
-            // whatever the rest of the axis says: if the axis is invalid or
-            // the peak sits at an edge, the outcome is `continue` on every
-            // path below. Checking it first, in raw 2.14, skips the start
-            // and end reads and their conversions for the common case of an
-            // instance sitting on a region's corner.
-            let raw_coord = coords.get(i).copied().unwrap_or_default();
-            if raw_coord == peak {
-                continue;
-            }
-            let peak = peak.to_fixed();
-            let start = axis_coords.start_coord.get().to_fixed();
-            let end = axis_coords.end_coord.get().to_fixed();
-            if start > peak || peak > end || start < ZERO && end > ZERO {
-                continue;
-            }
-            let coord = raw_coord.to_fixed();
-            if coord < start || coord > end {
-                return ZERO;
-            } else if coord < peak {
-                scalar = scalar.mul_div(coord - start, peak - start);
-            } else {
-                scalar = scalar.mul_div(end - coord, end - peak);
+        for (i, _, axis) in self.active_region_axes() {
+            let coord = coords.get(i).copied().unwrap_or_default();
+            match axis.apply(coord, scalar) {
+                Some(product) => scalar = product,
+                None => return Fixed::ZERO,
             }
         }
         scalar
+    }
+
+    /// Computes the scalar of a region that depends on no other axes than
+    /// the given ones, which are in order.
+    #[inline(always)]
+    pub(crate) fn compute_scalar_for_axes(
+        &self,
+        coords: &[F2Dot14],
+        axes: impl Iterator<Item = u16>,
+    ) -> Fixed {
+        let region_axes = self.region_axes();
+        let mut scalar = Fixed::ONE;
+        for i in axes {
+            let i = i as usize;
+            let Some(axis) = region_axes.get(i) else {
+                continue;
+            };
+            let coord = coords.get(i).copied().unwrap_or_default();
+            match axis.apply(coord, scalar) {
+                Some(product) => scalar = product,
+                None => return Fixed::ZERO,
+            }
+        }
+        scalar
+    }
+
+    /// Returns the axes that the region depends on, in order.
+    pub(crate) fn active_axes(&self) -> impl Iterator<Item = usize> + 'a {
+        self.active_region_axes().map(|(i, ..)| i)
     }
 
     fn active_region_axes(
