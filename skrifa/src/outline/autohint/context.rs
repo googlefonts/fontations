@@ -161,7 +161,8 @@ impl AutohintContext for FontRefContext<'_> {
 
     fn glyph_count(&self) -> u32 {
         // The style table is sized by the glyph count, which a font can
-        // overstate; it never needs more entries than there are outlines.
+        // overstate; it never needs more entries than there are outlines
+        // and VARC composites, which reach to the end of the coverage table.
         self.font
             .selected_maxp()
             .map(|maxp| maxp.num_glyphs())
@@ -321,7 +322,8 @@ impl AutohintContext for FontContext<'_> {
 
     fn glyph_count(&self) -> u32 {
         // The style table is sized by the glyph count, which a font can
-        // overstate; it never needs more entries than there are outlines.
+        // overstate; it never needs more entries than there are outlines
+        // and VARC composites, which reach to the end of the coverage table.
         let stored = match self.outlines.underlying_source() {
             Some(OutlineSource::Glyf) => self
                 .font

@@ -175,23 +175,42 @@ where
 /// Returns a `CFF2` font with a `VARC` composite that is past its
 /// charstrings: glyph 6 draws glyph 1, and the table stores glyphs 0 to 5.
 pub fn font_with_composite_past_charstrings() -> Vec<u8> {
+    font_with_composites(&[6], 7)
+}
+
+/// Returns a `CFF2` font that stores glyphs 0 to 5 and has `num_glyphs`
+/// glyphs, with a `VARC` table that makes each of `composites` draw glyph 1.
+///
+/// `composites` must be in increasing order.
+pub fn font_with_composites(composites: &[u16], num_glyphs: u16) -> Vec<u8> {
     let base = raw::FontRef::new(font_test_data::CANTARELL_VF_TRIMMED).unwrap();
+    let count = composites.len();
+    let coverage_len = 4 + 2 * count;
     #[rustfmt::skip]
-    let varc: &[u8] = &[
+    let mut varc = vec![
         0, 1, 0, 0,  // version 1.0
         0, 0, 0, 24, // coverage
         0, 0, 0, 0,  // no variation store
         0, 0, 0, 0,  // no conditions
         0, 0, 0, 0,  // no axis indices
-        0, 0, 0, 30, // composites
-        // Coverage, format 1: glyph 6
-        0, 1, 0, 1, 0, 6,
-        // Composites: an index of one, which has one component
-        0, 0, 0, 1, 1, 1, 4,
-        // No flags, glyph 1
-        0, 0, 1,
     ];
-    let maxp = font_test_data::extended::maxp(7, false);
+    // Composites follow the coverage table
+    varc.extend_from_slice(&(24 + coverage_len as u32).to_be_bytes());
+    // Coverage, format 1
+    varc.extend_from_slice(&[0, 1]);
+    varc.extend_from_slice(&(count as u16).to_be_bytes());
+    for glyph in composites {
+        varc.extend_from_slice(&glyph.to_be_bytes());
+    }
+    // Composites: an index of three bytes each, with offsets of one byte
+    varc.extend_from_slice(&(count as u32).to_be_bytes());
+    varc.push(1);
+    varc.extend((0..=count).map(|i| 1 + 3 * i as u8));
+    for _ in composites {
+        // One component: no flags, glyph 1
+        varc.extend_from_slice(&[0, 0, 1]);
+    }
+    let maxp = font_test_data::extended::maxp(num_glyphs.into(), false);
     let mut tables: Vec<([u8; 4], &[u8])> = base
         .table_directory()
         .table_records()
@@ -202,7 +221,7 @@ pub fn font_with_composite_past_charstrings() -> Vec<u8> {
             Some((record.tag().to_be_bytes(), data.as_bytes()))
         })
         .collect();
-    tables.push((*b"VARC", varc));
+    tables.push((*b"VARC", &varc));
     tables.push((*b"maxp", &maxp));
     font_test_data::extended::font(&tables)
 }

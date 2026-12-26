@@ -218,7 +218,18 @@ impl<'a> Outlines<'a> {
     /// The number of glyphs: those of the base table and the composites,
     /// which need no entry there.
     pub fn glyph_count(&self) -> u32 {
-        self.base.glyph_count().max(composites_end(&self.coverage))
+        let base = self.base.glyph_count();
+        // A coverage table can name a glyph the font does not have.
+        let declared = self
+            .font()
+            .selected_maxp()
+            .map_or(base, |maxp| maxp.num_glyphs());
+        base.max(composites_end(&self.coverage).min(declared))
+    }
+
+    /// The number of glyphs the base table yields.
+    pub(crate) fn base_glyph_count(&self) -> u32 {
+        self.base.glyph_count()
     }
 
     /// The number of glyphs the outline data can describe, which may be
@@ -960,6 +971,28 @@ mod tests {
         assert_eq!(outlines.stored_glyph_count(), 7);
         let collection = crate::outline::OutlineGlyphCollection::new(&font);
         assert_eq!(collection.iter().last().unwrap().0, GlyphId::new(6));
+    }
+
+    // Past the base outlines, an ID that the coverage table does not name is
+    // no glyph, and neither is one past the glyph count of the font.
+    #[test]
+    fn iter_yields_only_glyphs_past_base_outlines() {
+        let glyphs = |composites: &[u16], num_glyphs| {
+            let data = crate::outline::testing::font_with_composites(composites, num_glyphs);
+            let font = FontRef::new(&data).unwrap();
+            let count = Outlines::new(&font).unwrap().glyph_count();
+            let ids = crate::outline::OutlineGlyphCollection::new(&font)
+                .iter()
+                .map(|(glyph_id, _)| glyph_id.to_u32())
+                .collect::<Vec<_>>();
+            (count, ids)
+        };
+        // Glyphs 7 and 8 have neither a charstring nor a composite
+        assert_eq!(glyphs(&[6, 9], 10), (10, vec![0, 1, 2, 3, 4, 5, 6, 9]));
+        // Glyph 100 is past the glyph count
+        assert_eq!(glyphs(&[6, 100], 7), (7, vec![0, 1, 2, 3, 4, 5, 6]));
+        // A composite among the base outlines is a glyph as before
+        assert_eq!(glyphs(&[2, 6], 7), (7, vec![0, 1, 2, 3, 4, 5, 6]));
     }
 
     fn assert_close(actual: f32, expected: f32) {
