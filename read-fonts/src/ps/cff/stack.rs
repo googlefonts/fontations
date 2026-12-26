@@ -347,6 +347,26 @@ impl Stack {
             self.top = start + target_value_count;
             return Ok(());
         }
+        // Deltas are integers in most fonts. The product of an integer and a
+        // scalar needs no rounding, so it takes a single multiplication. With
+        // few regions, that does not make up for looking at all deltas first.
+        let all_ints = || !deltas_fixed.iter().fold(false, |any, fixed| any | fixed);
+        if region_count >= 8 && all_ints() {
+            for (value_ix, (value, is_fixed)) in values.iter_mut().zip(values_fixed).enumerate() {
+                let first_delta = region_count * value_ix;
+                let deltas = &deltas[first_delta..first_delta + region_count];
+                let mut sum = to_fixed(*value, *is_fixed).to_bits();
+                for region in active_regions {
+                    // As in `Fixed::from_i32`, only the low 16 bits count
+                    let delta = deltas[region.index as usize] as i16 as i32;
+                    sum = sum.wrapping_add(delta.wrapping_mul(region.scalar.to_bits()));
+                }
+                *value = sum;
+                *is_fixed = true;
+            }
+            self.top = start + target_value_count;
+            return Ok(());
+        }
         for (value_ix, (value, is_fixed)) in values.iter_mut().zip(values_fixed).enumerate() {
             let first_delta = region_count * value_ix;
             let mut sum = to_fixed(*value, *is_fixed);
@@ -619,6 +639,47 @@ mod tests {
         let result: Vec<_> = stack.fixed_values().collect();
         assert_eq!(result, [77.0, 11.0, -24.5].map(Fixed::from_f64));
         assert_eq!(stack.get_i32(0).unwrap(), 77);
+    }
+
+    #[test]
+    fn blend_integers_as_fixed() {
+        // Integer deltas give the same result as the same numbers in fixed
+        // point, for any scalars and any choice of regions
+        const REGION_COUNT: usize = 9;
+        let deltas = [1, -1, 107, -32768, 32767, 1131, 0, -500, 3];
+        let scalars = [1, 0x7FFF, 0x8000, 0x8001, 0xFFFF, 0x10000, 12345, 54321, 99];
+        for active in 0..1usize << REGION_COUNT {
+            let active_regions: Vec<_> = (0..REGION_COUNT)
+                .filter(|index| active >> index & 1 != 0)
+                .map(|index| ActiveRegion {
+                    index: index as u16,
+                    scalar: Fixed::from_bits(scalars[index]),
+                })
+                .collect();
+            let blend = |as_fixed: bool| {
+                let mut stack = Stack::new();
+                // An operand that the blend leaves alone, then two values
+                for value in [77, 10, -20] {
+                    stack.push(value).unwrap();
+                }
+                for delta in deltas.iter().chain(deltas.iter().rev()) {
+                    if as_fixed {
+                        stack.push(Fixed::from_i32(*delta)).unwrap();
+                    } else {
+                        stack.push(*delta).unwrap();
+                    }
+                }
+                stack.push(2).unwrap();
+                stack
+                    .apply_blend(REGION_COUNT, || Ok(&active_regions))
+                    .unwrap();
+                assert_eq!(stack.get_i32(0).unwrap(), 77);
+                stack.fixed_values().collect::<Vec<_>>()
+            };
+            let blended = blend(false);
+            assert_eq!(blended.len(), 3);
+            assert_eq!(blended, blend(true), "regions {active:b}");
+        }
     }
 
     #[test]
