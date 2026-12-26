@@ -422,6 +422,20 @@ impl<'a> Evaluator<'a> {
         let mut cursor = crate::FontData::new(charstring_data).cursor();
         let mut seen_endchar = false;
         while cursor.remaining_bytes() != 0 {
+            // Most of a charstring is integer operands, so push those that
+            // come next in one go. Each counts as an operation.
+            let stack_len = self.stack.len();
+            let int_bytes = cursor
+                .remaining()
+                .map_or(0, |rest| self.stack.push_ints(rest.as_bytes()));
+            if int_bytes != 0 {
+                cursor.advance_by(int_bytes);
+                self.ops_done += (self.stack.len() - stack_len) as u32;
+                if self.ops_done > MAX_OPERATIONS {
+                    return Err(Error::LimitExceeded);
+                }
+                continue;
+            }
             self.ops_done += 1;
             if self.ops_done > MAX_OPERATIONS {
                 return Err(Error::LimitExceeded);
@@ -2356,6 +2370,74 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::LimitExceeded));
+    }
+
+    #[test]
+    fn operation_limit_counts_integers() {
+        // Three integers and a reserved operator, which clears the stack:
+        // four operations
+        let group = [139u8, 247, 0, 28, 0, 1, 0];
+        let mut charstring = group.repeat(MAX_OPERATIONS as usize / 4);
+        let mut commands = CaptureCommandSink::default();
+        // This one should succeed
+        evaluate(
+            &NullContext(CharstringKind::Type2),
+            None,
+            &charstring,
+            &mut commands,
+        )
+        .unwrap();
+        // And one more integer should fail, though no operator follows it
+        charstring.push(139);
+        let err = evaluate(
+            &NullContext(CharstringKind::Type2),
+            None,
+            &charstring,
+            &mut commands,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::LimitExceeded));
+    }
+
+    #[test]
+    fn integers_past_stack_limit() {
+        // As many integers as the stack holds, then a reserved operator,
+        // which clears it
+        let mut charstring = vec![139u8; 513];
+        charstring.push(0);
+        let mut commands = CaptureCommandSink::default();
+        evaluate(
+            &NullContext(CharstringKind::Type2),
+            None,
+            &charstring,
+            &mut commands,
+        )
+        .unwrap();
+        // One more integer than that should fail
+        charstring.insert(0, 139);
+        let err = evaluate(
+            &NullContext(CharstringKind::Type2),
+            None,
+            &charstring,
+            &mut commands,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::LimitExceeded));
+    }
+
+    #[test]
+    fn integer_cut_short() {
+        // A two byte and a three byte integer that lack their last byte
+        for charstring in [&[139u8, 247][..], &[139, 28, 1], &[251], &[28]] {
+            let mut commands = CaptureCommandSink::default();
+            assert!(evaluate(
+                &NullContext(CharstringKind::Type2),
+                None,
+                charstring,
+                &mut commands,
+            )
+            .is_err());
+        }
     }
 
     #[test]

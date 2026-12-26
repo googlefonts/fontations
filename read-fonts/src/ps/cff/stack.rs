@@ -78,6 +78,35 @@ impl Stack {
         }
     }
 
+    /// Pushes the integers that `charstring` begins with, and returns the
+    /// number of bytes they take.
+    ///
+    /// This takes the integers of one, two and three bytes. It ends at any
+    /// other byte, at an integer that is cut short, and when the stack is
+    /// full, leaving each of those to the caller.
+    ///
+    /// See "3.2 Charstring Number Encoding" <https://adobe-type-tools.github.io/font-tech-notes/pdfs/5177.Type2.pdf#page=12>
+    #[inline]
+    pub(crate) fn push_ints(&mut self, charstring: &[u8]) -> usize {
+        let mut top = self.top;
+        let mut pos = 0;
+        while top < MAX_STACK {
+            let (value, len) = match charstring[pos..] {
+                [b0 @ 32..=246, ..] => (b0 as i32 - 139, 1),
+                [b0 @ 247..=250, b1, ..] => ((b0 as i32 - 247) * 256 + b1 as i32 + 108, 2),
+                [b0 @ 251..=254, b1, ..] => (-(b0 as i32 - 251) * 256 - b1 as i32 - 108, 2),
+                [28, b1, b2, ..] => (i16::from_be_bytes([b1, b2]) as i32, 3),
+                _ => break,
+            };
+            self.values[top] = value;
+            self.value_is_fixed[top] = false;
+            top += 1;
+            pos += len;
+        }
+        self.top = top;
+        pos
+    }
+
     /// Sets the element at `index` to the given `number`.
     pub fn set(&mut self, index: usize, number: impl Into<Number>) -> Result<(), Error> {
         if index >= self.top {
@@ -590,6 +619,89 @@ mod tests {
         stack.clear();
         stack.push(3).unwrap();
         assert!(stack.apply_blend(&mut blend_state).is_err());
+    }
+
+    #[test]
+    fn push_ints() {
+        let mut stack = Stack::new();
+        #[rustfmt::skip]
+        let charstring = [
+            32, 139, 246, // -107, 0, 107
+            247, 0, 250, 255, // 108, 1131
+            251, 0, 254, 255, // -108, -1131
+            28, 0x80, 0x00, 28, 0x7F, 0xFF, 28, 0xFF, 0xFF, // -32768, 32767, -1
+            21, 139, // an operator, then more
+        ];
+        assert_eq!(stack.push_ints(&charstring), charstring.len() - 2);
+        let expected = [-107, 0, 107, 108, 1131, -108, -1131, -32768, 32767, -1];
+        assert_eq!(stack.len(), expected.len());
+        for (i, value) in expected.iter().enumerate() {
+            assert_eq!(stack.get_i32(i).unwrap(), *value);
+        }
+        // Nothing to take at an operator, at a 16.16 number, or at the end
+        for rest in [&[21u8, 139][..], &[255, 0, 1, 0, 0], &[]] {
+            assert_eq!(stack.push_ints(rest), 0);
+        }
+        assert_eq!(stack.len(), expected.len());
+    }
+
+    #[test]
+    fn push_ints_agrees_with_parse_int() {
+        use crate::ps::num::parse_int;
+        // Each integer is followed by an operator
+        let check = |charstring: &[u8]| {
+            let mut cursor = FontData::new(&charstring[1..]).cursor();
+            let expected = parse_int(&mut cursor, charstring[0]).unwrap();
+            let mut stack = Stack::new();
+            assert_eq!(stack.push_ints(charstring), charstring.len() - 1);
+            assert_eq!(stack.len(), 1);
+            assert_eq!(stack.get_i32(0).unwrap(), expected, "{charstring:?}");
+        };
+        for b0 in 32..=246 {
+            check(&[b0, 21]);
+        }
+        for b0 in 247..=254 {
+            for b1 in 0..=255 {
+                check(&[b0, b1, 21]);
+            }
+        }
+        for b1 in 0..=255 {
+            for b2 in [0, 1, 127, 128, 255] {
+                check(&[28, b1, b2, 21]);
+            }
+        }
+    }
+
+    #[test]
+    fn push_ints_stops_at_cut_integer() {
+        for (charstring, taken, len) in [
+            (&[139u8, 247][..], 1, 1),
+            (&[139, 251], 1, 1),
+            (&[139, 28], 1, 1),
+            (&[139, 28, 1], 1, 1),
+            (&[247], 0, 0),
+            (&[28, 1], 0, 0),
+        ] {
+            let mut stack = Stack::new();
+            assert_eq!(stack.push_ints(charstring), taken);
+            assert_eq!(stack.len(), len);
+        }
+    }
+
+    #[test]
+    fn push_ints_stops_at_full_stack() {
+        let mut stack = Stack::new();
+        stack.push(Fixed::ONE).unwrap();
+        let charstring = [140u8; MAX_STACK + 10];
+        assert_eq!(stack.push_ints(&charstring), MAX_STACK - 1);
+        assert_eq!(stack.len(), MAX_STACK);
+        assert_eq!(stack.get_fixed(0).unwrap(), Fixed::ONE);
+        assert_eq!(stack.get_i32(MAX_STACK - 1).unwrap(), 1);
+        assert_eq!(stack.push_ints(&charstring), 0);
+        // A two byte integer does not fit either
+        stack.drop(1);
+        assert_eq!(stack.push_ints(&[247, 0, 247, 0]), 2);
+        assert_eq!(stack.len(), MAX_STACK);
     }
 
     #[test]
