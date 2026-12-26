@@ -815,9 +815,66 @@ impl<'a> Iterator for TupleVariationHeaderIter<'a> {
     }
 }
 
+/// The nonzero axes of a shared peak, in tuple order. A zero first
+/// peak leaves the tuple to the general path. A zero second peak means
+/// the tuple varies along just one axis.
+#[derive(Default)]
+pub(crate) struct SharedPeak {
+    axes: [u16; 2],
+    peaks: [i16; 2],
+    reciprocals: [u64; 2],
+}
+
+impl SharedPeak {
+    pub(crate) fn new(tuple: Tuple<'_>) -> Self {
+        let mut result = Self::default();
+        let mut count = 0;
+        for (axis, value) in tuple.values.iter().enumerate() {
+            let peak = value.get().to_bits();
+            if peak == 0 {
+                continue;
+            }
+            if count == 2 {
+                return Self::default();
+            }
+            result.axes[count] = axis as u16;
+            result.peaks[count] = peak;
+            result.reciprocals[count] = (1_u64 << 47).div_ceil(peak.unsigned_abs() as u64);
+            count += 1;
+        }
+        result
+    }
+
+    #[inline(always)]
+    fn scalar(&self, coords: &[F2Dot14]) -> Option<Fixed> {
+        let mut scalar = self.apply(0, Fixed::ONE.to_bits() as u64, coords)?;
+        if self.peaks[1] != 0 {
+            scalar = self.apply(1, scalar, coords)?;
+        }
+        (scalar != 0).then_some(Fixed::from_bits(scalar as i32))
+    }
+
+    #[inline(always)]
+    fn apply(&self, i: usize, scalar: u64, coords: &[F2Dot14]) -> Option<u64> {
+        let coord = coords.get(self.axes[i] as usize)?.to_bits();
+        let peak = self.peaks[i];
+        if coord == 0 || (coord ^ peak) < 0 || coord.unsigned_abs() > peak.unsigned_abs() {
+            return None;
+        }
+        // Round scalar * |coord| / |peak| exactly as Fixed::mul_div does.
+        // The numerator is at most 2^16 * 2^15. Rounding the reciprocal
+        // up at 47 bits adds less than 2^-16 to the quotient. A value
+        // below a half-integer is at least 1/(2*|peak|) >= 2^-16 away,
+        // and ties round up. The product fits since |coord| <= |peak|.
+        let product = scalar * coord.unsigned_abs() as u64 * self.reciprocals[i];
+        Some((product + (1 << 46)) >> 47)
+    }
+}
+
 #[derive(Clone)]
 pub struct TupleVariationData<'a, T> {
     pub(crate) axis_count: u16,
+    pub(crate) shared_peaks: &'a [SharedPeak],
     pub(crate) shared_tuples: Option<ComputedArray<'a, Tuple<'a>>>,
     pub(crate) shared_point_numbers: Option<PackedPointNumbers<'a>>,
     pub(crate) tuple_count: TupleVariationCount,
@@ -985,6 +1042,7 @@ where
                     &self.parent.shared_tuples,
                     self.coords,
                     self.scalars,
+                    self.parent.shared_peaks,
                 ) else {
                     continue;
                 };
@@ -1433,7 +1491,14 @@ fn compute_scalar<'a>(
     let intermediate = header.intermediate_tuples();
     let peak = if let Some(shared_index) = tuple_idx.tuple_records_index() {
         if intermediate.is_none() {
-            return shared_peak_scalar(shared_index, axis_count, shared_tuples, coords, scalars);
+            return shared_peak_scalar(
+                shared_index,
+                axis_count,
+                shared_tuples,
+                coords,
+                scalars,
+                &[],
+            );
         }
         shared_tuples.as_ref()?.get(shared_index as usize).ok()?
     } else {
@@ -1457,6 +1522,7 @@ fn shared_peak_scalar<'a>(
     shared_tuples: &Option<ComputedArray<'a, Tuple<'a>>>,
     coords: &[F2Dot14],
     scalars: &[Fixed],
+    shared_peaks: &[SharedPeak],
 ) -> Option<Fixed> {
     // A shared peak with no range of its own has the same scalar
     // wherever it is named, so a cached value applies.
@@ -1465,6 +1531,11 @@ fn shared_peak_scalar<'a>(
             return (*scalar != Fixed::ZERO).then_some(*scalar);
         }
         _ => {}
+    }
+    if let Some(peak) = shared_peaks.get(shared_index as usize) {
+        if peak.peaks[0] != 0 {
+            return peak.scalar(coords);
+        }
     }
     let peak = shared_tuples.as_ref()?.item_bytes(shared_index as usize)?;
     if peak.len() != axis_count * F2Dot14::RAW_BYTE_LEN {
@@ -2399,12 +2470,48 @@ mod tests {
                     expected,
                     "peak {peak:?} coords {coords:?}"
                 );
+                let indexed = SharedPeak::new(Tuple { values: &peak });
+                let count = peak.iter().filter(|x| x.get() != F2Dot14::ZERO).count();
+                assert_eq!(indexed.peaks[0] != 0, matches!(count, 1 | 2));
+                if indexed.peaks[0] != 0 {
+                    assert_eq!(indexed.scalar(&coords), expected);
+                }
                 applied += expected.is_some() as u32;
                 interpolated += expected.is_some_and(|scalar| scalar != Fixed::ONE) as u32;
             }
         }
         assert!(applied > 1000 && applied < 17000, "{applied}");
         assert!(interpolated > 1000, "{interpolated}");
+    }
+
+    #[test]
+    fn shared_peak_reciprocals_match_mul_div() {
+        // Exercise every denominator, including i16::MIN, with a scalar
+        // from another axis. At half a peak an odd scalar gives an exact tie.
+        for bits in i16::MIN..=i16::MAX {
+            if bits == 0 {
+                continue;
+            }
+            let peak = F2Dot14::from_bits(bits);
+            let values = [peak.into()];
+            let indexed = SharedPeak::new(Tuple { values: &values });
+            for (scalar, coord) in [
+                (65536, bits),
+                (65535, bits / 2),
+                (32769, bits - bits.signum()),
+                (1, bits / 2),
+            ] {
+                if coord == 0 {
+                    continue;
+                }
+                let coord = F2Dot14::from_bits(coord);
+                let expected = Fixed::from_bits(scalar).mul_div(coord.to_fixed(), peak.to_fixed());
+                assert_eq!(
+                    indexed.apply(0, scalar as u64, &[coord]),
+                    Some(expected.to_bits() as u64)
+                );
+            }
+        }
     }
 
     // Active tuples should be the ones that have a scalar, each with its
@@ -2476,8 +2583,12 @@ mod tests {
             ));
         }
         let serialized = (0..20).collect::<Vec<u8>>();
+        let peaks = shared
+            .each_ref()
+            .map(|values| SharedPeak::new(Tuple { values }));
         let data = |header_len: usize| TupleVariationData::<GlyphDelta> {
             axis_count: AXIS_COUNT as u16,
+            shared_peaks: &peaks,
             shared_tuples: Some(
                 ComputedArray::new(
                     FontData::new(&shared_bytes),
@@ -2494,16 +2605,22 @@ mod tests {
         };
         type Active = Vec<(u16, Fixed, Vec<u8>)>;
         let active = |header_len: usize, coords: &[F2Dot14], scalars: &[Fixed]| -> Active {
-            data(header_len)
-                .active_tuples_at_with_scalars(coords, scalars)
-                .map(|(tuple, scalar)| {
-                    (
-                        tuple.header.tuple_index().bits(),
-                        scalar,
-                        tuple.serialized_data.as_bytes().to_vec(),
-                    )
-                })
-                .collect()
+            let collect = |data: TupleVariationData<'_, GlyphDelta>| -> Active {
+                data.active_tuples_at_with_scalars(coords, scalars)
+                    .map(|(tuple, scalar)| {
+                        (
+                            tuple.header.tuple_index().bits(),
+                            scalar,
+                            tuple.serialized_data.as_bytes().to_vec(),
+                        )
+                    })
+                    .collect()
+            };
+            let mut glyph = data(header_len);
+            let indexed = collect(glyph.clone());
+            glyph.shared_peaks = &[];
+            assert_eq!(indexed, collect(glyph));
+            indexed
         };
         // What the peaks and regions above say, with no header read
         let expected = |coords: &[F2Dot14], scalars: &[Fixed]| -> Active {

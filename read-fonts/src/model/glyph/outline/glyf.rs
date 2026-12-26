@@ -14,7 +14,7 @@ use crate::{
             },
             PointCoord, PHANTOM_POINT_COUNT,
         },
-        gvar::{GlyphVariationData, SelectedGvar},
+        gvar::{GlyphVariationData, IndexedGvar},
         hmtx::GlyphMetricRecords,
         loca::{Loca, LocaGlyph},
     },
@@ -201,7 +201,7 @@ fn load_and_draw<'a, S: Scale>(
 pub(crate) struct GlyfContext<'a> {
     pub(crate) font: &'a Font,
     tables: &'a (Glyf<'a>, Loca<'a>),
-    gvar: Option<&'a SelectedGvar<'a>>,
+    gvar: Option<&'a IndexedGvar<'a>>,
     h_metrics: &'a GlyphMetricRecords<'a>,
     v_metrics: &'a GlyphMetricRecords<'a>,
     coords: &'a [F2Dot14],
