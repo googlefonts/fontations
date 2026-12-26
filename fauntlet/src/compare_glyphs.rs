@@ -32,6 +32,16 @@ pub fn compare_glyphs(
     }
     let glyph_count = ft_instance.glyph_count();
     let is_scaled = options.ppem != 0.0;
+    // Skrifa keeps the fractions of the blended coordinates of a CFF2 glyph
+    // that is drawn unhinted, at a size and at a location other than the
+    // default. FreeType has been updated to do the same
+    // (https://gitlab.freedesktop.org/freetype/freetype/-/commit/6f7aa4817bfc145dccb2514314d1d6d539ded019)
+    // but this isn't yet available in our freetype-sys crate, whose FreeType
+    // truncates them to whole font units, so don't compare these outlines.
+    let compare_outlines = !(skrifa_instance.is_cff2()
+        && is_scaled
+        && options.hinting == Hinting::None
+        && options.coords.iter().any(|coord| coord.to_bits() != 0));
 
     let mut ft_outline = vec![];
     let mut skrifa_outline = vec![];
@@ -103,7 +113,7 @@ pub fn compare_glyphs(
                 }
             }
         }
-        if ft_outline != skrifa_outline {
+        if compare_outlines && ft_outline != skrifa_outline {
             ok = false;
             fn outline_to_string(outline: &[PathElement]) -> String {
                 outline

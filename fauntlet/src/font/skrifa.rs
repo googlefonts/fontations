@@ -1,7 +1,9 @@
 use super::{InstanceOptions, SharedFontData};
 use crate::{font::FontKind, Font};
 use skrifa::{
-    outline::{DrawError, DrawSettings, HintingInstance, HintingOptions, OutlinePen},
+    outline::{
+        DrawError, DrawSettings, HintingInstance, HintingOptions, OutlineGlyphFormat, OutlinePen,
+    },
     prelude::{LocationRef, Size},
     raw::{
         ps::{cff::CffFontRef, type1::Type1Font},
@@ -34,6 +36,14 @@ impl<'a> SkrifaInstance<'a> {
     pub fn is_tricky(&self) -> bool {
         match self {
             Self::Sfnt(sfnt) => sfnt.is_tricky(),
+            _ => false,
+        }
+    }
+
+    /// Returns true if the outlines come from a `CFF2` table.
+    pub fn is_cff2(&self) -> bool {
+        match self {
+            Self::Sfnt(sfnt) => sfnt.outlines.format() == Some(OutlineGlyphFormat::Cff2),
             _ => false,
         }
     }
