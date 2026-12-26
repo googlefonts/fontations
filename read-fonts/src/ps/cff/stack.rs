@@ -237,7 +237,7 @@ impl Stack {
     ///
     /// See <https://learn.microsoft.com/en-us/typography/opentype/spec/cff2charstr#syntax-for-font-variations-support-operators>
     #[inline(never)]
-    pub fn apply_blend(&mut self, blend_state: &BlendState) -> Result<(), Error> {
+    pub fn apply_blend(&mut self, blend_state: &mut BlendState) -> Result<(), Error> {
         // When the blend operator is invoked, the stack will contain a set
         // of target values, followed by sets of deltas for those values for
         // each variation region, followed by the count of target values.
@@ -268,33 +268,34 @@ impl Stack {
         // our active range.
         let start = self.len() - operand_count;
         let end = start + operand_count;
-        // For simplicity, convert all elements to fixed up front.
-        for (value, is_fixed) in self.values[start..end]
-            .iter_mut()
-            .zip(&mut self.value_is_fixed[start..])
-        {
-            if !*is_fixed {
-                *value = Fixed::from_i32(*value).to_bits();
-                *is_fixed = true;
+        let (values, deltas) = self.values[start..end].split_at_mut(target_value_count);
+        let (values_fixed, deltas_fixed) =
+            self.value_is_fixed[start..end].split_at_mut(target_value_count);
+        let to_fixed = |value: i32, is_fixed: bool| {
+            if is_fixed {
+                Fixed::from_bits(value)
+            } else {
+                Fixed::from_i32(value)
             }
-        }
-        let (values, deltas) = self.values[start..].split_at_mut(target_value_count);
-        // Note: we specifically loop over scalars in the outer loop to avoid
-        // computing them more than once in the case that we overflow our
-        // precomputed cache.
-        for (region_ix, maybe_scalar) in blend_state.scalars()?.enumerate() {
-            let scalar = maybe_scalar?;
-            // We could omit these in `BlendState::scalars()` but that would
-            // significantly reduce the clarity of the already complex
-            // chained iterator code there. Do the simple thing here instead.
-            if scalar == Fixed::ZERO {
-                continue;
+        };
+        // Each value takes the deltas of the regions with a non-zero scalar.
+        // Those are known up front, so the deltas of the other regions are
+        // never looked at.
+        let active_regions = if target_value_count != 0 {
+            blend_state.active_regions()?
+        } else {
+            &[]
+        };
+        for (value_ix, (value, is_fixed)) in values.iter_mut().zip(values_fixed).enumerate() {
+            let first_delta = region_count * value_ix;
+            let mut sum = to_fixed(*value, *is_fixed);
+            for region in active_regions {
+                let delta_ix = first_delta + region.index as usize;
+                let delta = to_fixed(deltas[delta_ix], deltas_fixed[delta_ix]);
+                sum = sum.wrapping_add(delta * region.scalar);
             }
-            for (value_ix, value) in values.iter_mut().enumerate() {
-                let delta_ix = (region_count * value_ix) + region_ix;
-                let delta = Fixed::from_bits(deltas[delta_ix]);
-                *value = (Fixed::from_bits(*value).wrapping_add(delta * scalar)).to_bits();
-            }
+            *value = sum.to_bits();
+            *is_fixed = true;
         }
         self.top = start + target_value_count;
         Ok(())
@@ -484,7 +485,7 @@ mod tests {
         let ivs = ItemVariationStore::read(FontData::new(ivs_data)).unwrap();
         // This coordinate will generate scalars [0.5, 0.5]
         let coords = &[F2Dot14::from_f32(-0.75)];
-        let blend_state = BlendState::new(ivs, coords, 0).unwrap();
+        let mut blend_state = BlendState::new(ivs, coords, 0).unwrap();
         let mut stack = Stack::new();
         // Push our target values
         stack.push(10).unwrap();
@@ -497,13 +498,98 @@ mod tests {
         stack.push(2).unwrap();
         // Push target value count
         stack.push(2).unwrap();
-        stack.apply_blend(&blend_state).unwrap();
+        stack.apply_blend(&mut blend_state).unwrap();
         let result: Vec<_> = stack.fixed_values().collect();
         // Expected values:
         // 0: 10 + (4 * 0.5) + (-8 * 0.5) = 8
         // 1: 20 + (-60 * 0.5) + (2 * 0.5) = -9
         let expected = &[Fixed::from_f64(8.0), Fixed::from_f64(-9.0)];
         assert_eq!(&result, expected);
+    }
+
+    /// Blend state for the example store, whose two regions have the given
+    /// scalars at this coordinate.
+    fn example_blend_state(coords: &[F2Dot14]) -> BlendState<'_> {
+        let ivs_data = &font_test_data::cff2::EXAMPLE[18..];
+        let ivs = ItemVariationStore::read(FontData::new(ivs_data)).unwrap();
+        BlendState::new(ivs, coords, 0).unwrap()
+    }
+
+    #[test]
+    fn blend_skips_regions_without_effect() {
+        // This coordinate will generate scalars [0.5, 0]
+        let coords = &[F2Dot14::from_f32(-0.25)];
+        let mut blend_state = example_blend_state(coords);
+        let mut stack = Stack::new();
+        // An operand that the blend leaves alone
+        stack.push(77).unwrap();
+        for operand in [10, 20, 4, -8, -60, 2, 2] {
+            stack.push(operand).unwrap();
+        }
+        stack.apply_blend(&mut blend_state).unwrap();
+        let result: Vec<_> = stack.fixed_values().collect();
+        // Expected values:
+        // 0: 10 + (4 * 0.5) = 12
+        // 1: 20 + (-60 * 0.5) = -10
+        let expected = [77.0, 12.0, -10.0].map(Fixed::from_f64);
+        assert_eq!(result, expected);
+        assert_eq!(stack.get_i32(0).unwrap(), 77);
+    }
+
+    #[test]
+    fn blend_mixes_integers_and_fixed() {
+        // This coordinate will generate scalars [0.5, 0.5]
+        let coords = &[F2Dot14::from_f32(-0.75)];
+        let mut blend_state = example_blend_state(coords);
+        let mut stack = Stack::new();
+        // Target values
+        stack.push(Fixed::from_f64(1.5)).unwrap();
+        stack.push(3).unwrap();
+        // Deltas for the first value, then for the second
+        stack.push(Fixed::from_f64(0.25)).unwrap();
+        stack.push(2).unwrap();
+        stack.push(-1).unwrap();
+        stack.push(Fixed::from_f64(0.5)).unwrap();
+        stack.push(2).unwrap();
+        stack.apply_blend(&mut blend_state).unwrap();
+        // Expected values:
+        // 0: 1.5 + (0.25 * 0.5) + (2 * 0.5) = 2.625
+        // 1: 3 + (-1 * 0.5) + (0.5 * 0.5) = 2.75
+        let result: Vec<_> = stack.fixed_values().collect();
+        assert_eq!(result, [2.625, 2.75].map(Fixed::from_f64));
+        // Blended values are fixed point, whatever they were
+        assert!(stack.get_i32(1).is_err());
+    }
+
+    #[test]
+    fn blend_of_no_values() {
+        let coords = &[F2Dot14::from_f32(-0.75)];
+        let mut blend_state = example_blend_state(coords);
+        let mut stack = Stack::new();
+        stack.push(5).unwrap();
+        stack.push(0).unwrap();
+        stack.apply_blend(&mut blend_state).unwrap();
+        assert_eq!(stack.len(), 1);
+        assert_eq!(stack.get_i32(0).unwrap(), 5);
+    }
+
+    #[test]
+    fn blend_without_enough_operands() {
+        let coords = &[F2Dot14::from_f32(-0.75)];
+        let mut blend_state = example_blend_state(coords);
+        let mut stack = Stack::new();
+        // One value needs a delta for each of the two regions
+        for operand in [10, 4, 1] {
+            stack.push(operand).unwrap();
+        }
+        assert!(matches!(
+            stack.apply_blend(&mut blend_state),
+            Err(Error::InvalidOperation)
+        ));
+        // More values than operands
+        stack.clear();
+        stack.push(3).unwrap();
+        assert!(stack.apply_blend(&mut blend_state).is_err());
     }
 
     #[test]

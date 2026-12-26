@@ -524,7 +524,7 @@ impl<'a> Evaluator<'a> {
             // <https://learn.microsoft.com/en-us/typography/opentype/spec/cff2charstr#syntax-for-font-variations-support-operators>
             Blend => {
                 if !self.is_type1 {
-                    let blend_state = self.blend_state.as_ref().ok_or(Error::MissingResource)?;
+                    let blend_state = self.blend_state.as_mut().ok_or(Error::MissingResource)?;
                     self.stack.apply_blend(blend_state)?;
                 }
             }
