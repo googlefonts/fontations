@@ -129,6 +129,8 @@ pub struct OutlineTables<'a> {
     pub hvar: Option<Hvar<'a>>,
     /// Design units per em, from `head`.
     pub units_per_em: u16,
+    /// The number of glyphs in the font, of which `loca` may cover fewer.
+    pub(super) num_glyphs: u32,
     /// Not public, with `gvar_scalars`: the two are only correct together,
     /// and [`at`][Self::at] is what keeps them so.
     pub(super) coords: &'a [F2Dot14],
@@ -139,9 +141,9 @@ impl<'a> OutlineTables<'a> {
     /// Reads the tables from a font.
     ///
     /// Fails if `glyf`, `loca` or `head` is missing or malformed. The rest are
-    /// optional: without `gvar` the font is treated as non-variable, and
-    /// without `hmtx` or `OS/2` the corresponding phantom point metrics are
-    /// zero.
+    /// optional: without `gvar` the font is treated as non-variable, without
+    /// `hmtx` or `OS/2` the corresponding phantom point metrics are zero, and
+    /// without `maxp` a glyph past the end of `loca` is an error, not empty.
     pub fn new(font: &impl TableProvider<'a>) -> Result<Self, ReadError> {
         let (glyf, loca) = font.selected_glyf_loca(None)?;
         Ok(Self {
@@ -152,6 +154,7 @@ impl<'a> OutlineTables<'a> {
             os2: font.os2().ok(),
             hvar: font.hvar().ok(),
             units_per_em: font.head()?.units_per_em(),
+            num_glyphs: font.selected_maxp().map_or(0, |maxp| maxp.num_glyphs()),
             coords: &[],
             gvar_scalars: &[],
         })
@@ -174,7 +177,7 @@ impl<'a> OutlineTables<'a> {
 
 impl<'a> OutlineContext<'a> for OutlineTables<'a> {
     fn glyph(&self, glyph: GlyphId) -> Option<LocaGlyph<'a>> {
-        self.loca.get(glyph, &self.glyf)
+        self.loca.get_in_font(glyph, &self.glyf, self.num_glyphs)
     }
 
     fn glyph_variation_data(&self, glyph: GlyphId) -> Option<GlyphVariationData<'a>> {
@@ -262,6 +265,32 @@ mod tests {
                     pen.as_ref(),
                     "M0.0,40.0 C0.0,0.0 80.0,0.0 80.0,40.0 C80.0,80.0 0.0,80.0 0.0,40.0 Z"
                 );
+            }
+        }
+    }
+
+    /// `LOCA` and `GVAR` may each cover fewer glyphs than the font has. The
+    /// others load as they do with empty entries.
+    #[test]
+    fn glyphs_past_the_end_of_loca_or_gvar_load_like_empty_ones() {
+        let load = |data: &[u8], coord| {
+            let font = FontRef::new(data).unwrap();
+            let coords = [F2Dot14::from_f32(coord)];
+            let tables = OutlineTables::new(&font).unwrap().at(&coords, &[]);
+            [0, 1, 2, 3, 4, 5].map(|gid| {
+                let mut outline = Outline::<Unscaled>::new();
+                let loaded = outline.load(&tables, GlyphId::new(gid)).ok()?;
+                Some((loaded.points().to_vec(), loaded.phantom_points().to_vec()))
+            })
+        };
+        let fonts = font_test_data::extended::fonts_with_short_tables();
+        for (pair, [full, short]) in fonts.iter().enumerate() {
+            for coord in [0.0, 1.0] {
+                let loaded = load(short, coord);
+                assert_eq!(loaded, load(full, coord), "pair {pair}, coord {coord}");
+                assert!(loaded[3].as_ref().unwrap().0.is_empty());
+                // The font has five glyphs.
+                assert_eq!(loaded[5], None);
             }
         }
     }

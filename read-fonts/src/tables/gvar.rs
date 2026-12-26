@@ -153,9 +153,14 @@ macro_rules! impl_gvar_methods {
 
             /// Return the raw data for this gid.
             ///
-            /// If there is no variation data for the glyph, returns `Ok(None)`.
+            /// If there is no variation data for the glyph, returns `Ok(None)`. This
+            /// includes glyphs past the end of the table, which may cover fewer
+            /// glyphs than the font has.
             pub fn data_for_gid(&self, gid: GlyphId) -> Result<Option<FontData<'a>>, ReadError> {
-                let range = self.data_range_for_gid(gid)?;
+                let range = match self.data_range_for_gid(gid) {
+                    Err(_) if gid.to_u32() >= u32::from(self.glyph_count()) => return Ok(None),
+                    range => range?,
+                };
                 if range.is_empty() {
                     return Ok(None);
                 }
@@ -439,6 +444,8 @@ fn find_glyph_and_point_count(
         // only affects phantom points
         Some(LocaGlyph::Empty) => return Ok((glyph_id, 0)),
         Some(LocaGlyph::Glyph(glyph)) => glyph,
+        // Glyphs past the end of loca are empty too
+        None if glyph_id.to_u32() as usize >= loca.len() => return Ok((glyph_id, 0)),
         None => return Err(ReadError::OutOfBounds),
     };
     match glyph {
@@ -527,8 +534,10 @@ mod tests {
                             (0, -20)
                         ]
                     );
+                    // The table may cover fewer glyphs than the font has.
                     for gid in [65537, u32::MAX] {
-                        assert!(table.glyph_variation_data(GlyphId::new(gid)).is_err());
+                        let data = table.glyph_variation_data(GlyphId::new(gid));
+                        assert!(data.unwrap().is_none());
                     }
                 }
             }
