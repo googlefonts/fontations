@@ -2,6 +2,8 @@
 
 include!("../../../generated/generated_cff2.rs");
 
+use crate::ps::cff::index::read_index2;
+
 /// The [Compact Font Format (CFF) version 2](https://learn.microsoft.com/en-us/typography/opentype/spec/cff2) table
 #[derive(Clone)]
 pub struct Cff2<'a> {
@@ -47,7 +49,7 @@ impl ReadArgs for Cff2<'_> {
 impl<'a> FontRead<'a> for Cff2<'a> {
     fn read_with_args(data: FontData<'a>, _: ()) -> Result<Self, ReadError> {
         let header = Cff2Header::read(data)?;
-        let global_subrs = Index::read(FontData::new(header.trailing_data()))?;
+        let global_subrs = read_index2(FontData::new(header.trailing_data()))?;
         Ok(Self {
             header,
             global_subrs,
@@ -67,6 +69,19 @@ mod tests {
         assert_eq!(cff2.header().minor_version(), 0);
         assert_eq!(cff2.header().header_size(), 5);
         assert_eq!(cff2.top_dict_data().len(), 7);
+        assert_eq!(cff2.global_subrs().count(), 0);
+    }
+
+    /// A `CFF2` table whose global subr INDEX is empty ends four bytes after
+    /// that INDEX's count, with no offset size or offset array to read.
+    ///
+    /// <https://github.com/googlefonts/fontations/issues/1719>
+    #[test]
+    fn read_trailing_empty_index() {
+        // Header with an empty top dict, then an empty global subr INDEX.
+        let data = [2u8, 0, 5, 0, 0, 0, 0, 0, 0];
+        let cff2 = Cff2::read(FontData::new(&data)).unwrap();
+        assert_eq!(cff2.top_dict_data().len(), 0);
         assert_eq!(cff2.global_subrs().count(), 0);
     }
 
