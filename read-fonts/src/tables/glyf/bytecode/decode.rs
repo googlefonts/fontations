@@ -39,31 +39,47 @@ impl<'a> Decoder<'a> {
 
     #[inline(always)]
     fn decode_inner(&mut self, opcode: Opcode) -> Result<Instruction<'a>, DecodeError> {
-        let mut opcode_len = opcode.len();
-        let mut count_len = 0;
-        // If the opcode length is negative the next byte contains the number
-        // of inline operands and |opcode_len| is the size of each operand.
-        // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L7046>
-        if opcode_len < 0 {
-            let inline_count = *self.bytecode.get(self.pc + 1).ok_or(DecodeError)?;
-            opcode_len = opcode_len.abs() * inline_count as i32 + 2;
-            count_len = 1;
-        }
-        let opcode_len = opcode_len as usize;
         let pc = self.pc;
-        let next_pc = pc + opcode_len;
-        // Skip opcode and potential inline operand count byte.
-        let inline_start = pc + 1 + count_len;
-        let inline_size = next_pc - inline_start;
-        let mut inline_operands = InlineOperands::default();
-        if inline_size > 0 {
-            inline_operands.bytes = self
-                .bytecode
-                .get(inline_start..inline_start + inline_size)
-                .ok_or(DecodeError)?;
-            inline_operands.is_words = opcode.is_push_words();
+        let raw = opcode as u8;
+        // Fast path: 238 of 256 opcodes are single-byte non-push instructions.
+        // Push opcodes are 0x40 (NPUSHB), 0x41 (NPUSHW), and 0xB0..=0xBF (PUSHB/PUSHW).
+        if (raw & 0xF0) != 0xB0 && (raw & 0xFE) != 0x40 {
+            self.pc = pc + 1;
+            return Ok(Instruction {
+                opcode,
+                inline_operands: InlineOperands::default(),
+                pc,
+            });
         }
-        self.pc += opcode_len;
+        self.decode_push(opcode, pc)
+    }
+
+    #[inline(always)]
+    fn decode_push(&mut self, opcode: Opcode, pc: usize) -> Result<Instruction<'a>, DecodeError> {
+        let raw = opcode as u8;
+        let (inline_start, inline_size, is_words) = if (raw & 0xF0) == 0xB0 {
+            let is_words = (raw & 0x08) != 0;
+            let count = ((raw & 0x07) + 1) as usize;
+            let size = count << (is_words as usize);
+            (pc + 1, size, is_words)
+        } else {
+            // NPUSHB (0x40) or NPUSHW (0x41)
+            let is_words = (raw & 0x01) != 0;
+            let count = *self.bytecode.get(pc + 1).ok_or(DecodeError)? as usize;
+            let size = count << (is_words as usize);
+            (pc + 2, size, is_words)
+        };
+        let next_pc = inline_start + inline_size;
+        let inline_operands = if inline_size > 0 {
+            let bytes = self
+                .bytecode
+                .get(inline_start..next_pc)
+                .ok_or(DecodeError)?;
+            InlineOperands { bytes, is_words }
+        } else {
+            InlineOperands::default()
+        };
+        self.pc = next_pc;
         Ok(Instruction {
             opcode,
             inline_operands,
@@ -124,6 +140,47 @@ mod tests {
                 .map(|v| v as i16)
                 .collect::<Vec<_>>();
             assert_eq!(&values, expected_values);
+        }
+    }
+
+    #[test]
+    fn push_edge_cases_and_truncation() {
+        // Empty NPUSHB and NPUSHW (count = 0)
+        for op in [Opcode::NPUSHB, Opcode::NPUSHW] {
+            let buf = [op as u8, 0];
+            let mut dec = super::Decoder::new(&buf, 0);
+            let ins = dec.decode().unwrap().unwrap();
+            assert_eq!(ins.opcode, op);
+            assert!(ins.inline_operands.is_empty());
+            assert_eq!(dec.pc, 2);
+            assert!(dec.decode().is_none());
+        }
+        // Truncated NPUSHB / NPUSHW / PUSHB / PUSHW
+        for bad in [
+            &[Opcode::NPUSHB as u8][..],
+            &[Opcode::NPUSHW as u8][..],
+            &[Opcode::NPUSHB as u8, 2, 0xAA][..],
+            &[Opcode::NPUSHW as u8, 1, 0xAA][..],
+            &[Opcode::PUSHB000 as u8][..],
+            &[Opcode::PUSHW000 as u8, 0x01][..],
+        ] {
+            let mut dec = super::Decoder::new(bad, 0);
+            assert!(dec.decode().unwrap().is_err());
+            assert_eq!(dec.pc, 0);
+        }
+        // All 16 fixed PUSHB/PUSHW opcodes
+        for n in 1u8..=8 {
+            let mut buf = vec![Opcode::PUSHB000 as u8 + (n - 1)];
+            buf.extend(0..n);
+            let ins = super::Decoder::new(&buf, 0).decode().unwrap().unwrap();
+            assert_eq!(ins.inline_operands.len(), n as usize);
+
+            let mut wbuf = vec![Opcode::PUSHW000 as u8 + (n - 1)];
+            for i in 0..n {
+                wbuf.extend_from_slice(&(i as i16).to_be_bytes());
+            }
+            let wins = super::Decoder::new(&wbuf, 0).decode().unwrap().unwrap();
+            assert_eq!(wins.inline_operands.len(), n as usize);
         }
     }
 

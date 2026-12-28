@@ -545,14 +545,6 @@ impl Opcode {
             || self == Self::NPUSHB
             || self == Self::NPUSHW
     }
-
-    pub(super) fn is_push_words(self) -> bool {
-        (self >= Self::PUSHW000 && self <= Self::PUSHW111) || self == Self::NPUSHW
-    }
-
-    pub(super) fn len(self) -> i32 {
-        OPCODE_LENGTHS[self as usize] as i32
-    }
 }
 
 impl std::fmt::Display for Opcode {
@@ -823,23 +815,4 @@ const OPCODE_NAMES: [&str; 256] = [
     "MIRP[pmrB]",
     "MIRP[pmrW]",
     "MIRP[pmr]",
-];
-
-/// Size in bytes of an instruction.
-///
-/// The negative values represent variable length instructions where the
-/// next byte in the stream is the count of following operands and the
-/// absolute value of the length in this table is the size in bytes of
-/// each operand. These are just the NPUSHB and NPUSHW instructions.
-/// <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L1137>
-const OPCODE_LENGTHS: [i8; 256] = [
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    -1, -2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 3, 5, 7, 9, 11, 13,
-    15, 17, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-    1, 1, 1,
 ];
