@@ -94,7 +94,9 @@ pub enum Brush<'a> {
     /// A radial gradient between two circles.
     ///
     /// Normalizing the stops can produce a negative radius. In that case, the
-    /// color line is truncated where the interpolated radius reaches zero.
+    /// caller has to truncate the color line where the interpolated radius
+    /// reaches zero. The color at that point depends on the palette, so it
+    /// can't be computed here.
     RadialGradient {
         c0: Point<f32>,
         r0: f32,
