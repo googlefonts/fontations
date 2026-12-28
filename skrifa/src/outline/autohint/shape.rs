@@ -28,6 +28,11 @@ const MAX_NESTING_DEPTH: usize = 64;
 // feature variation records, which can share one substitution table.
 const MAX_FEATURE_VARIATION_WORK: usize = 1 << 16;
 
+// Bounds total GSUB traversal work across all styles in GlyphStyleMap::new.
+// Real fonts stay well below this; hostile fonts with shared offsets cannot
+// trigger exponential traversal.
+pub(super) const MAX_GSUB_WORK: usize = 1 << 20;
+
 /// Determines the fidelity with which we apply shaping in the
 /// autohinter.
 ///
@@ -107,6 +112,16 @@ impl<'a> Shaper<'a> {
     }
 
     fn lookup_indices(&self, feature_ix: u16, all_locations: bool) -> Option<Vec<u16>> {
+        let mut budget = MAX_FEATURE_VARIATION_WORK;
+        self.lookup_indices_with_budget(feature_ix, all_locations, &mut budget)
+    }
+
+    fn lookup_indices_with_budget(
+        &self,
+        feature_ix: u16,
+        all_locations: bool,
+        budget: &mut usize,
+    ) -> Option<Vec<u16>> {
         let gsub = self.gsub.as_ref()?;
         let feature = gsub.feature_list().ok()?.get(feature_ix).ok()?.element;
         let mut lookups: Vec<_> = feature
@@ -126,7 +141,6 @@ impl<'a> Shaper<'a> {
         let selected = (!all_locations)
             .then(|| variations.index_for_coords_with_delta(self.coords, delta))
             .flatten();
-        let mut budget = MAX_FEATURE_VARIATION_WORK;
         for (index, record) in variations.feature_variation_records().iter().enumerate() {
             if !all_locations && selected != Some(index as u32) {
                 continue;
@@ -140,7 +154,7 @@ impl<'a> Shaper<'a> {
             let Some(left) = budget.checked_sub(substitutions.len()) else {
                 break;
             };
-            budget = left;
+            *budget = left;
             if let Some(alternate) = substitutions
                 .iter()
                 .find(|rec| rec.feature_index() == feature_ix)
@@ -151,7 +165,7 @@ impl<'a> Shaper<'a> {
                 let Some(left) = budget.checked_sub(indices.len()) else {
                     break;
                 };
-                budget = left;
+                *budget = left;
                 if !all_locations {
                     lookups.clear();
                 }
@@ -224,7 +238,11 @@ impl<'a> Shaper<'a> {
         coverage_kind: ShaperCoverageKind,
         glyph_styles: &mut [GlyphStyle],
         visited_set: &mut VisitedLookupSet<'_>,
+        work_budget: &mut usize,
     ) -> bool {
+        if *work_budget == 0 {
+            return false;
+        }
         let Some(gsub) = self.gsub.as_ref() else {
             return false;
         };
@@ -267,9 +285,15 @@ impl<'a> Shaper<'a> {
             }
         }
         // Check each requested script that is available in GSUB
-        let mut gsub_handler =
-            GsubHandler::new(self.context, &lookup_list, style, glyph_styles, visited_set);
-        for script in script_tags.iter().filter_map(|tag| {
+        let mut gsub_handler = GsubHandler::new(
+            self.context,
+            &lookup_list,
+            style,
+            glyph_styles,
+            visited_set,
+            work_budget,
+        );
+        'scripts: for script in script_tags.iter().filter_map(|tag| {
             tag.and_then(|tag| script_list.index_for_tag(tag))
                 .and_then(|ix| script_list.script_records().get(ix as usize))
                 .and_then(|rec| rec.script(script_list.offset_data()).ok())
@@ -281,7 +305,13 @@ impl<'a> Shaper<'a> {
                 .filter_map(|rec| rec.lang_sys(script.offset_data()).ok())
                 .chain(script.default_lang_sys().transpose().ok().flatten())
             {
+                if gsub_handler.consume_work(1).is_err() {
+                    break 'scripts;
+                }
                 for feature_ix in langsys.feature_indices() {
+                    if gsub_handler.consume_work(1).is_err() {
+                        break 'scripts;
+                    }
                     let Some(lookups) = feature_list
                         .feature_records()
                         .get(feature_ix.get() as usize)
@@ -291,18 +321,40 @@ impl<'a> Shaper<'a> {
                             if style.feature == Some(rec.feature_tag()) || style.feature.is_none() {
                                 // Style coverage is shared by all instances, so
                                 // include every possible conditional lookup.
-                                self.lookup_indices(feature_ix.get(), true)
+                                let feature = rec.feature(feature_list.offset_data()).ok()?;
+                                gsub_handler
+                                    .consume_work(feature.lookup_list_indices().len())
+                                    .ok()?;
+                                let mut variation_budget =
+                                    MAX_FEATURE_VARIATION_WORK.min(*gsub_handler.work_budget);
+                                let start = variation_budget;
+                                let lookups = self.lookup_indices_with_budget(
+                                    feature_ix.get(),
+                                    true,
+                                    &mut variation_budget,
+                                );
+                                let used = start - variation_budget;
+                                gsub_handler.consume_work(used).ok()?;
+                                lookups
                             } else {
                                 None
                             }
                         })
                     else {
+                        if *gsub_handler.work_budget == 0 {
+                            break 'scripts;
+                        }
                         continue;
                     };
                     // And now process associated lookups
                     for index in lookups {
                         // We only care about errors here for testing
-                        let _ = gsub_handler.process_lookup(index);
+                        if matches!(
+                            gsub_handler.process_lookup(index),
+                            Err(ProcessLookupError::ExceededWorkLimit)
+                        ) {
+                            break 'scripts;
+                        }
                     }
                 }
             }
@@ -494,6 +546,7 @@ struct GsubHandler<'a, 'b> {
     max_gid: usize,
     lookup_depth: usize,
     visited_set: &'a mut VisitedLookupSet<'b>,
+    work_budget: &'a mut usize,
 }
 
 impl<'a, 'b> GsubHandler<'a, 'b> {
@@ -503,6 +556,7 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
         style: &'a StyleClass,
         glyph_styles: &'a mut [GlyphStyle],
         visited_set: &'a mut VisitedLookupSet<'b>,
+        work_budget: &'a mut usize,
     ) -> Self {
         let min_gid = glyph_styles.len();
         // If we have a feature, then we need to check the blue string to see
@@ -519,10 +573,16 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
             max_gid: 0,
             lookup_depth: 0,
             visited_set,
+            work_budget,
         }
     }
 
+    fn consume_work(&mut self, amount: usize) -> Result<(), ProcessLookupError> {
+        consume_work(self.work_budget, amount)
+    }
+
     fn process_lookup(&mut self, lookup_index: u16) -> Result<(), ProcessLookupError> {
+        self.consume_work(1)?;
         // General protection against stack overflows
         if self.lookup_depth == MAX_NESTING_DEPTH {
             return Err(ProcessLookupError::ExceededMaxDepth);
@@ -551,7 +611,11 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
         };
         match subtables {
             SubstitutionSubtables::Single(tables) => {
-                for table in tables.iter().filter_map(|table| table.ok()) {
+                for table in tables.iter() {
+                    self.consume_work(1)?;
+                    let Ok(table) = table else {
+                        continue;
+                    };
                     match table {
                         SingleSubst::Format1(table) => {
                             let Ok(coverage) = table.coverage() else {
@@ -559,7 +623,7 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
                             };
                             let delta = table.delta_glyph_id() as i32;
                             for gid in coverage.iter() {
-                                self.capture_glyph(single_subst1(gid.to_u32(), delta));
+                                self.capture_glyph(single_subst1(gid.to_u32(), delta))?;
                             }
                             // Check input coverage for blue strings if
                             // required and if we're not under a contextual
@@ -576,7 +640,7 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
                             for gid in coverage.iter() {
                                 self.capture_glyph(
                                     (gid.to_u32() as i32 + delta) as u32 & 0x00FF_FFFF,
-                                );
+                                )?;
                             }
                             // Check input coverage for blue strings if
                             // required and if we're not under a contextual
@@ -587,7 +651,7 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
                         }
                         SingleSubst::Format2(table) => {
                             for gid in table.substitute_glyph_ids() {
-                                self.capture_glyph(gid.get().to_u32());
+                                self.capture_glyph(gid.get().to_u32())?;
                             }
                             // See above
                             if self.need_blue_substs && self.lookup_depth == 1 {
@@ -596,7 +660,7 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
                         }
                         SingleSubst::Format4(table) => {
                             for gid in table.substitute_glyph_ids() {
-                                self.capture_glyph(gid.get().to_u32());
+                                self.capture_glyph(gid.get().to_u32())?;
                             }
                             // See above
                             if self.need_blue_substs && self.lookup_depth == 1 {
@@ -607,19 +671,31 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
                 }
             }
             SubstitutionSubtables::Multiple(tables) => {
-                for table in tables.iter().filter_map(|table| table.ok()) {
+                for table in tables.iter() {
+                    self.consume_work(1)?;
+                    let Ok(table) = table else {
+                        continue;
+                    };
                     match &table {
                         read_fonts::tables::gsub::MultipleSubst::Format1(table) => {
-                            for seq in table.sequences().iter().filter_map(|seq| seq.ok()) {
+                            for seq in table.sequences().iter() {
+                                self.consume_work(1)?;
+                                let Ok(seq) = seq else {
+                                    continue;
+                                };
                                 for gid in seq.substitute_glyph_ids() {
-                                    self.capture_glyph(gid.get().to_u32());
+                                    self.capture_glyph(gid.get().to_u32())?;
                                 }
                             }
                         }
                         read_fonts::tables::gsub::MultipleSubst::Format2(table) => {
-                            for seq in table.sequences().iter().filter_map(|seq| seq.ok()) {
+                            for seq in table.sequences().iter() {
+                                self.consume_work(1)?;
+                                let Ok(seq) = seq else {
+                                    continue;
+                                };
                                 for gid in seq.substitute_glyph_ids() {
-                                    self.capture_glyph(gid.get().to_u32());
+                                    self.capture_glyph(gid.get().to_u32())?;
                                 }
                             }
                         }
@@ -631,19 +707,39 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
                 }
             }
             SubstitutionSubtables::Ligature(tables) => {
-                for table in tables.iter().filter_map(|table| table.ok()) {
+                for table in tables.iter() {
+                    self.consume_work(1)?;
+                    let Ok(table) = table else {
+                        continue;
+                    };
                     match &table {
                         read_fonts::tables::gsub::LigatureSubst::Format1(table) => {
-                            for set in table.ligature_sets().iter().filter_map(|set| set.ok()) {
-                                for lig in set.ligatures().iter().filter_map(|lig| lig.ok()) {
-                                    self.capture_glyph(lig.ligature_glyph().to_u32());
+                            for set in table.ligature_sets().iter() {
+                                self.consume_work(1)?;
+                                let Ok(set) = set else {
+                                    continue;
+                                };
+                                for lig in set.ligatures().iter() {
+                                    self.consume_work(1)?;
+                                    let Ok(lig) = lig else {
+                                        continue;
+                                    };
+                                    self.capture_glyph(lig.ligature_glyph().to_u32())?;
                                 }
                             }
                         }
                         read_fonts::tables::gsub::LigatureSubst::Format2(table) => {
-                            for set in table.ligature_sets().iter().filter_map(|set| set.ok()) {
-                                for lig in set.ligatures().iter().filter_map(|lig| lig.ok()) {
-                                    self.capture_glyph(lig.ligature_glyph().to_u32());
+                            for set in table.ligature_sets().iter() {
+                                self.consume_work(1)?;
+                                let Ok(set) = set else {
+                                    continue;
+                                };
+                                for lig in set.ligatures().iter() {
+                                    self.consume_work(1)?;
+                                    let Ok(lig) = lig else {
+                                        continue;
+                                    };
+                                    self.capture_glyph(lig.ligature_glyph().to_u32())?;
                                 }
                             }
                         }
@@ -651,19 +747,31 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
                 }
             }
             SubstitutionSubtables::Alternate(tables) => {
-                for table in tables.iter().filter_map(|table| table.ok()) {
+                for table in tables.iter() {
+                    self.consume_work(1)?;
+                    let Ok(table) = table else {
+                        continue;
+                    };
                     match &table {
                         read_fonts::tables::gsub::AlternateSubst::Format1(table) => {
-                            for set in table.alternate_sets().iter().filter_map(|set| set.ok()) {
+                            for set in table.alternate_sets().iter() {
+                                self.consume_work(1)?;
+                                let Ok(set) = set else {
+                                    continue;
+                                };
                                 for gid in set.alternate_glyph_ids() {
-                                    self.capture_glyph(gid.get().to_u32());
+                                    self.capture_glyph(gid.get().to_u32())?;
                                 }
                             }
                         }
                         read_fonts::tables::gsub::AlternateSubst::Format2(table) => {
-                            for set in table.alternate_sets().iter().filter_map(|set| set.ok()) {
+                            for set in table.alternate_sets().iter() {
+                                self.consume_work(1)?;
+                                let Ok(set) = set else {
+                                    continue;
+                                };
                                 for gid in set.alternate_glyph_ids() {
-                                    self.capture_glyph(gid.get().to_u32());
+                                    self.capture_glyph(gid.get().to_u32())?;
                                 }
                             }
                         }
@@ -671,15 +779,23 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
                 }
             }
             SubstitutionSubtables::Contextual(tables) => {
-                for table in tables.iter().filter_map(|table| table.ok()) {
+                for table in tables.iter() {
+                    self.consume_work(1)?;
+                    let Ok(table) = table else {
+                        continue;
+                    };
                     match table {
                         SequenceContext::Format1(table) => {
-                            for set in table
-                                .seq_rule_sets()
-                                .iter()
-                                .filter_map(|set| set.transpose().ok().flatten())
-                            {
-                                for rule in set.seq_rules().iter().filter_map(|rule| rule.ok()) {
+                            for set in table.seq_rule_sets().iter() {
+                                self.consume_work(1)?;
+                                let Ok(Some(set)) = set.transpose() else {
+                                    continue;
+                                };
+                                for rule in set.seq_rules().iter() {
+                                    self.consume_work(1)?;
+                                    let Ok(rule) = rule else {
+                                        continue;
+                                    };
                                     for rec in rule.seq_lookup_records() {
                                         self.process_lookup(rec.lookup_list_index())?;
                                     }
@@ -687,12 +803,16 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
                             }
                         }
                         SequenceContext::Format4(table) => {
-                            for set in table
-                                .seq_rule_sets()
-                                .iter()
-                                .filter_map(|set| set.transpose().ok().flatten())
-                            {
-                                for rule in set.seq_rules().iter().filter_map(|rule| rule.ok()) {
+                            for set in table.seq_rule_sets().iter() {
+                                self.consume_work(1)?;
+                                let Ok(Some(set)) = set.transpose() else {
+                                    continue;
+                                };
+                                for rule in set.seq_rules().iter() {
+                                    self.consume_work(1)?;
+                                    let Ok(rule) = rule else {
+                                        continue;
+                                    };
                                     for rec in rule.seq_lookup_records() {
                                         self.process_lookup(rec.lookup_list_index())?;
                                     }
@@ -700,14 +820,16 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
                             }
                         }
                         SequenceContext::Format2(table) => {
-                            for set in table
-                                .class_seq_rule_sets()
-                                .iter()
-                                .filter_map(|set| set.transpose().ok().flatten())
-                            {
-                                for rule in
-                                    set.class_seq_rules().iter().filter_map(|rule| rule.ok())
-                                {
+                            for set in table.class_seq_rule_sets().iter() {
+                                self.consume_work(1)?;
+                                let Ok(Some(set)) = set.transpose() else {
+                                    continue;
+                                };
+                                for rule in set.class_seq_rules().iter() {
+                                    self.consume_work(1)?;
+                                    let Ok(rule) = rule else {
+                                        continue;
+                                    };
                                     for rec in rule.seq_lookup_records() {
                                         self.process_lookup(rec.lookup_list_index())?;
                                     }
@@ -715,14 +837,16 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
                             }
                         }
                         SequenceContext::Format5(table) => {
-                            for set in table
-                                .class_seq_rule_sets()
-                                .iter()
-                                .filter_map(|set| set.transpose().ok().flatten())
-                            {
-                                for rule in
-                                    set.class_seq_rules().iter().filter_map(|rule| rule.ok())
-                                {
+                            for set in table.class_seq_rule_sets().iter() {
+                                self.consume_work(1)?;
+                                let Ok(Some(set)) = set.transpose() else {
+                                    continue;
+                                };
+                                for rule in set.class_seq_rules().iter() {
+                                    self.consume_work(1)?;
+                                    let Ok(rule) = rule else {
+                                        continue;
+                                    };
                                     for rec in rule.seq_lookup_records() {
                                         self.process_lookup(rec.lookup_list_index())?;
                                     }
@@ -743,17 +867,23 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
                 }
             }
             SubstitutionSubtables::ChainContextual(tables) => {
-                for table in tables.iter().filter_map(|table| table.ok()) {
+                for table in tables.iter() {
+                    self.consume_work(1)?;
+                    let Ok(table) = table else {
+                        continue;
+                    };
                     match table {
                         ChainedSequenceContext::Format1(table) => {
-                            for set in table
-                                .chained_seq_rule_sets()
-                                .iter()
-                                .filter_map(|set| set.transpose().ok().flatten())
-                            {
-                                for rule in
-                                    set.chained_seq_rules().iter().filter_map(|rule| rule.ok())
-                                {
+                            for set in table.chained_seq_rule_sets().iter() {
+                                self.consume_work(1)?;
+                                let Ok(Some(set)) = set.transpose() else {
+                                    continue;
+                                };
+                                for rule in set.chained_seq_rules().iter() {
+                                    self.consume_work(1)?;
+                                    let Ok(rule) = rule else {
+                                        continue;
+                                    };
                                     for rec in rule.seq_lookup_records() {
                                         self.process_lookup(rec.lookup_list_index())?;
                                     }
@@ -761,14 +891,16 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
                             }
                         }
                         ChainedSequenceContext::Format4(table) => {
-                            for set in table
-                                .chained_seq_rule_sets()
-                                .iter()
-                                .filter_map(|set| set.transpose().ok().flatten())
-                            {
-                                for rule in
-                                    set.chained_seq_rules().iter().filter_map(|rule| rule.ok())
-                                {
+                            for set in table.chained_seq_rule_sets().iter() {
+                                self.consume_work(1)?;
+                                let Ok(Some(set)) = set.transpose() else {
+                                    continue;
+                                };
+                                for rule in set.chained_seq_rules().iter() {
+                                    self.consume_work(1)?;
+                                    let Ok(rule) = rule else {
+                                        continue;
+                                    };
                                     for rec in rule.seq_lookup_records() {
                                         self.process_lookup(rec.lookup_list_index())?;
                                     }
@@ -776,16 +908,16 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
                             }
                         }
                         ChainedSequenceContext::Format2(table) => {
-                            for set in table
-                                .chained_class_seq_rule_sets()
-                                .iter()
-                                .filter_map(|set| set.transpose().ok().flatten())
-                            {
-                                for rule in set
-                                    .chained_class_seq_rules()
-                                    .iter()
-                                    .filter_map(|rule| rule.ok())
-                                {
+                            for set in table.chained_class_seq_rule_sets().iter() {
+                                self.consume_work(1)?;
+                                let Ok(Some(set)) = set.transpose() else {
+                                    continue;
+                                };
+                                for rule in set.chained_class_seq_rules().iter() {
+                                    self.consume_work(1)?;
+                                    let Ok(rule) = rule else {
+                                        continue;
+                                    };
                                     for rec in rule.seq_lookup_records() {
                                         self.process_lookup(rec.lookup_list_index())?;
                                     }
@@ -793,16 +925,16 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
                             }
                         }
                         ChainedSequenceContext::Format5(table) => {
-                            for set in table
-                                .chained_class_seq_rule_sets()
-                                .iter()
-                                .filter_map(|set| set.transpose().ok().flatten())
-                            {
-                                for rule in set
-                                    .chained_class_seq_rules()
-                                    .iter()
-                                    .filter_map(|rule| rule.ok())
-                                {
+                            for set in table.chained_class_seq_rule_sets().iter() {
+                                self.consume_work(1)?;
+                                let Ok(Some(set)) = set.transpose() else {
+                                    continue;
+                                };
+                                for rule in set.chained_class_seq_rules().iter() {
+                                    self.consume_work(1)?;
+                                    let Ok(rule) = rule else {
+                                        continue;
+                                    };
                                     for rec in rule.seq_lookup_records() {
                                         self.process_lookup(rec.lookup_list_index())?;
                                     }
@@ -818,16 +950,20 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
                 }
             }
             SubstitutionSubtables::Reverse(tables) => {
-                for table in tables.iter().filter_map(|table| table.ok()) {
+                for table in tables.iter() {
+                    self.consume_work(1)?;
+                    let Ok(table) = table else {
+                        continue;
+                    };
                     match &table {
                         read_fonts::tables::gsub::ReverseChainSingleSubst::Format1(table) => {
                             for gid in table.substitute_glyph_ids() {
-                                self.capture_glyph(gid.get().to_u32());
+                                self.capture_glyph(gid.get().to_u32())?;
                             }
                         }
                         read_fonts::tables::gsub::ReverseChainSingleSubst::Format2(table) => {
                             for gid in table.substitute_glyph_ids() {
-                                self.capture_glyph(gid.get().to_u32());
+                                self.capture_glyph(gid.get().to_u32())?;
                             }
                         }
                     }
@@ -881,13 +1017,15 @@ impl<'a, 'b> GsubHandler<'a, 'b> {
         }
     }
 
-    fn capture_glyph(&mut self, gid: u32) {
+    fn capture_glyph(&mut self, gid: u32) -> Result<(), ProcessLookupError> {
+        self.consume_work(1)?;
         let gid = gid as usize;
         if let Some(style) = self.glyph_styles.get_mut(gid) {
             style.set_from_gsub_output();
             self.min_gid = gid.min(self.min_gid);
             self.max_gid = gid.max(self.max_gid);
         }
+        Ok(())
     }
 }
 
@@ -925,6 +1063,17 @@ impl<'a> VisitedLookupSet<'a> {
 #[derive(PartialEq, Debug)]
 enum ProcessLookupError {
     ExceededMaxDepth,
+    ExceededWorkLimit,
+}
+
+fn consume_work(budget: &mut usize, amount: usize) -> Result<(), ProcessLookupError> {
+    if let Some(left) = budget.checked_sub(amount) {
+        *budget = left;
+        Ok(())
+    } else {
+        *budget = 0;
+        Err(ProcessLookupError::ExceededWorkLimit)
+    }
 }
 
 /// Applies a format 1 single substitution delta, which changes only the low
@@ -1170,11 +1319,13 @@ mod tests {
         let style = &style::STYLE_CLASSES[style::StyleClass::LATN_C2SC];
         let mut styles = [GlyphStyle::default(); 10];
         let mut visited = [0; 1];
+        let mut work_budget = MAX_GSUB_WORK;
         assert!(shaper.compute_coverage(
             style,
             ShaperCoverageKind::Script,
             &mut styles,
-            &mut VisitedLookupSet::new(&mut visited)
+            &mut VisitedLookupSet::new(&mut visited),
+            &mut work_budget,
         ));
         assert_eq!(styles[8].style_index(), Some(style.index as u16));
         assert_eq!(styles[9].style_index(), Some(style.index as u16));
@@ -1228,12 +1379,14 @@ mod tests {
         );
         let mut set_buf = [0u8; 8192];
         let mut visited_set = VisitedLookupSet(&mut set_buf);
+        let mut work_budget = MAX_GSUB_WORK;
         let mut gsub_handler = GsubHandler::new(
             shaper.context,
             &lookup_list,
             style,
             &mut [],
             &mut visited_set,
+            &mut work_budget,
         );
         assert_eq!(
             gsub_handler.process_lookup(0),
@@ -1257,12 +1410,14 @@ mod tests {
         );
         let mut set_buf = [0u8; 8192];
         let mut visited_set = VisitedLookupSet(&mut set_buf);
+        let mut work_budget = MAX_GSUB_WORK;
         let mut gsub_handler = GsubHandler::new(
             shaper.context,
             &lookup_list,
             style,
             &mut [],
             &mut visited_set,
+            &mut work_budget,
         );
         gsub_handler.process_lookup(0).unwrap();
     }
@@ -1279,12 +1434,14 @@ mod tests {
         );
         let mut set_buf = [0u8; 8192];
         let mut visited_set = VisitedLookupSet(&mut set_buf);
+        let mut work_budget = MAX_GSUB_WORK;
         let gsub_handler = GsubHandler::new(
             shaper.context,
             &lookup_list,
             style,
             &mut [],
             &mut visited_set,
+            &mut work_budget,
         );
         assert_eq!(gsub_handler.finish(), None);
     }
@@ -1303,6 +1460,137 @@ mod tests {
             assert_eq!(*byte, 0xFF);
         }
         assert_eq!(*set_buf.last().unwrap(), 0b00011111);
+    }
+
+    #[test]
+    fn shared_offsets_hit_work_limit() {
+        const N: usize = 128;
+        let font = FontRef::new(font_test_data::NOTOSERIF_AUTOHINT_SHAPING).unwrap();
+        let context = FontRefContext::new(&font, &[]);
+        let shaper = Shaper::new(&context, ShaperMode::BestEffort);
+        let style = &style::STYLE_CLASSES[style::StyleClass::LATN];
+
+        for lookup_list_buf in [shared_contextual_lookups(N), shared_ligature_lookups(N)] {
+            let lookup_list = SubstitutionLookupList::from(
+                OriginalSubstitutionLookupList::read(FontData::new(&lookup_list_buf)).unwrap(),
+            );
+            let mut set_buf = vec![0u8; N.div_ceil(8)];
+            let mut visited_set = VisitedLookupSet(&mut set_buf);
+            let mut work_budget = MAX_GSUB_WORK;
+            let mut styles = [GlyphStyle::default(); 2];
+            let mut gsub_handler = GsubHandler::new(
+                shaper.context,
+                &lookup_list,
+                style,
+                &mut styles,
+                &mut visited_set,
+                &mut work_budget,
+            );
+            assert_eq!(
+                gsub_handler.process_lookup(0),
+                Err(ProcessLookupError::ExceededWorkLimit)
+            );
+            assert_eq!(*gsub_handler.work_budget, 0);
+        }
+    }
+
+    #[test]
+    fn compute_coverage_respects_exhausted_work_budget() {
+        let font = FontRef::new(font_test_data::NOTOSERIF_AUTOHINT_SHAPING).unwrap();
+        let bytes = conditional_gsub(false, false, true);
+        let context = FontRefContext::new(&font, &[]);
+        let mut shaper = Shaper::new(&context, ShaperMode::BestEffort);
+        shaper.gsub = Some(Gsub::read(FontData::new(&bytes)).unwrap());
+        let style = &style::STYLE_CLASSES[style::StyleClass::LATN_C2SC];
+        let mut styles = [GlyphStyle::default(); 10];
+        let mut visited = [0; 1];
+        let mut work_budget = 0;
+        assert!(!shaper.compute_coverage(
+            style,
+            ShaperCoverageKind::Script,
+            &mut styles,
+            &mut VisitedLookupSet::new(&mut visited),
+            &mut work_budget,
+        ));
+        assert!(styles.iter().all(|s| s.is_unassigned()));
+    }
+
+    /// Builds a GSUB LookupList where `n` lookups, subtables, rule sets, rules,
+    /// and lookup records all reuse the same tables (similar to issue #2608).
+    fn shared_contextual_lookups(n: usize) -> Vec<u8> {
+        let mut buf = BeBuffer::default();
+        let lookup_off = 2 + 2 * n;
+        let subtable_off = 6 + 2 * n;
+        let coverage_off = 6 + 2 * n;
+        let rule_set_off = coverage_off + 6;
+        let rule_off = 2 + 2 * n;
+
+        // LookupList: n lookups all pointing to the same Lookup table.
+        buf = buf.push(n as u16);
+        for _ in 0..n {
+            buf = buf.push(lookup_off as u16);
+        }
+        // Lookup: type 5 (Contextual), flag 0, n subtables sharing one offset.
+        buf = buf.push(5u16).push(0u16).push(n as u16);
+        for _ in 0..n {
+            buf = buf.push(subtable_off as u16);
+        }
+        // SequenceContextFormat1: n rule set offsets sharing one SequenceRuleSet.
+        buf = buf.push(1u16).push(coverage_off as u16).push(n as u16);
+        for _ in 0..n {
+            buf = buf.push(rule_set_off as u16);
+        }
+        // CoverageFormat1 covering glyph 1.
+        buf = buf.push(1u16).push(1u16).push(1u16);
+        // SequenceRuleSet: n rule offsets sharing one SequenceRule.
+        buf = buf.push(n as u16);
+        for _ in 0..n {
+            buf = buf.push(rule_off as u16);
+        }
+        // SequenceRule: glyph_count = 1, n lookup records targeting 0 (already visited,
+        // so recursion depth stays 1 while the shared lists still multiply work to n^4).
+        buf = buf.push(1u16).push(n as u16);
+        for _ in 0..n {
+            buf = buf.push(0u16).push(0u16);
+        }
+        buf.to_vec()
+    }
+
+    /// Builds a GSUB LookupList where `n` lookups, subtables, ligature sets,
+    /// and ligatures all reuse the same tables.
+    fn shared_ligature_lookups(n: usize) -> Vec<u8> {
+        let mut buf = BeBuffer::default();
+        let lookup_off = 2 + 2 * n;
+        let subtable_off = 6 + 2 * n;
+        let coverage_off = 6 + 2 * n;
+        let lig_set_off = coverage_off + 6;
+        let lig_off = 2 + 2 * n;
+
+        // LookupList: n lookups all pointing to the same Lookup table.
+        buf = buf.push(n as u16);
+        for _ in 0..n {
+            buf = buf.push(lookup_off as u16);
+        }
+        // Lookup: type 4 (Ligature), flag 0, n subtables sharing one offset.
+        buf = buf.push(4u16).push(0u16).push(n as u16);
+        for _ in 0..n {
+            buf = buf.push(subtable_off as u16);
+        }
+        // LigatureSubstFormat1: n set offsets sharing one LigatureSet.
+        buf = buf.push(1u16).push(coverage_off as u16).push(n as u16);
+        for _ in 0..n {
+            buf = buf.push(lig_set_off as u16);
+        }
+        // CoverageFormat1 covering glyph 1.
+        buf = buf.push(1u16).push(1u16).push(1u16);
+        // LigatureSet: n ligature offsets sharing one Ligature.
+        buf = buf.push(n as u16);
+        for _ in 0..n {
+            buf = buf.push(lig_off as u16);
+        }
+        // Ligature: ligature_glyph = 1, component_count = 1.
+        buf = buf.push(1u16).push(1u16);
+        buf.to_vec()
     }
 
     #[derive(Default)]

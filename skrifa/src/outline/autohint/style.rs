@@ -153,6 +153,7 @@ impl GlyphStyleMap {
             metrics_map: [UNMAPPED_STYLE; MAX_STYLES],
             metrics_count: 0,
         };
+        let mut work_budget = super::shape::MAX_GSUB_WORK;
         // Step 1: compute styles for glyphs covered by OpenType features
         // See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/autofit/afglobal.c#L233>
         for style in super::style::STYLE_CLASSES {
@@ -162,6 +163,7 @@ impl GlyphStyleMap {
                     ShaperCoverageKind::Script,
                     &mut map.styles,
                     &mut visited_set,
+                    &mut work_budget,
                 )
             {
                 map.use_style(style.index);
@@ -207,6 +209,7 @@ impl GlyphStyleMap {
                     ShaperCoverageKind::Script,
                     &mut map.styles,
                     &mut visited_set,
+                    &mut work_budget,
                 )
             {
                 map.use_style(style.index);
@@ -221,6 +224,7 @@ impl GlyphStyleMap {
             ShaperCoverageKind::Default,
             &mut map.styles,
             &mut visited_set,
+            &mut work_budget,
         ) {
             map.use_style(default_style.index);
         }
