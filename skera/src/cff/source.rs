@@ -2,7 +2,7 @@
 
 use super::{
     dict::{self, Entry},
-    Error, Result,
+    Error, Result, OP_ENDCHAR, OP_FD_ARRAY, OP_PRIVATE, OP_SUBRS, OP_VSINDEX_DICT,
 };
 use read_fonts::{
     ps::cff::{index::Index, CffFontRef},
@@ -21,7 +21,7 @@ impl CffFlavor for Cff1 {
     const CFF2: bool = false;
     const STACK_LIMIT: usize = 48;
     fn empty_glyph() -> Vec<u8> {
-        vec![14]
+        vec![OP_ENDCHAR as u8]
     }
 }
 impl CffFlavor for Cff2 {
@@ -125,7 +125,7 @@ impl<'a> Source<'a> {
         // did not accept it, and maps every glyph to Font DICT 0.
         let fd_entries = if !cff2 && !cid {
             vec![Vec::new()]
-        } else if let Some(offset) = dict::offset(&top, 0x124, 0)? {
+        } else if let Some(offset) = dict::offset(&top, OP_FD_ARRAY, 0)? {
             let index = Index::new(data.get(offset..).ok_or(Error)?, cff2).map_err(|_| Error)?;
             (0..index.count() as usize)
                 .map(|i| dict::parse(index.get(i).ok_or(Error)?))
@@ -141,15 +141,15 @@ impl<'a> Source<'a> {
         let mut private_bytes_left = read_fonts::limits::max_ops(data.len());
         for entries in fd_entries {
             let parent = if !cff2 && !cid { &top } else { &entries };
-            let size = dict::offset(parent, 18, 0)?.unwrap_or(0);
-            let offset = dict::offset(parent, 18, 1)?.unwrap_or(0);
+            let size = dict::offset(parent, OP_PRIVATE, 0)?.unwrap_or(0);
+            let offset = dict::offset(parent, OP_PRIVATE, 1)?.unwrap_or(0);
             private_bytes_left = private_bytes_left.checked_sub(size).ok_or(Error)?;
             let private_data = data
                 .get(offset..offset.checked_add(size).ok_or(Error)?)
                 .ok_or(Error)?;
             // Only the bytes are kept: see `Source::private`.
             let private = dict::parse_private(private_data, |ivs| region_count(&font, ivs))?;
-            let subrs = if let Some(relative) = dict::offset(&private, 19, 0)? {
+            let subrs = if let Some(relative) = dict::offset(&private, OP_SUBRS, 0)? {
                 Index::new(
                     data.get(offset.checked_add(relative).ok_or(Error)?..)
                         .ok_or(Error)?,
@@ -159,7 +159,7 @@ impl<'a> Source<'a> {
             } else {
                 Index::Empty
             };
-            let ivs = dict::offset(&private, 22, 0)?.unwrap_or(0);
+            let ivs = dict::offset(&private, OP_VSINDEX_DICT, 0)?.unwrap_or(0);
             fds.push(FontDict {
                 entries,
                 private: private_data,

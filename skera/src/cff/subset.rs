@@ -6,9 +6,9 @@ use super::{
         Value,
     },
     dict::{self, Entry},
-    encoding,
+    encoding, make_op_esc,
     source::{Cff1, CffFlavor, Source},
-    Error, Result,
+    Error, Result, OP_CALLGSUBR, OP_CALLSUBR, OP_ENDCHAR, OP_FD_ARRAY, OP_PRIVATE, OP_SUBRS,
 };
 use crate::{FastHashMap, Plan, SubsetFlags, MAX_SUBSET_TABLE_SIZE_MIN};
 use read_fonts::{
@@ -18,6 +18,24 @@ use read_fonts::{
     types::GlyphId,
 };
 use std::collections::BTreeMap;
+
+// DICT operators used only in `subset.rs` (`u16` to match `encoding::op` and
+// HarfBuzz's `hb-cff-interp-common.hh`).
+const OP_VERSION: u16 = 0;
+const OP_NOTICE: u16 = 1;
+const OP_FULL_NAME: u16 = 2;
+const OP_FAMILY_NAME: u16 = 3;
+const OP_WEIGHT: u16 = 4;
+const OP_CHARSET: u16 = 15;
+const OP_ENCODING: u16 = 16;
+const OP_CHARSTRINGS: u16 = 17;
+const OP_VSTORE: u16 = 24;
+const OP_COPYRIGHT: u16 = make_op_esc(0);
+const OP_POST_SCRIPT: u16 = make_op_esc(21);
+const OP_BASE_FONT_NAME: u16 = make_op_esc(22);
+const OP_ROS: u16 = make_op_esc(30);
+const OP_FD_SELECT: u16 = make_op_esc(37);
+const OP_FONT_NAME: u16 = make_op_esc(38);
 
 fn gid_list(plan: &Plan) -> Vec<usize> {
     (0..plan.num_output_glyphs)
@@ -59,8 +77,11 @@ pub(super) fn closure(source: &Source, glyphs: &mut IntSet<GlyphId>) -> Result<(
     // Match HarfBuzz's conservative shortcut: a call can only be skipped
     // when no source subroutine contains an `endchar` byte. Subroutinizers
     // commonly move endchar, so the shortcut is intentionally font-dependent.
-    let subrs_may_end_in_seac = index_contains(source.font.global_subrs(), 14)
-        || source.fds.iter().any(|fd| index_contains(&fd.subrs, 14));
+    let subrs_may_end_in_seac = index_contains(source.font.global_subrs(), OP_ENDCHAR as u8)
+        || source
+            .fds
+            .iter()
+            .any(|fd| index_contains(&fd.subrs, OP_ENDCHAR as u8));
     let mut components = Vec::new();
     let mut stack = operand_stack::<Cff1>();
     // Range-based charsets require a linear scan per random lookup. Decode the
@@ -245,13 +266,15 @@ impl<'s> CharStringActions<'s> for IdentityProgramCollector<'_, 's> {
         };
         let (op, count, index) = match target {
             Program::Local(fd, index) => (
-                10,
+                OP_CALLSUBR as u8,
                 self.source.fds.get(fd as usize).ok_or(Error)?.subrs.count() as usize,
                 index,
             ),
-            Program::Global(_, index) => {
-                (29, self.source.font.global_subrs().count() as usize, index)
-            }
+            Program::Global(_, index) => (
+                OP_CALLGSUBR as u8,
+                self.source.font.global_subrs().count() as usize,
+                index,
+            ),
             Program::Glyph(_) => return Err(Error),
         };
         let (expected, expected_len) = encoding::integer_bytes(
@@ -529,9 +552,20 @@ fn flatten_glyph<F: CffFlavor>(
 }
 
 fn sid_args(op: u16) -> usize {
-    if matches!(op, 0..=4 | 0x100 | 0x115 | 0x116 | 0x126) {
+    if matches!(
+        op,
+        OP_VERSION
+            | OP_NOTICE
+            | OP_FULL_NAME
+            | OP_FAMILY_NAME
+            | OP_WEIGHT
+            | OP_COPYRIGHT
+            | OP_POST_SCRIPT
+            | OP_BASE_FONT_NAME
+            | OP_FONT_NAME
+    ) {
         1
-    } else if op == 0x11e {
+    } else if op == OP_ROS {
         2
     } else {
         0
@@ -625,7 +659,7 @@ fn charset(codes: &[usize]) -> Result<Vec<u8>> {
 }
 
 fn encoding(source: &Source, old_gids: &[usize], codes: &[usize]) -> Result<Option<Vec<u8>>> {
-    let offset = dict::offset(&source.top, 16, 0)?.unwrap_or(0);
+    let offset = dict::offset(&source.top, OP_ENCODING, 0)?.unwrap_or(0);
     if offset <= 1 {
         return Ok(None);
     }
@@ -780,7 +814,7 @@ pub(super) fn assemble<F: CffFlavor>(
     let char_index = encoding::IndexLayout::new(&programs.chars, F::CFF2)?;
     // FDSelect is optional in CFF2 when there is a single Font DICT. Like
     // HarfBuzz, only emit it if the source has one. CFF1 CID fonts require it.
-    let has_fdselect = !F::CFF2 || dict::offset(&source.top, 0x125, 0)?.is_some();
+    let has_fdselect = !F::CFF2 || dict::offset(&source.top, OP_FD_SELECT, 0)?.is_some();
     let select = if has_fdselect {
         fdselect(&fds, F::CFF2)?
     } else {
@@ -801,11 +835,11 @@ pub(super) fn assemble<F: CffFlavor>(
             .filter(|e| !nohint || !dict::is_hint(e.op))
             .collect();
         let has_subrs = !programs.locals[fd].is_empty();
-        let base = rewrite(&entries, &[(19, None)]);
+        let base = rewrite(&entries, &[(OP_SUBRS, None)]);
         let mut bytes = base;
         if has_subrs {
             let size = bytes.len().checked_add(6).ok_or(Error)?;
-            bytes.extend(dict::replacement(19, &[size])?);
+            bytes.extend(dict::replacement(OP_SUBRS, &[size])?);
         }
         private_sizes.push(bytes.len());
         budget.charge(&bytes)?;
@@ -816,7 +850,7 @@ pub(super) fn assemble<F: CffFlavor>(
         privates.push(bytes);
     }
     let var_store = if F::CFF2 {
-        dict::offset(&top, 24, 0)?
+        dict::offset(&top, OP_VSTORE, 0)?
             .map(|offset| {
                 let data = source.font.data();
                 let size = u16::from_be_bytes(
@@ -860,8 +894,11 @@ pub(super) fn assemble<F: CffFlavor>(
             fdarray.push(rewrite(
                 entries,
                 &[(
-                    18,
-                    Some(dict::replacement(18, &[private_sizes[new], offsets[new]])?),
+                    OP_PRIVATE,
+                    Some(dict::replacement(
+                        OP_PRIVATE,
+                        &[private_sizes[new], offsets[new]],
+                    )?),
                 )],
             ));
         }
@@ -870,30 +907,48 @@ pub(super) fn assemble<F: CffFlavor>(
         } else {
             vec![]
         };
-        let mut replacements = vec![(17, Some(dict::replacement(17, &[cs])?))];
+        let mut replacements = vec![(
+            OP_CHARSTRINGS,
+            Some(dict::replacement(OP_CHARSTRINGS, &[cs])?),
+        )];
         if F::CFF2 || source.cid {
             replacements.extend([
-                (0x124, Some(dict::replacement(0x124, &[fdarray_pos])?)),
                 (
-                    0x125,
+                    OP_FD_ARRAY,
+                    Some(dict::replacement(OP_FD_ARRAY, &[fdarray_pos])?),
+                ),
+                (
+                    OP_FD_SELECT,
                     has_fdselect
-                        .then(|| dict::replacement(0x125, &[fdselect_pos]))
+                        .then(|| dict::replacement(OP_FD_SELECT, &[fdselect_pos]))
                         .transpose()?,
                 ),
             ]);
         } else {
             let private_size = *private_sizes.first().ok_or(Error)?;
             let offset = *offsets.first().ok_or(Error)?;
-            replacements.push((18, Some(dict::replacement(18, &[private_size, offset])?)));
+            replacements.push((
+                OP_PRIVATE,
+                Some(dict::replacement(OP_PRIVATE, &[private_size, offset])?),
+            ));
         }
         if !F::CFF2 {
-            replacements.push((15, Some(dict::replacement(15, &[charset_pos])?)));
+            replacements.push((
+                OP_CHARSET,
+                Some(dict::replacement(OP_CHARSET, &[charset_pos])?),
+            ));
             if enc.is_some() {
-                replacements.push((16, Some(dict::replacement(16, &[enc_pos])?)));
+                replacements.push((
+                    OP_ENCODING,
+                    Some(dict::replacement(OP_ENCODING, &[enc_pos])?),
+                ));
             }
         }
         if var_store.is_some() {
-            replacements.push((24, Some(dict::replacement(24, &[vstore_pos])?)));
+            replacements.push((
+                OP_VSTORE,
+                Some(dict::replacement(OP_VSTORE, &[vstore_pos])?),
+            ));
         }
         let size = pos.checked_add(fdarray.len()).ok_or(Error)?;
         Ok((rewrite(&top, &replacements), fdarray, size))
