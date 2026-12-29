@@ -381,7 +381,7 @@ mod tests {
     fn empty_delta_set_index_offset() {
         let data = MultiItemVariationData::new(0, vec![], Index2::from_items(vec![]));
         let bytes = dump_table(&data).unwrap();
-        assert_eq!(&bytes[..11], &[1, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0]);
+        assert_eq!(bytes, &[1, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0]);
         let read =
             read_fonts::tables::varc::MultiItemVariationData::read(FontData::new(&bytes)).unwrap();
         assert_eq!(read.delta_sets().unwrap().count(), 0);
