@@ -23,16 +23,24 @@ table Cff2Header {
     trailing_data: [u8],
 }
 
+// TODO(https://github.com/googlefonts/fontations/issues/1719): Also add
+// #[skip_font_write] and update write-fonts::ps::cff::v2::Index so empty
+// CFF2 INDEXes are emitted as a 4-byte count without offSize/offsets.
 /// An array of variable-sized objects in a `CFF2` table.
+#[skip_font_read]
 table Index {
     /// Number of objects stored in INDEX.
     count: u32,
     /// Object array element size.
+    #[skip_getter]
+    #[to_owned(obj.off_size())]
     off_size: u8,
     /// Bytes containing `count + 1` offsets each of `off_size`.
+    #[skip_getter]
     #[count(add_multiply($count, 1, $off_size))]
     offsets: [u8],
     /// Array containing the object data.
+    #[skip_getter]
     #[count(..)]
     data: [u8],
 }

@@ -23,15 +23,9 @@ impl<'a> Index<'a> {
     pub fn new(data: &'a [u8], is_cff2: bool) -> Result<Self, Error> {
         let data = FontData::new(data);
         Ok(if is_cff2 {
-            if data.len() == 4 && data.read_at::<u32>(0)? == 0 {
-                return Ok(Self::Empty);
-            }
-            Index2::read(data).map(|ix| ix.into())?
+            Index2::read(data)?.into()
         } else {
-            if data.len() == 2 && data.read_at::<u16>(0)? == 0 {
-                return Ok(Self::Empty);
-            }
-            Index1::read(data).map(|ix| ix.into())?
+            Index1::read(data)?.into()
         })
     }
 
@@ -244,6 +238,102 @@ mod tests {
     enum IndexParams {
         Format1 { off_size: u8, count: usize },
         Format2 { off_size: u8, count: usize },
+    }
+
+    /// An empty INDEX is just a count, so one that ends the data has no
+    /// offset size or offset array to read.
+    ///
+    /// <https://github.com/googlefonts/fontations/issues/1719>
+    #[test]
+    fn empty_index_at_end_of_data() {
+        let index1 = Index1::read(FontData::new(&[0, 0])).unwrap();
+        assert_eq!(index1.count(), 0);
+        assert_eq!(index1.off_size(), 0);
+        assert!(index1.offsets().is_empty());
+        assert!(index1.data().is_empty());
+        assert_eq!(index1.size_in_bytes(), Some(2));
+        assert_eq!(index1.offset_data().as_bytes(), [0, 0]);
+        assert!(index1.get(0).is_none());
+        assert!(index1.get_offset(0).is_none());
+
+        let index2 = Index2::read(FontData::new(&[0, 0, 0, 0])).unwrap();
+        assert_eq!(index2.count(), 0);
+        assert_eq!(index2.off_size(), 0);
+        assert!(index2.offsets().is_empty());
+        assert!(index2.data().is_empty());
+        assert_eq!(index2.size_in_bytes(), Some(4));
+        assert_eq!(index2.offset_data().as_bytes(), [0, 0, 0, 0]);
+        assert!(index2.get(0).is_none());
+        assert!(index2.get_offset(0).is_none());
+
+        let idx1 = Index::new(&[0, 0], false).unwrap();
+        assert_eq!(idx1.count(), 0);
+        assert_eq!(idx1.off_size(), 0);
+        assert_eq!(idx1.size_in_bytes(), Some(2));
+        assert!(idx1.get(0).is_none());
+        assert!(idx1.get_offset(0).is_none());
+
+        let idx2 = Index::new(&[0, 0, 0, 0], true).unwrap();
+        assert_eq!(idx2.count(), 0);
+        assert_eq!(idx2.off_size(), 0);
+        assert_eq!(idx2.size_in_bytes(), Some(4));
+        assert!(idx2.get(0).is_none());
+        assert!(idx2.get_offset(0).is_none());
+    }
+
+    /// An empty INDEX followed by more data must not take the next structure's
+    /// first byte as its offset size or expose trailing bytes as offsets/data.
+    #[test]
+    fn empty_index_ignores_trailing_data() {
+        let index1 = Index1::read(FontData::new(&[0, 0, 9, 9, 9])).unwrap();
+        assert_eq!(index1.count(), 0);
+        assert_eq!(index1.off_size(), 0);
+        assert!(index1.offsets().is_empty());
+        assert!(index1.data().is_empty());
+        assert_eq!(index1.size_in_bytes(), Some(2));
+        assert!(index1.get(0).is_none());
+        assert!(index1.get_offset(0).is_none());
+
+        let index2 = Index2::read(FontData::new(&[0, 0, 0, 0, 9, 9, 9])).unwrap();
+        assert_eq!(index2.count(), 0);
+        assert_eq!(index2.off_size(), 0);
+        assert!(index2.offsets().is_empty());
+        assert!(index2.data().is_empty());
+        assert_eq!(index2.size_in_bytes(), Some(4));
+        assert!(index2.get(0).is_none());
+        assert!(index2.get_offset(0).is_none());
+
+        let idx1 = Index::new(&[0, 0, 9, 9, 9], false).unwrap();
+        assert_eq!(idx1.count(), 0);
+        assert_eq!(idx1.off_size(), 0);
+        assert_eq!(idx1.size_in_bytes(), Some(2));
+        assert!(idx1.get(0).is_none());
+        assert!(idx1.get_offset(0).is_none());
+
+        let idx2 = Index::new(&[0, 0, 0, 0, 9, 9, 9], true).unwrap();
+        assert_eq!(idx2.count(), 0);
+        assert_eq!(idx2.off_size(), 0);
+        assert_eq!(idx2.size_in_bytes(), Some(4));
+        assert!(idx2.get(0).is_none());
+        assert!(idx2.get_offset(0).is_none());
+    }
+
+    #[test]
+    fn truncated_index_errors() {
+        for bytes in [&[][..], &[0], &[0, 1]] {
+            assert!(matches!(
+                Index1::read(FontData::new(bytes)),
+                Err(ReadError::OutOfBounds)
+            ));
+            assert!(Index::new(bytes, false).is_err());
+        }
+        for bytes in [&[][..], &[0, 0, 0], &[0, 0, 0, 1]] {
+            assert!(matches!(
+                Index2::read(FontData::new(bytes)),
+                Err(ReadError::OutOfBounds)
+            ));
+            assert!(Index::new(bytes, true).is_err());
+        }
     }
 
     #[test]

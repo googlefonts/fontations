@@ -21,15 +21,20 @@ table CffHeader {
 }
 
 /// An array of variable-sized objects in a `CFF` table.
+#[skip_font_read]
 table Index {
     /// Number of objects stored in INDEX.
     count: u16,
     /// Object array element size.
+    #[skip_getter]
+    #[to_owned(obj.off_size())]
     off_size: u8,
     /// Bytes containing `count + 1` offsets each of `off_size`.
+    #[skip_getter]
     #[count(add_multiply($count, 1, $off_size))]
     offsets: [u8],
     /// Array containing the object data.
+    #[skip_getter]
     #[count(..)]
     data: [u8],
 }

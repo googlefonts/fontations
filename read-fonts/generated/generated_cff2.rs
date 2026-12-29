@@ -181,27 +181,11 @@ impl ReadArgs for Index<'_> {
     type Args = ();
 }
 
-impl<'a> FontRead<'a> for Index<'a> {
-    fn read_with_args(data: FontData<'a>, _: ()) -> Result<Self, ReadError> {
-        #[allow(clippy::absurd_extreme_comparisons)]
-        if data.len() < Self::MIN_SIZE {
-            return Err(ReadError::OutOfBounds);
-        }
-        let Some(data) = TableDataRef::new(data.as_bytes()) else {
-            return Err(ReadError::OutOfBounds);
-        };
-        Ok(Self { data })
-    }
-}
-
 /// The fields at the start of the table, which are read directly.
 #[derive(Clone, Copy, bytemuck :: AnyBitPattern)]
 #[repr(C, packed)]
 #[doc(hidden)]
-pub struct IndexFixedHeader {
-    pub count: BigEndian<u32>,
-    pub off_size: u8,
-}
+pub struct IndexFixedHeader {}
 
 #[allow(clippy::absurd_extreme_comparisons)]
 const _: () = assert!(std::mem::size_of::<IndexFixedHeader>() <= Index::MIN_SIZE);
@@ -219,28 +203,9 @@ impl<'a> Index<'a> {
 
     /// Number of objects stored in INDEX.
     pub fn count(&self) -> u32 {
-        self.data.header().count.get()
-    }
-
-    /// Object array element size.
-    pub fn off_size(&self) -> u8 {
-        self.data.header().off_size
-    }
-
-    /// Bytes containing `count + 1` offsets each of `off_size`.
-    pub fn offsets(&self) -> &'a [u8] {
-        let range = self.offsets_byte_range();
+        let range = self.count_byte_range();
         self.offset_data()
-            .read_array(range)
-            .ok()
-            .unwrap_or_default()
-    }
-
-    /// Array containing the object data.
-    pub fn data(&self) -> &'a [u8] {
-        let range = self.data_byte_range();
-        self.offset_data()
-            .read_array(range)
+            .read_at(range.start)
             .ok()
             .unwrap_or_default()
     }
