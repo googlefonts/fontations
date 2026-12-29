@@ -115,16 +115,15 @@ impl Default for Index<'_> {
 
 impl<'a> Index1<'a> {
     /// Returns the total size in bytes of the index table.
+    // Keep out-of-line so Cff::read_with_args does not inline three copies.
+    #[inline(never)]
     pub fn size_in_bytes(&self) -> Option<usize> {
-        // 2 byte count + 1 byte off_size
-        const HEADER_SIZE: usize = 3;
-        // An empty CFF index contains only a 2 byte count field
-        const EMPTY_SIZE: usize = 2;
-        let count = self.count() as usize;
-        Some(match count {
-            0 => EMPTY_SIZE,
-            _ => HEADER_SIZE + self.offsets().len() + self.get_offset(count)?,
-        })
+        let bytes = self.offset_data().as_bytes();
+        if bytes.len() < Self::MIN_SIZE {
+            return Some(u16::RAW_BYTE_LEN);
+        }
+        let count = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+        index_size_in_bytes(count, bytes[2], &bytes[Self::MIN_SIZE..], Self::MIN_SIZE)
     }
 
     /// Returns the offset of the object at the given index.
@@ -139,23 +138,24 @@ impl<'a> Index1<'a> {
 
     /// Returns the data for the object at the given index.
     pub fn get(&self, index: usize) -> Option<&'a [u8]> {
-        self.data()
-            .get(self.get_offset(index)?..self.get_offset(index + 1)?)
+        let bytes = self.offset_data().as_bytes();
+        if bytes.len() < Self::MIN_SIZE {
+            return None;
+        }
+        let count = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+        index_get(index, count, bytes[2], &bytes[Self::MIN_SIZE..])
     }
 }
 
 impl<'a> Index2<'a> {
     /// Returns the total size in bytes of the index table.
     pub fn size_in_bytes(&self) -> Option<usize> {
-        // 4 byte count + 1 byte off_size
-        const HEADER_SIZE: usize = 5;
-        // An empty CFF2 index contains only a 4 byte count field
-        const EMPTY_SIZE: usize = 4;
-        let count = self.count() as usize;
-        Some(match count {
-            0 => EMPTY_SIZE,
-            _ => HEADER_SIZE + self.offsets().len() + self.get_offset(count)?,
-        })
+        let bytes = self.offset_data().as_bytes();
+        if bytes.len() < Self::MIN_SIZE {
+            return Some(u32::RAW_BYTE_LEN);
+        }
+        let count = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        index_size_in_bytes(count, bytes[4], &bytes[Self::MIN_SIZE..], Self::MIN_SIZE)
     }
 
     /// Returns the offset of the object at the given index.
@@ -170,9 +170,40 @@ impl<'a> Index2<'a> {
 
     /// Returns the data for the object at the given index.
     pub fn get(&self, index: usize) -> Option<&'a [u8]> {
-        self.data()
-            .get(self.get_offset(index)?..self.get_offset(index + 1)?)
+        let bytes = self.offset_data().as_bytes();
+        if bytes.len() < Self::MIN_SIZE {
+            return None;
+        }
+        let count = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        index_get(index, count, bytes[4], &bytes[Self::MIN_SIZE..])
     }
+}
+
+fn index_size_in_bytes(
+    count: usize,
+    off_size: u8,
+    tail: &[u8],
+    header_size: usize,
+) -> Option<usize> {
+    if count == 0 {
+        return Some(header_size - 1);
+    }
+    let offsets_len = count.checked_add(1)?.checked_mul(off_size as usize)?;
+    let offsets = tail.get(..offsets_len)?;
+    Some(header_size + offsets_len + read_offset(count, count, off_size, offsets)?)
+}
+
+fn index_get(index: usize, count: usize, off_size: u8, tail: &[u8]) -> Option<&[u8]> {
+    if index >= count {
+        return None;
+    }
+    let offsets_len = count.checked_add(1)?.checked_mul(off_size as usize)?;
+    let offsets = tail.get(..offsets_len)?;
+    let data = &tail[offsets_len..];
+    data.get(
+        read_offset(index, count, off_size, offsets)?
+            ..read_offset(index + 1, count, off_size, offsets)?,
+    )
 }
 
 /// Reads an offset which is encoded as a variable sized integer.
