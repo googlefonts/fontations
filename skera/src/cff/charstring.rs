@@ -6,14 +6,44 @@
 //! glyphs whose deletions conflict in a shared program are flattened.
 
 use super::{
-    encoding,
+    encoding, make_op_esc,
     source::{Cff1, CffFlavor, CharStringSource},
-    Error, Result,
+    Error, Result, OP_CALLGSUBR, OP_CALLSUBR, OP_ENDCHAR, OP_SHORTINT,
 };
 use crate::FastHashMap;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::ops::Range;
+
+// CharString-only operators (`u16` to match `encoding::op` and HarfBuzz's
+// `hb-cff-interp-common.hh`).
+const OP_HSTEM: u16 = 1;
+const OP_VSTEM: u16 = 3;
+const OP_VMOVETO: u16 = 4;
+const OP_RLINETO: u16 = 5;
+const OP_HLINETO: u16 = 6;
+const OP_VLINETO: u16 = 7;
+const OP_RRCURVETO: u16 = 8;
+const OP_RETURN: u16 = 11;
+const OP_VSINDEX_CS: u16 = 15;
+const OP_BLEND_CS: u16 = 16;
+const OP_HSTEMHM: u16 = 18;
+const OP_HINTMASK: u16 = 19;
+const OP_CNTRMASK: u16 = 20;
+const OP_RMOVETO: u16 = 21;
+const OP_HMOVETO: u16 = 22;
+const OP_VSTEMHM: u16 = 23;
+const OP_RCURVELINE: u16 = 24;
+const OP_RLINECURVE: u16 = 25;
+const OP_VVCURVETO: u16 = 26;
+const OP_HHCURVETO: u16 = 27;
+const OP_VHCURVETO: u16 = 30;
+const OP_HVCURVETO: u16 = 31;
+const OP_DOTSECTION: u16 = make_op_esc(0);
+const OP_HFLEX: u16 = make_op_esc(34);
+const OP_FLEX: u16 = make_op_esc(35);
+const OP_HFLEX1: u16 = make_op_esc(36);
+const OP_FLEX1: u16 = make_op_esc(37);
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(super) enum Program {
@@ -348,7 +378,7 @@ impl<'s> Recorder<'s> {
             // CFF2, `[11]` in CFF1). Keep subroutines with extra trailing bytes
             // conservatively so `only_hints` stays O(|edits|) without scanning
             // unbounded `p.data` slices.
-            matches!(p.data.get(pos..), Some([] | [11]))
+            matches!(p.data.get(pos..), Some(t) if t.is_empty() || t == [OP_RETURN as u8])
         });
         known.insert(key, result);
         result
@@ -446,8 +476,11 @@ impl<'s> Recorder<'s> {
             out.extend(program.data.get(pos..start).ok_or(Error)?);
             if let Some(target) = edit.call {
                 let (op, count) = match target {
-                    Program::Local(fd, _) => (10, *local_counts.get(fd as usize).ok_or(Error)?),
-                    Program::Global(_, _) => (29, global_count),
+                    Program::Local(fd, _) => (
+                        OP_CALLSUBR as u8,
+                        *local_counts.get(fd as usize).ok_or(Error)?,
+                    ),
+                    Program::Global(_, _) => (OP_CALLGSUBR as u8, global_count),
                     _ => return Err(Error),
                 };
                 encoding::integer(
@@ -569,9 +602,10 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
             return Ok(());
         }
         let have = match op {
-            1 | 3 | 18 | 19 | 20 | 23 | 14 => self.stack.len() % 2 == 1,
-            4 | 22 => self.stack.len() > 1,
-            21 => self.stack.len() > 2,
+            OP_HSTEM | OP_VSTEM | OP_HSTEMHM | OP_HINTMASK | OP_CNTRMASK | OP_VSTEMHM
+            | OP_ENDCHAR => self.stack.len() % 2 == 1,
+            OP_VMOVETO | OP_HMOVETO => self.stack.len() > 1,
+            OP_RMOVETO => self.stack.len() > 2,
             _ => return Ok(()),
         };
         self.width_read = true;
@@ -605,7 +639,7 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
             self.remaining -= 1;
             let start = p;
             let byte = *data.get(p).ok_or(Error)?;
-            if byte >= 28 {
+            if byte >= OP_SHORTINT {
                 if let Some(value) = encoding::number(data, &mut p, false)? {
                     self.push(Value::number(
                         value,
@@ -621,7 +655,10 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
             let op = encoding::op(data, &mut p)?;
             let mut mask = &[][..];
             self.width(op)?;
-            if matches!(op, 1 | 3 | 18 | 23 | 19 | 20) {
+            if matches!(
+                op,
+                OP_HSTEM | OP_VSTEM | OP_HSTEMHM | OP_VSTEMHM | OP_HINTMASK | OP_CNTRMASK
+            ) {
                 if self.stack.len() % 2 != 0 {
                     return Err(Error);
                 }
@@ -629,7 +666,7 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
                 if self.hints > 96 {
                     return Err(Error);
                 }
-                if matches!(op, 19 | 20) {
+                if matches!(op, OP_HINTMASK | OP_CNTRMASK) {
                     let end = p.checked_add(self.hints.div_ceil(8)).ok_or(Error)?;
                     mask = data.get(p..end).ok_or(Error)?;
                     p = end;
@@ -637,9 +674,9 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
                 }
             }
             match op {
-                10 | 29 => {
+                OP_CALLSUBR | OP_CALLGSUBR => {
                     let value = self.pop()?;
-                    let global = op == 29;
+                    let global = op == OP_CALLGSUBR;
                     let index = value
                         .int()?
                         .checked_add(self.source.subr_bias(global, self.fd))
@@ -659,13 +696,13 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
                         return Ok(true);
                     }
                 }
-                11 => {
+                OP_RETURN => {
                     if depth == 0 && !F::CFF2 {
                         return Err(Error);
                     }
                     return Ok(false);
                 }
-                15 if F::CFF2 => {
+                OP_VSINDEX_CS if F::CFF2 => {
                     if self.seen_ivs || self.seen_blend {
                         return Err(Error);
                     }
@@ -673,7 +710,7 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
                     self.source.region_count(self.ivs)?;
                     self.seen_ivs = true;
                 }
-                16 if F::CFF2 => {
+                OP_BLEND_CS if F::CFF2 => {
                     self.seen_blend = true;
                     let n = usize::try_from(self.pop()?.int()?).map_err(|_| Error)?;
                     let k = self.source.region_count(self.ivs)?;
@@ -700,49 +737,36 @@ impl<'a, 's, F: CffFlavor, S: CharStringSource, A: CharStringActions<'s>>
                     }
                     self.stack.truncate(group_start + n);
                 }
-                0x100 => {
+                OP_DOTSECTION => {
                     // dotsection is a deprecated no-op. Its live operands
                     // belong to the next command, even when hints are removed.
                     if self.drop_hints {
                         self.actions.hint(key, start, p, &[]);
                     }
                 }
-                1
-                | 3
-                | 4
-                | 5
-                | 6
-                | 7
-                | 8
-                | 14
-                | 18
-                | 19
-                | 20
-                | 21
-                | 22
-                | 23
-                | 24
-                | 25
-                | 26
-                | 27
-                | 30
-                | 31
-                | 0x122..=0x125 => {
-                    if op == 14 && !F::CFF2 && self.stack.len() >= 4 {
+                OP_HSTEM | OP_VSTEM | OP_VMOVETO | OP_RLINETO | OP_HLINETO | OP_VLINETO
+                | OP_RRCURVETO | OP_ENDCHAR | OP_HSTEMHM | OP_HINTMASK | OP_CNTRMASK
+                | OP_RMOVETO | OP_HMOVETO | OP_VSTEMHM | OP_RCURVELINE | OP_RLINECURVE
+                | OP_VVCURVETO | OP_HHCURVETO | OP_VHCURVETO | OP_HVCURVETO | OP_HFLEX
+                | OP_FLEX | OP_HFLEX1 | OP_FLEX1 => {
+                    if op == OP_ENDCHAR && !F::CFF2 && self.stack.len() >= 4 {
                         let n = self.stack.len();
                         // HarfBuzz truncates fractional character codes toward zero.
                         self.seac = self.stack[n - 2]
                             .seac_code()
                             .zip(self.stack[n - 1].seac_code());
                     }
-                    let hint = matches!(op, 1 | 3 | 18 | 19 | 20 | 23);
+                    let hint = matches!(
+                        op,
+                        OP_HSTEM | OP_VSTEM | OP_HSTEMHM | OP_HINTMASK | OP_CNTRMASK | OP_VSTEMHM
+                    );
                     if hint && self.drop_hints {
                         self.actions.hint(key, start, p, self.stack);
-                    } else if !(F::CFF2 && op == 14) {
+                    } else if !(F::CFF2 && op == OP_ENDCHAR) {
                         self.actions.command(op, self.stack, mask)?;
                     }
                     self.stack.clear();
-                    if op == 14 {
+                    if op == OP_ENDCHAR {
                         return Ok(true);
                     }
                 }
@@ -778,7 +802,7 @@ pub(super) fn flatten(
         .find_map(|v| v.blend.as_ref().map(|b| b.0));
     if let Some(ivs) = active.filter(|&ivs| ivs != inherited_ivs) {
         encoding::integer(&mut out, i32::try_from(ivs).map_err(|_| Error)?);
-        out.push(15);
+        out.push(OP_VSINDEX_CS as u8);
     }
     for cmd in commands {
         let mut i = 0;
@@ -810,7 +834,7 @@ pub(super) fn flatten(
                     }
                 }
                 encoding::integer(&mut out, n as i32);
-                out.push(16);
+                out.push(OP_BLEND_CS as u8);
                 i += n;
             } else {
                 encoding::encode(&mut out, v.default, false)?;
@@ -820,8 +844,8 @@ pub(super) fn flatten(
         encoding::emit_op(&mut out, cmd.op);
         out.extend(&cmd.mask);
     }
-    if !cff2 && out.last() != Some(&14) {
-        out.push(14);
+    if !cff2 && out.last().copied() != Some(OP_ENDCHAR as u8) {
+        out.push(OP_ENDCHAR as u8);
     }
     Ok(out)
 }

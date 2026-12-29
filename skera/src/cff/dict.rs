@@ -2,8 +2,26 @@
 
 use super::{
     encoding::{self, emit_op},
-    Error, Result,
+    make_op_esc, Error, Result, OP_VSINDEX_DICT,
 };
+
+// DICT-only operators (`u16` to match `encoding::op` and HarfBuzz's
+// `hb-cff-interp-common.hh`).
+const OP_BLUE_VALUES: u16 = 6;
+const OP_OTHER_BLUES: u16 = 7;
+const OP_FAMILY_BLUES: u16 = 8;
+const OP_FAMILY_OTHER_BLUES: u16 = 9;
+const OP_STD_HW: u16 = 10;
+const OP_STD_VW: u16 = 11;
+const OP_BLEND_DICT: u16 = 23;
+const OP_BLUE_SCALE: u16 = make_op_esc(9);
+const OP_BLUE_SHIFT: u16 = make_op_esc(10);
+const OP_BLUE_FUZZ: u16 = make_op_esc(11);
+const OP_STEM_SNAP_H: u16 = make_op_esc(12);
+const OP_STEM_SNAP_V: u16 = make_op_esc(13);
+const OP_FORCE_BOLD: u16 = make_op_esc(14);
+const OP_LANGUAGE_GROUP: u16 = make_op_esc(17);
+const OP_EXPANSION_FACTOR: u16 = make_op_esc(18);
 
 #[derive(Clone)]
 pub(super) struct Entry<'a> {
@@ -32,7 +50,7 @@ pub(super) fn parse_private(
             let op = encoding::op(data, &mut p)?;
             // Preserve the complete encoded entry independently of the live
             // operand stack. Each blend replaces its defaults/deltas/count.
-            if op == 23 {
+            if op == OP_BLEND_DICT {
                 let n = uint(args.pop().ok_or(Error)?)?;
                 let k = regions(ivs)?;
                 let consumed = n.checked_mul(k.checked_add(1).ok_or(Error)?).ok_or(Error)?;
@@ -40,7 +58,7 @@ pub(super) fn parse_private(
                 args.truncate(from.checked_add(n).ok_or(Error)?);
                 continue;
             }
-            if op == 22 {
+            if op == OP_VSINDEX_DICT {
                 ivs = uint(*args.first().ok_or(Error)?)?;
             }
             out.push(Entry {
@@ -93,7 +111,23 @@ pub(super) fn replacement(op: u16, args: &[usize]) -> Result<Vec<u8>> {
 pub(super) fn is_hint(op: u16) -> bool {
     // Matches HarfBuzz's dict_opset_t::is_hint_op: BlueValues..StdVW,
     // BlueScale..ForceBold, LanguageGroup and ExpansionFactor.
-    matches!(op, 6..=11 | 0x109..=0x10e | 0x111 | 0x112)
+    matches!(
+        op,
+        OP_BLUE_VALUES
+            | OP_OTHER_BLUES
+            | OP_FAMILY_BLUES
+            | OP_FAMILY_OTHER_BLUES
+            | OP_STD_HW
+            | OP_STD_VW
+            | OP_BLUE_SCALE
+            | OP_BLUE_SHIFT
+            | OP_BLUE_FUZZ
+            | OP_STEM_SNAP_H
+            | OP_STEM_SNAP_V
+            | OP_FORCE_BOLD
+            | OP_LANGUAGE_GROUP
+            | OP_EXPANSION_FACTOR
+    )
 }
 
 #[cfg(test)]

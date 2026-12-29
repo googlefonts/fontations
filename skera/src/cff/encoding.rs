@@ -1,42 +1,58 @@
 //! Checked encoders for the two CFF binary languages and INDEX objects.
 
-use super::{Error, Result};
+use super::{
+    Error, Result, OP_ESCAPE, OP_ESC_BASE, OP_FIXED_CS, OP_ONE_BYTE_INT_FIRST,
+    OP_ONE_BYTE_INT_LAST, OP_SHORTINT, OP_TWO_BYTE_NEG_INT0, OP_TWO_BYTE_NEG_INT3,
+    OP_TWO_BYTE_POS_INT0, OP_TWO_BYTE_POS_INT3,
+};
+
+// Encoding-only prefix bytes and biases from HarfBuzz's `hb-cff-interp-common.hh`.
+const OP_LONGINT_DICT: u8 = 29;
+const OP_BCD: u8 = 30;
+const ONE_BYTE_BIAS: i32 = (OP_ONE_BYTE_INT_FIRST as i32 + OP_ONE_BYTE_INT_LAST as i32) / 2;
+const ONE_BYTE_MIN: i32 = OP_ONE_BYTE_INT_FIRST as i32 - ONE_BYTE_BIAS;
+const ONE_BYTE_MAX: i32 = OP_ONE_BYTE_INT_LAST as i32 - ONE_BYTE_BIAS;
+const TWO_BYTE_BASE: i32 = ONE_BYTE_MAX + 1;
+const TWO_BYTE_MAX: i32 =
+    TWO_BYTE_BASE + (OP_TWO_BYTE_POS_INT3 as i32 - OP_TWO_BYTE_POS_INT0 as i32 + 1) * 256 - 1;
+const TWO_BYTE_MIN: i32 = -TWO_BYTE_MAX;
+const TWO_BYTE_NEG_MAX: i32 = -TWO_BYTE_BASE;
 
 #[inline]
 pub(super) fn number(data: &[u8], pos: &mut usize, dict: bool) -> Result<Option<f64>> {
     let b = *data.get(*pos).ok_or(Error)?;
     let start = *pos;
-    if let 32..=246 = b {
+    if let OP_ONE_BYTE_INT_FIRST..=OP_ONE_BYTE_INT_LAST = b {
         *pos = start + 1;
-        return Ok(Some((b as i32 - 139) as f64));
+        return Ok(Some((b as i32 - ONE_BYTE_BIAS) as f64));
     }
     let value = match b {
-        247..=250 => {
+        OP_TWO_BYTE_POS_INT0..=OP_TWO_BYTE_POS_INT3 => {
             let byte = *data.get(start + 1).ok_or(Error)?;
             *pos = start + 2;
-            ((b as i32 - 247) * 256 + byte as i32 + 108) as f64
+            ((b as i32 - OP_TWO_BYTE_POS_INT0 as i32) * 256 + byte as i32 + TWO_BYTE_BASE) as f64
         }
-        251..=254 => {
+        OP_TWO_BYTE_NEG_INT0..=OP_TWO_BYTE_NEG_INT3 => {
             let byte = *data.get(start + 1).ok_or(Error)?;
             *pos = start + 2;
-            (-(b as i32 - 251) * 256 - byte as i32 - 108) as f64
+            (-(b as i32 - OP_TWO_BYTE_NEG_INT0 as i32) * 256 - byte as i32 - TWO_BYTE_BASE) as f64
         }
-        28 => {
+        OP_SHORTINT => {
             let bytes = data.get(start + 1..start + 3).ok_or(Error)?;
             *pos = start + 3;
             i16::from_be_bytes(bytes.try_into().map_err(|_| Error)?) as f64
         }
-        29 if dict => {
+        OP_LONGINT_DICT if dict => {
             let bytes = data.get(start + 1..start + 5).ok_or(Error)?;
             *pos = start + 5;
             i32::from_be_bytes(bytes.try_into().map_err(|_| Error)?) as f64
         }
-        255 if !dict => {
+        OP_FIXED_CS if !dict => {
             let bytes = data.get(start + 1..start + 5).ok_or(Error)?;
             *pos = start + 5;
             i32::from_be_bytes(bytes.try_into().map_err(|_| Error)?) as f64 / 65536.
         }
-        30 if dict => {
+        OP_BCD if dict => {
             let mut p = start + 1;
             let mut s = String::new();
             'bcd: loop {
@@ -71,18 +87,18 @@ pub(super) fn number(data: &[u8], pos: &mut usize, dict: bool) -> Result<Option<
 pub(super) fn op(data: &[u8], pos: &mut usize) -> Result<u16> {
     let b = *data.get(*pos).ok_or(Error)?;
     *pos += 1;
-    Ok(if b == 12 {
+    Ok(if b == OP_ESCAPE {
         let second = *data.get(*pos).ok_or(Error)?;
         *pos += 1;
-        0x100 | second as u16
+        OP_ESC_BASE | second as u16
     } else {
         b as u16
     })
 }
 
 pub(super) fn emit_op(out: &mut Vec<u8>, op: u16) {
-    if op >= 0x100 {
-        out.push(12);
+    if op >= OP_ESC_BASE {
+        out.push(OP_ESCAPE);
     }
     out.push(op as u8);
 }
@@ -95,27 +111,27 @@ pub(super) fn integer(out: &mut Vec<u8>, v: i32) {
 pub(super) fn integer_bytes(v: i32) -> ([u8; 5], usize) {
     let mut bytes = [0; 5];
     match v {
-        -107..=107 => {
-            bytes[0] = (v + 139) as u8;
+        ONE_BYTE_MIN..=ONE_BYTE_MAX => {
+            bytes[0] = (v + ONE_BYTE_BIAS) as u8;
             (bytes, 1)
         }
-        108..=1131 => {
-            let n = v - 108;
-            bytes[..2].copy_from_slice(&[(247 + (n >> 8)) as u8, n as u8]);
+        TWO_BYTE_BASE..=TWO_BYTE_MAX => {
+            let n = v - TWO_BYTE_BASE;
+            bytes[..2].copy_from_slice(&[OP_TWO_BYTE_POS_INT0 + (n >> 8) as u8, n as u8]);
             (bytes, 2)
         }
-        -1131..=-108 => {
-            let n = -v - 108;
-            bytes[..2].copy_from_slice(&[(251 + (n >> 8)) as u8, n as u8]);
+        TWO_BYTE_MIN..=TWO_BYTE_NEG_MAX => {
+            let n = -v - TWO_BYTE_BASE;
+            bytes[..2].copy_from_slice(&[OP_TWO_BYTE_NEG_INT0 + (n >> 8) as u8, n as u8]);
             (bytes, 2)
         }
         -32768..=32767 => {
-            bytes[0] = 28;
+            bytes[0] = OP_SHORTINT;
             bytes[1..3].copy_from_slice(&(v as i16).to_be_bytes());
             (bytes, 3)
         }
         _ => {
-            bytes[0] = 29;
+            bytes[0] = OP_LONGINT_DICT;
             bytes[1..].copy_from_slice(&v.to_be_bytes());
             (bytes, 5)
         }
@@ -123,7 +139,7 @@ pub(super) fn integer_bytes(v: i32) -> ([u8; 5], usize) {
 }
 
 pub(super) fn long(out: &mut Vec<u8>, v: i32) {
-    out.push(29);
+    out.push(OP_LONGINT_DICT);
     out.extend(v.to_be_bytes());
 }
 
@@ -137,7 +153,7 @@ pub(super) fn encode(out: &mut Vec<u8>, value: f64, dict: bool) -> Result<()> {
         }
         integer(out, value as i32);
     } else if dict {
-        out.push(30);
+        out.push(OP_BCD);
         let mut nibbles = Vec::new();
         for b in format!("{value:.8e}").bytes() {
             match b {
@@ -160,7 +176,7 @@ pub(super) fn encode(out: &mut Vec<u8>, value: f64, dict: bool) -> Result<()> {
         if fixed < i32::MIN as f64 || fixed > i32::MAX as f64 {
             return Err(Error);
         }
-        out.push(255);
+        out.push(OP_FIXED_CS);
         out.extend((fixed as i32).to_be_bytes());
     }
     Ok(())
