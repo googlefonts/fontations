@@ -410,19 +410,29 @@ impl MaskData<'_> {
             return Err(MaskDataDecodeError::InvalidDimensions);
         }
         let dst = &mut dst[..total_pixels];
+        if !matches!(self.bpp, 1 | 2 | 4 | 8) {
+            return Err(MaskDataDecodeError::InvalidDimensions);
+        }
         if !self.is_packed {
             // Byte-aligned: each row is padded to a byte boundary.
-            let row_bytes = (w * bits).div_ceil(8);
+            let row_bytes = w
+                .checked_mul(bits)
+                .ok_or(MaskDataDecodeError::SizeOverflow)?
+                .div_ceil(8);
             let expected_data_len = row_bytes
                 .checked_mul(h)
                 .ok_or(MaskDataDecodeError::SizeOverflow)?;
-            if self.data.len() < expected_data_len {
+            // The data may carry more than the dimensions need, just as it
+            // may in the bit-aligned case below. Decode exactly the rows
+            // the dimensions describe rather than walking off the end of
+            // `dst` on the first extra row.
+            let Some(data) = self.data.get(..expected_data_len) else {
                 return Err(MaskDataDecodeError::InvalidDimensions);
-            }
+            };
             let mut dst_idx = 0;
             match self.bpp {
                 1 => {
-                    for row in self.data.chunks(row_bytes) {
+                    for row in data.chunks_exact(row_bytes) {
                         for x in 0..w {
                             dst[dst_idx] = ((row[x >> 3] >> (!x & 7)) & 1) * 255;
                             dst_idx += 1;
@@ -430,7 +440,7 @@ impl MaskData<'_> {
                     }
                 }
                 2 => {
-                    for row in self.data.chunks(row_bytes) {
+                    for row in data.chunks_exact(row_bytes) {
                         for x in 0..w {
                             dst[dst_idx] = ((row[x >> 2] >> (!(x * 2) & 6)) & 3) * 85;
                             dst_idx += 1;
@@ -438,7 +448,7 @@ impl MaskData<'_> {
                     }
                 }
                 4 => {
-                    for row in self.data.chunks(row_bytes) {
+                    for row in data.chunks_exact(row_bytes) {
                         for x in 0..w {
                             dst[dst_idx] = ((row[x >> 1] >> (!(x * 4) & 4)) & 15) * 17;
                             dst_idx += 1;
@@ -446,7 +456,7 @@ impl MaskData<'_> {
                     }
                 }
                 8 => {
-                    for row in self.data.chunks(row_bytes) {
+                    for row in data.chunks_exact(row_bytes) {
                         dst[dst_idx..dst_idx + w].copy_from_slice(&row[..w]);
                         dst_idx += w;
                     }
@@ -495,6 +505,12 @@ impl MaskData<'_> {
         let w = width as usize;
         let h = height as usize;
         let total_pixels = w.checked_mul(h).ok_or(MaskDataDecodeError::SizeOverflow)?;
+        // Every pixel needs at least one bit of input, so dimensions the
+        // data can't possibly satisfy are rejected before allocating a
+        // buffer sized by them.
+        if total_pixels > self.data.len().saturating_mul(8) {
+            return Err(MaskDataDecodeError::InvalidDimensions);
+        }
         let mut dst = vec![0u8; total_pixels];
         self.decode_to_slice(width, height, &mut dst)?;
         Ok(dst)
@@ -800,5 +816,54 @@ mod tests {
         };
         let mut empty_buf = [0u8; 0];
         empty.decode_to_slice(0, 0, &mut empty_buf).unwrap();
+    }
+
+    #[test]
+    fn decode_ignores_data_past_the_dimensions() {
+        // A mask can carry more bytes than the dimensions describe, and
+        // the bit-aligned path has always ignored the excess. The
+        // byte-aligned path used to walk it as extra rows and panic.
+        for is_packed in [false, true] {
+            let mask = MaskData {
+                bpp: 8,
+                is_packed,
+                data: &[10, 20, 30, 40, 50, 60],
+            };
+            assert_eq!(mask.decode(2, 2).unwrap(), [10, 20, 30, 40]);
+            let mask = MaskData {
+                bpp: 8,
+                is_packed,
+                data: &[10, 20, 30, 40, 50],
+            };
+            assert_eq!(mask.decode(2, 2).unwrap(), [10, 20, 30, 40]);
+        }
+        let mask = MaskData {
+            bpp: 1,
+            is_packed: false,
+            data: &[0xA0, 0x50, 0xFF],
+        };
+        assert_eq!(mask.decode(4, 2).unwrap(), [255, 0, 255, 0, 0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn decode_rejects_dimensions_the_data_cannot_satisfy() {
+        let mask = MaskData {
+            bpp: 8,
+            is_packed: false,
+            data: &[0; 4],
+        };
+        assert_eq!(
+            mask.decode(100_000, 100_000),
+            Err(MaskDataDecodeError::InvalidDimensions)
+        );
+        let mask = MaskData {
+            bpp: 3,
+            is_packed: false,
+            data: &[0; 4],
+        };
+        assert_eq!(
+            mask.decode(2, 2),
+            Err(MaskDataDecodeError::InvalidDimensions)
+        );
     }
 }
