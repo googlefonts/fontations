@@ -213,32 +213,37 @@ fn generate_font_read(item: &Table) -> syn::Result<TokenStream> {
         Some(generic) => quote!(impl<#generic> ReadArgs for #name<'_, #generic>),
         None => quote!(impl ReadArgs for #name<'_>),
     };
+    let font_read_impl = item.attrs.skip_font_read.is_none().then(|| {
+        quote! {
+            impl<'a, #generic> FontRead<'a> for #name<'a, #generic> {
+                fn read_with_args(data: FontData<'a>, #args_arg: #args_type) -> Result<Self, ReadError> {
+                    #destructure_pattern
+                    #[allow(clippy::absurd_extreme_comparisons)] // if MIN_SIZE is 0
+                    if data.len() < Self::MIN_SIZE {
+                        return Err(ReadError::OutOfBounds);
+                    }
+                    // The header is a prefix of the minimum size, so this can't fail.
+                    let Some(data) = TableDataRef::new(data.as_bytes()) else {
+                        return Err(ReadError::OutOfBounds);
+                    };
+                     Ok(
+                         Self {
+                             data,
+                             #( #arg_idents, )*
+                             #phantom
+                         }
+                     )
+                }
+            }
+        }
+    });
     Ok(quote! {
         #error_if_phantom_and_read_args
         #read_args_impl_header {
             type Args = #args_type;
         }
 
-        impl<'a, #generic> FontRead<'a> for #name<'a, #generic> {
-            fn read_with_args(data: FontData<'a>, #args_arg: #args_type) -> Result<Self, ReadError> {
-                #destructure_pattern
-                #[allow(clippy::absurd_extreme_comparisons)] // if MIN_SIZE is 0
-                if data.len() < Self::MIN_SIZE {
-                    return Err(ReadError::OutOfBounds);
-                }
-                // The header is a prefix of the minimum size, so this can't fail.
-                let Some(data) = TableDataRef::new(data.as_bytes()) else {
-                    return Err(ReadError::OutOfBounds);
-                };
-                 Ok(
-                     Self {
-                         data,
-                         #( #arg_idents, )*
-                         #phantom
-                     }
-                 )
-            }
-        }
+        #font_read_impl
         #maybe_custom_read_fn
     })
 }

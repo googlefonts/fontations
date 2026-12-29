@@ -10,7 +10,7 @@ The basics:
   ```sh
   # Rebuild all the things (normal use case)
   $ cargo run --bin=codegen resources/codegen_plan.toml
-  
+
   # Process a single file
   $ cargo run --bin=codegen file $mode $input
   $ cargo run --bin=codegen file parse resources/codegen_inputs/cmap.rs > read-fonts/generated/generated_cmap.rs
@@ -141,6 +141,10 @@ attributes.
 
 The following annotations are supported on top-level objects:
 
+- `#[skip_font_read]`: if present on a `table`, we will not generate a
+  `FontRead` implementation and will leave its `FixedHeader` empty (keeping
+  getters bounds-checked) so a custom implementation can accept slices shorter
+  than `MIN_SIZE`.
 - `#[skip_font_write]`: if present, we will not generate a `FontWrite`
   implementation for this type. This is useful if a type needs some manual
   processing before it can be compiled.

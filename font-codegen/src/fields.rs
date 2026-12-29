@@ -882,7 +882,10 @@ impl Field {
         if self.attrs.skip_getter.is_none() {
             return true;
         }
-        self.is_computed() || self.is_count() || self.attrs.compile_with.is_some()
+        self.is_computed()
+            || self.is_count()
+            || self.attrs.compile_with.is_some()
+            || self.attrs.to_owned.is_some()
     }
 
     pub(crate) fn offset_getter_name(&self) -> Option<syn::Ident> {
