@@ -2,11 +2,27 @@
 
 include!("../../../generated/generated_cff2.rs");
 
+impl FontWrite for Index {
+    fn write_into(&self, writer: &mut TableWriter) {
+        self.count.write_into(writer);
+        if self.count == 0 {
+            return;
+        }
+        self.off_size.write_into(writer);
+        self.offsets.write_into(writer);
+        self.data.write_into(writer);
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Named("Index")
+    }
+}
+
 impl Index {
     /// Construct an `Index` from a list of byte items.
     pub fn from_items(items: Vec<Vec<u8>>) -> Self {
         if items.is_empty() {
-            return Index::new(0, 1, vec![1], vec![]);
+            return Index::new(0, 0, vec![], vec![]);
         }
 
         let count = items.len() as u32;
@@ -63,5 +79,21 @@ mod tests {
         let items = vec![vec![1, 2, 3], vec![4, 5]];
         let index = Index::from_items(items);
         assert_eq!(index.count, 2);
+    }
+
+    #[test]
+    fn empty_index2_roundtrip() {
+        let index = Index::from_items(vec![]);
+        let bytes = crate::dump_table(&index).unwrap();
+        assert_eq!(bytes, [0, 0, 0, 0]);
+
+        let parsed = read_fonts::ps::cff::v2::Index::read(FontData::new(&bytes)).unwrap();
+        assert_eq!(parsed.count(), 0);
+        assert_eq!(parsed.off_size(), 0);
+        assert_eq!(parsed.size_in_bytes(), Some(4));
+
+        let owned = Index::read(FontData::new(&bytes)).unwrap();
+        assert_eq!(owned, index);
+        assert_eq!(crate::dump_table(&owned).unwrap(), [0, 0, 0, 0]);
     }
 }

@@ -120,18 +120,6 @@ impl Index {
     }
 }
 
-impl FontWrite for Index {
-    fn write_into(&self, writer: &mut TableWriter) {
-        self.count.write_into(writer);
-        self.off_size.write_into(writer);
-        self.offsets.write_into(writer);
-        self.data.write_into(writer);
-    }
-    fn table_type(&self) -> TableType {
-        TableType::Named("Index")
-    }
-}
-
 impl Validate for Index {
     fn validate_impl(&self, _ctx: &mut ValidationCtx) {}
 }

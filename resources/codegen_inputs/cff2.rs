@@ -28,6 +28,7 @@ table Cff2Header {
 // CFF2 INDEXes are emitted as a 4-byte count without offSize/offsets.
 /// An array of variable-sized objects in a `CFF2` table.
 #[skip_font_read]
+#[skip_font_write]
 table Index {
     /// Number of objects stored in INDEX.
     count: u32,
