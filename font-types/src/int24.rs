@@ -3,7 +3,9 @@
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "bytemuck", derive(bytemuck::AnyBitPattern))]
 #[repr(transparent)]
-pub struct Int24(i32);
+pub struct Int24(
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "deserialize_in_range"))] i32,
+);
 
 impl Int24 {
     /// The smallest value that can be represented by this integer type.
@@ -48,6 +50,20 @@ impl Int24 {
             extra_byte | ((bytes[0] as i32) << 16) | ((bytes[1] as i32) << 8) | bytes[2] as i32,
         )
     }
+}
+
+#[cfg(feature = "serde")]
+fn deserialize_in_range<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<i32, D::Error> {
+    let raw = <i32 as serde::Deserialize>::deserialize(deserializer)?;
+    if !(Int24::MIN.0..=Int24::MAX.0).contains(&raw) {
+        return Err(serde::de::Error::invalid_value(
+            serde::de::Unexpected::Signed(raw.into()),
+            &"a signed 24-bit integer",
+        ));
+    }
+    Ok(raw)
 }
 
 impl From<Int24> for i32 {
