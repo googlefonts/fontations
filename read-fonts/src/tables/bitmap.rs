@@ -21,96 +21,98 @@ impl BitmapSize {
             return Err(ReadError::OutOfBounds);
         }
         let subtable_list = self.index_subtable_list(offset_data)?;
+        // OpenType requires records sorted by firstGlyphIndex and recommends
+        // non-overlapping ranges. Only resolve the last range starting at or
+        // before this glyph, even when many strikes share the same list.
+        let records = subtable_list.index_subtable_records();
+        let end = records.partition_point(|record| record.first_glyph_index() <= glyph_id);
+        let record = records[..end].last().ok_or(ReadError::OutOfBounds)?;
+        if !(record.first_glyph_index()..=record.last_glyph_index()).contains(&glyph_id) {
+            return Err(ReadError::OutOfBounds);
+        }
+        let subtable = record.index_subtable(subtable_list.offset_data())?;
         let mut location = BitmapLocation {
             bit_depth: self.bit_depth,
             ..BitmapLocation::default()
         };
-        for record in subtable_list.index_subtable_records() {
-            let subtable = record.index_subtable(subtable_list.offset_data())?;
-            if !(record.first_glyph_index()..=record.last_glyph_index()).contains(&glyph_id) {
-                continue;
+        // glyph index relative to the first glyph in the subtable
+        let glyph_ix = glyph_id.to_u32() as usize - record.first_glyph_index().to_u32() as usize;
+        match &subtable {
+            IndexSubtable::Format1(st) => {
+                location.format = st.image_format();
+                let [first_offset, second_offset] =
+                    array::get_pair(st.sbit_offsets(), glyph_ix)?.map(|o| o.get() as usize);
+                let base = CheckedOffset::new(st.image_data_offset() as usize);
+                let start = base.add(first_offset).ok_or_oob()?;
+                let end = base.add(second_offset).ok_or_oob()?;
+                location.data_offset = start;
+                if end < start {
+                    return Err(ReadError::OutOfBounds);
+                }
+                location.data_size = end - start;
             }
-            // glyph index relative to the first glyph in the subtable
-            let glyph_ix =
-                glyph_id.to_u32() as usize - record.first_glyph_index().to_u32() as usize;
-            match &subtable {
-                IndexSubtable::Format1(st) => {
-                    location.format = st.image_format();
-                    let [first_offset, second_offset] =
-                        array::get_pair(st.sbit_offsets(), glyph_ix)?.map(|o| o.get() as usize);
-                    let base = CheckedOffset::new(st.image_data_offset() as usize);
-                    let start = base.add(first_offset).ok_or_oob()?;
-                    let end = base.add(second_offset).ok_or_oob()?;
-                    location.data_offset = start;
-                    if end < start {
-                        return Err(ReadError::OutOfBounds);
-                    }
-                    location.data_size = end - start;
-                }
-                IndexSubtable::Format2(st) => {
-                    location.format = st.image_format();
-                    let data_size = st.image_size() as usize;
-                    location.data_size = data_size;
-                    location.data_offset = CheckedOffset::new(glyph_ix)
-                        .mul(data_size)
-                        .add(st.image_data_offset() as usize)
-                        .ok_or_oob()?;
-                    location.metrics = Some(*st.big_metrics());
-                }
-                IndexSubtable::Format3(st) => {
-                    location.format = st.image_format();
-                    let [first_offset, second_offset] =
-                        array::get_pair(st.sbit_offsets(), glyph_ix)?.map(|o| o.get() as usize);
-                    let base = CheckedOffset::new(st.image_data_offset() as usize);
-                    let start = base.add(first_offset).ok_or_oob()?;
-                    let end = base.add(second_offset).ok_or_oob()?;
-                    location.data_offset = start;
-                    if end < start {
-                        return Err(ReadError::OutOfBounds);
-                    }
-                    location.data_size = end - start;
-                }
-                IndexSubtable::Format4(st) => {
-                    location.format = st.image_format();
-                    let array = st.glyph_array();
-                    let array_ix = match array
-                        .binary_search_by(|x| x.glyph_id().to_u32().cmp(&glyph_id.to_u32()))
-                    {
-                        Ok(ix) => ix,
-                        _ => return Err(ReadError::InvalidCollectionIndex(glyph_id.to_u32())),
-                    };
-                    let [first_offset, second_offset] =
-                        array::get_pair(array, array_ix)?.map(|p| p.sbit_offset() as usize);
-                    let base = CheckedOffset::new(st.image_data_offset() as usize);
-                    let start = base.add(first_offset).ok_or_oob()?;
-                    let end = base.add(second_offset).ok_or_oob()?;
-                    location.data_offset = start;
-                    if end < start {
-                        return Err(ReadError::OutOfBounds);
-                    }
-                    location.data_size = end - start;
-                }
-                IndexSubtable::Format5(st) => {
-                    location.format = st.image_format();
-                    let array = st.glyph_array();
-                    let array_ix = match array
-                        .binary_search_by(|gid| gid.get().to_u32().cmp(&glyph_id.to_u32()))
-                    {
-                        Ok(ix) => ix,
-                        _ => return Err(ReadError::InvalidCollectionIndex(glyph_id.to_u32())),
-                    };
-                    let data_size = st.image_size() as usize;
-                    location.data_size = data_size;
-                    location.data_offset = CheckedOffset::new(array_ix)
-                        .mul(data_size)
-                        .add(st.image_data_offset() as usize)
-                        .ok_or_oob()?;
-                    location.metrics = Some(*st.big_metrics());
-                }
+            IndexSubtable::Format2(st) => {
+                location.format = st.image_format();
+                let data_size = st.image_size() as usize;
+                location.data_size = data_size;
+                location.data_offset = CheckedOffset::new(glyph_ix)
+                    .mul(data_size)
+                    .add(st.image_data_offset() as usize)
+                    .ok_or_oob()?;
+                location.metrics = Some(*st.big_metrics());
             }
-            return Ok(location);
+            IndexSubtable::Format3(st) => {
+                location.format = st.image_format();
+                let [first_offset, second_offset] =
+                    array::get_pair(st.sbit_offsets(), glyph_ix)?.map(|o| o.get() as usize);
+                let base = CheckedOffset::new(st.image_data_offset() as usize);
+                let start = base.add(first_offset).ok_or_oob()?;
+                let end = base.add(second_offset).ok_or_oob()?;
+                location.data_offset = start;
+                if end < start {
+                    return Err(ReadError::OutOfBounds);
+                }
+                location.data_size = end - start;
+            }
+            IndexSubtable::Format4(st) => {
+                location.format = st.image_format();
+                let array = st.glyph_array();
+                let array_ix = match array
+                    .binary_search_by(|x| x.glyph_id().to_u32().cmp(&glyph_id.to_u32()))
+                {
+                    Ok(ix) => ix,
+                    _ => return Err(ReadError::InvalidCollectionIndex(glyph_id.to_u32())),
+                };
+                let [first_offset, second_offset] =
+                    array::get_pair(array, array_ix)?.map(|p| p.sbit_offset() as usize);
+                let base = CheckedOffset::new(st.image_data_offset() as usize);
+                let start = base.add(first_offset).ok_or_oob()?;
+                let end = base.add(second_offset).ok_or_oob()?;
+                location.data_offset = start;
+                if end < start {
+                    return Err(ReadError::OutOfBounds);
+                }
+                location.data_size = end - start;
+            }
+            IndexSubtable::Format5(st) => {
+                location.format = st.image_format();
+                let array = st.glyph_array();
+                let array_ix = match array
+                    .binary_search_by(|gid| gid.get().to_u32().cmp(&glyph_id.to_u32()))
+                {
+                    Ok(ix) => ix,
+                    _ => return Err(ReadError::InvalidCollectionIndex(glyph_id.to_u32())),
+                };
+                let data_size = st.image_size() as usize;
+                location.data_size = data_size;
+                location.data_offset = CheckedOffset::new(array_ix)
+                    .mul(data_size)
+                    .add(st.image_data_offset() as usize)
+                    .ok_or_oob()?;
+                location.metrics = Some(*st.big_metrics());
+            }
         }
-        Err(ReadError::OutOfBounds)
+        Ok(location)
     }
 
     /// Returns the [IndexSubtableList] associated with this size.
@@ -465,6 +467,43 @@ mod tests {
             .push(GlyphId16::new(0))
             .push(IndexSubtableRecord::RAW_BYTE_LEN as u32)
             .extend(subtable.iter().copied())
+    }
+
+    #[test]
+    fn location_searches_the_full_record_list() {
+        const COUNT: u32 = 4097;
+        let offset = COUNT * IndexSubtableRecord::RAW_BYTE_LEN as u32;
+        let mut data = BeBuffer::new()
+            .push(BitmapSize::RAW_BYTE_LEN as u32)
+            .push(offset + 20)
+            .push(COUNT)
+            .push(0u32)
+            .extend([0u8; 2 * SbitLineMetrics::RAW_BYTE_LEN])
+            .push(0u16)
+            .push(8193u16)
+            .extend([12u8, 12, 1, 1]);
+        // Leave gaps between ranges. An unrelated broken offset must not
+        // prevent a lookup in the last range.
+        for i in 0..COUNT {
+            let first = (2 * i) as u16;
+            let last = if i == COUNT - 1 { first + 1 } else { first };
+            data = data
+                .push(first)
+                .push(last)
+                .push(if i == 1 { u32::MAX } else { offset });
+        }
+        let data = data
+            .push(2u16) // index format
+            .push(5u16) // image format
+            .push(0u32) // image data offset
+            .push(4u32) // image size
+            .extend([0u8; 8]); // big metrics
+        let lookup = |gid| bitmap_size_location(data.data(), GlyphId::new(gid));
+        assert_eq!(lookup(0).unwrap().data_offset, 0);
+        assert!(lookup(2).is_err());
+        assert!(matches!(lookup(8191), Err(ReadError::OutOfBounds)));
+        assert_eq!(lookup(8192).unwrap().data_offset, 0);
+        assert_eq!(lookup(8193).unwrap().data_offset, 4);
     }
 
     #[test]
