@@ -1,6 +1,6 @@
 //! Operand stack for CFF/CFF2 parsing.
 
-use super::blend::BlendState;
+use super::blend::ActiveRegion;
 use crate::model::Error;
 use types::Fixed;
 
@@ -27,6 +27,18 @@ pub struct Stack {
     values: [i32; MAX_STACK],
     value_is_fixed: [bool; MAX_STACK],
     top: usize,
+}
+
+/// Parses an integer of one, two or three bytes.
+#[inline(always)]
+fn parse_short_int(bytes: &[u8]) -> Option<(i32, usize)> {
+    Some(match *bytes {
+        [b0 @ 32..=246, ..] => (b0 as i32 - 139, 1),
+        [b0 @ 247..=250, b1, ..] => ((b0 as i32 - 247) * 256 + b1 as i32 + 108, 2),
+        [b0 @ 251..=254, b1, ..] => (-(b0 as i32 - 251) * 256 - b1 as i32 - 108, 2),
+        [28, b1, b2, ..] => (i16::from_be_bytes([b1, b2]) as i32, 3),
+        _ => return None,
+    })
 }
 
 impl Stack {
@@ -76,6 +88,98 @@ impl Stack {
             Number::I32(value) => self.push_impl(value, false),
             Number::Fixed(value) => self.push_impl(value.to_bits(), true),
         }
+    }
+
+    /// Pushes the integers that `charstring` begins with, and returns the
+    /// number of bytes they take.
+    ///
+    /// This takes the integers of one, two and three bytes. It ends at any
+    /// other byte, at an integer that is cut short, and when the stack is
+    /// full, leaving each of those to the caller.
+    ///
+    /// See "3.2 Charstring Number Encoding" <https://adobe-type-tools.github.io/font-tech-notes/pdfs/5177.Type2.pdf#page=12>
+    //
+    // Not inlined: the evaluator calls this at the top of its loop, and
+    // with this loop merged into that one, a build with `panic = "abort"`
+    // executes more instructions for the same charstrings.
+    #[inline(never)]
+    pub(crate) fn push_ints(&mut self, charstring: &[u8]) -> usize {
+        let mut top = self.top;
+        let mut pos = 0;
+        while top < Self::MANY_INTS {
+            let Some((value, len)) = parse_short_int(&charstring[pos..]) else {
+                self.top = top;
+                return pos;
+            };
+            self.values[top] = value;
+            self.value_is_fixed[top] = false;
+            top += 1;
+            pos += len;
+        }
+        self.top = top;
+        self.push_many_ints(charstring, pos)
+    }
+
+    /// The depth of the stack from which on [`push_ints`](Self::push_ints)
+    /// looks for runs of single bytes. Operators other than blends of many
+    /// regions seldom have as many operands, so most fonts do not pay for it.
+    const MANY_INTS: usize = 32;
+
+    /// Continues [`push_ints`](Self::push_ints) on a deep stack.
+    ///
+    /// In a font with many regions, most integers are deltas, and most of
+    /// those take a single byte, so runs of these are taken eight at a time.
+    #[inline(never)]
+    fn push_many_ints(&mut self, charstring: &[u8], mut pos: usize) -> usize {
+        let mut top = self.top;
+        // After a failure, there is no use in trying again before the byte
+        // that is in the way.
+        let mut try_chunk = true;
+        while top < MAX_STACK {
+            if try_chunk {
+                if let Some(chunk) = charstring[pos..].first_chunk() {
+                    if self.set_single_byte_ints(top, chunk) {
+                        top += chunk.len();
+                        pos += chunk.len();
+                        continue;
+                    }
+                }
+            }
+            let Some((value, len)) = parse_short_int(&charstring[pos..]) else {
+                break;
+            };
+            self.values[top] = value;
+            self.value_is_fixed[top] = false;
+            top += 1;
+            pos += len;
+            try_chunk = len != 1;
+        }
+        self.top = top;
+        pos
+    }
+
+    /// Sets the elements from `index` on to the integers in `bytes` if each of
+    /// them takes a single byte and there is room for all.
+    #[inline(always)]
+    fn set_single_byte_ints(&mut self, index: usize, bytes: &[u8; 8]) -> bool {
+        let (Some(values), Some(is_fixed)) = (
+            self.values[index..].first_chunk_mut::<8>(),
+            self.value_is_fixed[index..].first_chunk_mut::<8>(),
+        ) else {
+            return false;
+        };
+        // Without a branch for each byte, to let the compiler use vectors
+        if !bytes
+            .iter()
+            .fold(true, |all, b0| all & (32..=246).contains(b0))
+        {
+            return false;
+        }
+        for (value, b0) in values.iter_mut().zip(bytes) {
+            *value = *b0 as i32 - 139;
+        }
+        *is_fixed = [false; 8];
+        true
     }
 
     /// Sets the element at `index` to the given `number`.
@@ -233,11 +337,19 @@ impl Stack {
         }
     }
 
-    /// Apply the `blend` operator.
+    /// Apply the `blend` operator, for variation data with `region_count`
+    /// regions.
+    ///
+    /// `active_regions` gives those with a non-zero scalar, in order. It is
+    /// called if the operands are valid and there is a value to blend.
     ///
     /// See <https://learn.microsoft.com/en-us/typography/opentype/spec/cff2charstr#syntax-for-font-variations-support-operators>
     #[inline(never)]
-    pub fn apply_blend(&mut self, blend_state: &BlendState) -> Result<(), Error> {
+    pub(crate) fn apply_blend<'a>(
+        &mut self,
+        region_count: usize,
+        active_regions: impl FnOnce() -> Result<&'a [ActiveRegion], Error>,
+    ) -> Result<(), Error> {
         // When the blend operator is invoked, the stack will contain a set
         // of target values, followed by sets of deltas for those values for
         // each variation region, followed by the count of target values.
@@ -257,7 +369,6 @@ impl Stack {
         if target_value_count > self.top {
             return Err(Error::InvalidOperation);
         }
-        let region_count = blend_state.region_count()?;
         // We expect at least `target_value_count * (region_count + 1)`
         // elements on the stack.
         let operand_count = target_value_count * (region_count + 1);
@@ -268,33 +379,55 @@ impl Stack {
         // our active range.
         let start = self.len() - operand_count;
         let end = start + operand_count;
-        // For simplicity, convert all elements to fixed up front.
-        for (value, is_fixed) in self.values[start..end]
-            .iter_mut()
-            .zip(&mut self.value_is_fixed[start..])
-        {
-            if !*is_fixed {
-                *value = Fixed::from_i32(*value).to_bits();
+        let (values, deltas) = self.values[start..end].split_at_mut(target_value_count);
+        let (values_fixed, deltas_fixed) =
+            self.value_is_fixed[start..end].split_at_mut(target_value_count);
+        let to_fixed = |value: i32, is_fixed: bool| {
+            if is_fixed {
+                Fixed::from_bits(value)
+            } else {
+                Fixed::from_i32(value)
+            }
+        };
+        // Each value takes the deltas of the regions with a non-zero scalar.
+        // Those are known up front, so the deltas of the other regions are
+        // never looked at.
+        let active_regions = if target_value_count != 0 {
+            active_regions()?
+        } else {
+            &[]
+        };
+        if active_regions.len() == region_count && region_count != 0 {
+            // Every region counts, as is usual in a font with few axes, so
+            // the deltas of a value are taken as they come.
+            let deltas = deltas
+                .chunks_exact(region_count)
+                .zip(deltas_fixed.chunks_exact(region_count));
+            for ((value, is_fixed), (deltas, deltas_fixed)) in
+                values.iter_mut().zip(values_fixed).zip(deltas)
+            {
+                let mut sum = to_fixed(*value, *is_fixed);
+                for ((delta, delta_is_fixed), region) in
+                    deltas.iter().zip(deltas_fixed).zip(active_regions)
+                {
+                    sum = sum.wrapping_add(to_fixed(*delta, *delta_is_fixed) * region.scalar);
+                }
+                *value = sum.to_bits();
                 *is_fixed = true;
             }
+            self.top = start + target_value_count;
+            return Ok(());
         }
-        let (values, deltas) = self.values[start..].split_at_mut(target_value_count);
-        // Note: we specifically loop over scalars in the outer loop to avoid
-        // computing them more than once in the case that we overflow our
-        // precomputed cache.
-        for (region_ix, maybe_scalar) in blend_state.scalars()?.enumerate() {
-            let scalar = maybe_scalar?;
-            // We could omit these in `BlendState::scalars()` but that would
-            // significantly reduce the clarity of the already complex
-            // chained iterator code there. Do the simple thing here instead.
-            if scalar == Fixed::ZERO {
-                continue;
+        for (value_ix, (value, is_fixed)) in values.iter_mut().zip(values_fixed).enumerate() {
+            let first_delta = region_count * value_ix;
+            let mut sum = to_fixed(*value, *is_fixed);
+            for region in active_regions {
+                let delta_ix = first_delta + region.index as usize;
+                let delta = to_fixed(deltas[delta_ix], deltas_fixed[delta_ix]);
+                sum = sum.wrapping_add(delta * region.scalar);
             }
-            for (value_ix, value) in values.iter_mut().enumerate() {
-                let delta_ix = (region_count * value_ix) + region_ix;
-                let delta = Fixed::from_bits(deltas[delta_ix]);
-                *value = (Fixed::from_bits(*value).wrapping_add(delta * scalar)).to_bits();
-            }
+            *value = sum.to_bits();
+            *is_fixed = true;
         }
         self.top = start + target_value_count;
         Ok(())
@@ -432,6 +565,7 @@ impl std::fmt::Display for Number {
 
 #[cfg(test)]
 mod tests {
+    use super::super::blend::{BlendState, Blender};
     use super::*;
     use crate::{tables::variations::ItemVariationStore, FontData, FontRead};
     use types::{F2Dot14, Fixed};
@@ -484,7 +618,7 @@ mod tests {
         let ivs = ItemVariationStore::read(FontData::new(ivs_data)).unwrap();
         // This coordinate will generate scalars [0.5, 0.5]
         let coords = &[F2Dot14::from_f32(-0.75)];
-        let blend_state = BlendState::new(ivs, coords, 0).unwrap();
+        let mut blender = Blender::new(Some(BlendState::new(ivs, coords, 0).unwrap()));
         let mut stack = Stack::new();
         // Push our target values
         stack.push(10).unwrap();
@@ -497,13 +631,252 @@ mod tests {
         stack.push(2).unwrap();
         // Push target value count
         stack.push(2).unwrap();
-        stack.apply_blend(&blend_state).unwrap();
+        blender.blend(&mut stack).unwrap();
         let result: Vec<_> = stack.fixed_values().collect();
         // Expected values:
         // 0: 10 + (4 * 0.5) + (-8 * 0.5) = 8
         // 1: 20 + (-60 * 0.5) + (2 * 0.5) = -9
         let expected = &[Fixed::from_f64(8.0), Fixed::from_f64(-9.0)];
         assert_eq!(&result, expected);
+    }
+
+    /// Blender for the example store, which has two regions.
+    fn example_blender(coords: &[F2Dot14]) -> Blender<'_> {
+        let ivs_data = &font_test_data::cff2::EXAMPLE[18..];
+        let ivs = ItemVariationStore::read(FontData::new(ivs_data)).unwrap();
+        Blender::new(Some(BlendState::new(ivs, coords, 0).unwrap()))
+    }
+
+    #[test]
+    fn blend_skips_regions_without_effect() {
+        // These coordinates generate scalars [0.5, 0] and [0, 1], so each
+        // takes the deltas of one region only.
+        // Expected values:
+        // 0: 10 + (4 * 0.5) = 12, then 10 + (-8 * 1) = 2
+        // 1: 20 + (-60 * 0.5) = -10, then 20 + (2 * 1) = 22
+        for (coord, expected) in [(-0.25, [12.0, -10.0]), (-1.0, [2.0, 22.0])] {
+            let coords = &[F2Dot14::from_f32(coord)];
+            let mut blender = example_blender(coords);
+            let mut stack = Stack::new();
+            // An operand that the blend leaves alone
+            stack.push(77).unwrap();
+            for operand in [10, 20, 4, -8, -60, 2, 2] {
+                stack.push(operand).unwrap();
+            }
+            blender.blend(&mut stack).unwrap();
+            let result: Vec<_> = stack.fixed_values().collect();
+            let expected = [77.0, expected[0], expected[1]].map(Fixed::from_f64);
+            assert_eq!(result, expected);
+            assert_eq!(stack.get_i32(0).unwrap(), 77);
+        }
+    }
+
+    #[test]
+    fn blend_weighs_each_delta_by_its_region() {
+        // This coordinate will generate scalars [0.75, 0.25], so every
+        // region counts and each has its own weight.
+        // Expected values:
+        // 0: 10 + (4 * 0.75) + (-8 * 0.25) = 11
+        // 1: 20 + (-60 * 0.75) + (2 * 0.25) = -24.5
+        let coords = &[F2Dot14::from_f32(-0.625)];
+        let mut blender = example_blender(coords);
+        let mut stack = Stack::new();
+        // An operand that the blend leaves alone
+        stack.push(77).unwrap();
+        for operand in [10, 20, 4, -8, -60, 2, 2] {
+            stack.push(operand).unwrap();
+        }
+        blender.blend(&mut stack).unwrap();
+        let result: Vec<_> = stack.fixed_values().collect();
+        assert_eq!(result, [77.0, 11.0, -24.5].map(Fixed::from_f64));
+        assert_eq!(stack.get_i32(0).unwrap(), 77);
+    }
+
+    #[test]
+    fn blend_mixes_integers_and_fixed() {
+        // This coordinate will generate scalars [0.5, 0.5]
+        let coords = &[F2Dot14::from_f32(-0.75)];
+        let mut blender = example_blender(coords);
+        let mut stack = Stack::new();
+        // Target values
+        stack.push(Fixed::from_f64(1.5)).unwrap();
+        stack.push(3).unwrap();
+        // Deltas for the first value, then for the second
+        stack.push(Fixed::from_f64(0.25)).unwrap();
+        stack.push(2).unwrap();
+        stack.push(-1).unwrap();
+        stack.push(Fixed::from_f64(0.5)).unwrap();
+        stack.push(2).unwrap();
+        blender.blend(&mut stack).unwrap();
+        // Expected values:
+        // 0: 1.5 + (0.25 * 0.5) + (2 * 0.5) = 2.625
+        // 1: 3 + (-1 * 0.5) + (0.5 * 0.5) = 2.75
+        let result: Vec<_> = stack.fixed_values().collect();
+        assert_eq!(result, [2.625, 2.75].map(Fixed::from_f64));
+        // Blended values are fixed point, whatever they were
+        assert!(stack.get_i32(1).is_err());
+    }
+
+    #[test]
+    fn blend_of_no_values() {
+        let coords = &[F2Dot14::from_f32(-0.75)];
+        let mut blender = example_blender(coords);
+        let mut stack = Stack::new();
+        stack.push(5).unwrap();
+        stack.push(0).unwrap();
+        blender.blend(&mut stack).unwrap();
+        assert_eq!(stack.len(), 1);
+        assert_eq!(stack.get_i32(0).unwrap(), 5);
+    }
+
+    #[test]
+    fn blend_without_enough_operands() {
+        let coords = &[F2Dot14::from_f32(-0.75)];
+        let mut blender = example_blender(coords);
+        let mut stack = Stack::new();
+        // One value needs a delta for each of the two regions
+        for operand in [10, 4, 1] {
+            stack.push(operand).unwrap();
+        }
+        assert!(matches!(
+            blender.blend(&mut stack),
+            Err(Error::InvalidOperation)
+        ));
+        // More values than operands
+        stack.clear();
+        stack.push(3).unwrap();
+        assert!(blender.blend(&mut stack).is_err());
+    }
+
+    #[test]
+    fn push_ints() {
+        let mut stack = Stack::new();
+        #[rustfmt::skip]
+        let charstring = [
+            32, 139, 246, // -107, 0, 107
+            247, 0, 250, 255, // 108, 1131
+            251, 0, 254, 255, // -108, -1131
+            28, 0x80, 0x00, 28, 0x7F, 0xFF, 28, 0xFF, 0xFF, // -32768, 32767, -1
+            21, 139, // an operator, then more
+        ];
+        assert_eq!(stack.push_ints(&charstring), charstring.len() - 2);
+        let expected = [-107, 0, 107, 108, 1131, -108, -1131, -32768, 32767, -1];
+        assert_eq!(stack.len(), expected.len());
+        for (i, value) in expected.iter().enumerate() {
+            assert_eq!(stack.get_i32(i).unwrap(), *value);
+        }
+        // Nothing to take at an operator, at a 16.16 number, or at the end
+        for rest in [&[21u8, 139][..], &[255, 0, 1, 0, 0], &[]] {
+            assert_eq!(stack.push_ints(rest), 0);
+        }
+        assert_eq!(stack.len(), expected.len());
+    }
+
+    #[test]
+    fn push_ints_agrees_with_parse_int() {
+        use crate::ps::num::parse_int;
+        // Each integer is followed by an operator
+        let check = |charstring: &[u8]| {
+            let mut cursor = FontData::new(&charstring[1..]).cursor();
+            let expected = parse_int(&mut cursor, charstring[0]).unwrap();
+            let mut stack = Stack::new();
+            assert_eq!(stack.push_ints(charstring), charstring.len() - 1);
+            assert_eq!(stack.len(), 1);
+            assert_eq!(stack.get_i32(0).unwrap(), expected, "{charstring:?}");
+        };
+        for b0 in 32..=246 {
+            check(&[b0, 21]);
+        }
+        for b0 in 247..=254 {
+            for b1 in 0..=255 {
+                check(&[b0, b1, 21]);
+            }
+        }
+        for b1 in 0..=255 {
+            for b2 in [0, 1, 127, 128, 255] {
+                check(&[28, b1, b2, 21]);
+            }
+        }
+    }
+
+    #[test]
+    fn push_ints_stops_at_cut_integer() {
+        for (charstring, taken, len) in [
+            (&[139u8, 247][..], 1, 1),
+            (&[139, 251], 1, 1),
+            (&[139, 28], 1, 1),
+            (&[139, 28, 1], 1, 1),
+            (&[247], 0, 0),
+            (&[28, 1], 0, 0),
+        ] {
+            let mut stack = Stack::new();
+            assert_eq!(stack.push_ints(charstring), taken);
+            assert_eq!(stack.len(), len);
+        }
+    }
+
+    #[test]
+    fn push_ints_takes_runs_of_single_bytes() {
+        // Runs of all lengths around the size of a chunk, with something else
+        // at each place in them
+        for len in 0..=20 {
+            for place in 0..=len {
+                for (other, value) in [(&[247u8, 5][..], Some(113)), (&[21], None), (&[], None)] {
+                    let mut charstring: Vec<u8> = (0..len).map(|i| 32 + 11 * i as u8).collect();
+                    let mut expected: Vec<i32> = (0..len).map(|i| 11 * i as i32 - 107).collect();
+                    charstring.splice(place..place, other.iter().copied());
+                    let mut taken = charstring.len();
+                    if let Some(value) = value {
+                        expected.insert(place, value);
+                    } else if !other.is_empty() {
+                        expected.truncate(place);
+                        taken = place;
+                    }
+                    let mut stack = Stack::new();
+                    // Leave fixed point values behind, which must not matter
+                    for _ in 0..30 {
+                        stack.push(Fixed::ONE).unwrap();
+                    }
+                    stack.clear();
+                    assert_eq!(stack.push_ints(&charstring), taken);
+                    let ints: Vec<_> = (0..stack.len())
+                        .map(|i| stack.get_i32(i).unwrap())
+                        .collect();
+                    assert_eq!(ints, expected);
+                }
+            }
+        }
+        // The first and last bytes of that kind, and those next to them. Two
+        // of the last make one integer.
+        for (byte, expected) in [
+            (31, &[][..]),
+            (32, &[-107; 8]),
+            (246, &[107; 8]),
+            (247, &[355; 4]),
+        ] {
+            let mut stack = Stack::new();
+            stack.push_ints(&[byte; 8]);
+            let ints: Vec<_> = (0..stack.len())
+                .map(|i| stack.get_i32(i).unwrap())
+                .collect();
+            assert_eq!(ints, expected);
+        }
+    }
+
+    #[test]
+    fn push_ints_stops_at_full_stack() {
+        let mut stack = Stack::new();
+        stack.push(Fixed::ONE).unwrap();
+        let charstring = [140u8; MAX_STACK + 10];
+        assert_eq!(stack.push_ints(&charstring), MAX_STACK - 1);
+        assert_eq!(stack.len(), MAX_STACK);
+        assert_eq!(stack.get_fixed(0).unwrap(), Fixed::ONE);
+        assert_eq!(stack.get_i32(MAX_STACK - 1).unwrap(), 1);
+        assert_eq!(stack.push_ints(&charstring), 0);
+        // A two byte integer does not fit either
+        stack.drop(1);
+        assert_eq!(stack.push_ints(&[247, 0, 247, 0]), 2);
+        assert_eq!(stack.len(), MAX_STACK);
     }
 
     #[test]

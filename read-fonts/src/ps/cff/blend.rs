@@ -1,28 +1,37 @@
 //! Support for the dictionary and charstring blend operator.
 
 use font_types::{BigEndian, F2Dot14, Fixed};
+use smallvec::SmallVec;
 
+use super::stack::Stack;
 use crate::model::Error;
 use crate::tables::variations::{ItemVariationData, ItemVariationStore};
 
-/// The maximum number of region scalars that we precompute.
+/// The number of active regions that are stored without allocation.
 ///
-/// Completely made up number chosen to balance size with trying to capture as
-/// many precomputed regions as possible.
-///
-/// TODO: measure with a larger set of CFF2 fonts and adjust accordingly.
-const MAX_PRECOMPUTED_SCALARS: usize = 16;
+/// A font with a weight and a width axis has up to 8 regions. One whose
+/// glyphs are parts for variable composites has many more axes and regions,
+/// but each use of a part leaves most of the axes at zero: with 16 such axes
+/// and a weight axis, up to 33 regions are active.
+const INLINE_ACTIVE_REGIONS: usize = 64;
+
+/// A region with a non-zero scalar.
+#[derive(Copy, Clone)]
+pub(crate) struct ActiveRegion {
+    /// Position of the region in the list of the active variation data.
+    pub index: u16,
+    pub scalar: Fixed,
+}
+
+/// The regions with a non-zero scalar, in order.
+pub(crate) type ActiveRegions = SmallVec<[ActiveRegion; INLINE_ACTIVE_REGIONS]>;
 
 /// State for processing the blend operator for DICTs and charstrings.
 ///
-/// To avoid allocation, scalars are computed on demand but this can be
-/// prohibitively expensive in charstrings where blends are applied to
-/// large numbers of elements. To amortize the cost, a fixed number of
-/// precomputed scalars are stored internally and the overflow is computed
-/// as needed.
-///
-/// The `MAX_PRECOMPUTED_SCALARS` constant determines the size of the
-/// internal buffer (currently 16).
+/// This selects the variation data that the operator reads. It is passed
+/// by value, also for the charstrings and DICTs that never blend, so it
+/// does not hold the scalars of the regions: those belong to the
+/// evaluation of one charstring or DICT.
 ///
 /// See <https://learn.microsoft.com/en-us/typography/opentype/spec/cff2charstr#45-variation-data-operators>
 pub struct BlendState<'a> {
@@ -32,7 +41,6 @@ pub struct BlendState<'a> {
     // The following are dependent on the current `store_index`
     data: Option<ItemVariationData<'a>>,
     region_indices: &'a [BigEndian<u16>],
-    scalars: [Fixed; MAX_PRECOMPUTED_SCALARS],
 }
 
 impl<'a> BlendState<'a> {
@@ -47,9 +55,8 @@ impl<'a> BlendState<'a> {
             store_index,
             data: None,
             region_indices: &[],
-            scalars: Default::default(),
         };
-        state.update_precomputed_scalars()?;
+        state.update_variation_data()?;
         Ok(state)
     }
 
@@ -60,7 +67,7 @@ impl<'a> BlendState<'a> {
     pub fn set_store_index(&mut self, store_index: u16) -> Result<(), Error> {
         if self.store_index != store_index {
             self.store_index = store_index;
-            self.update_precomputed_scalars()?;
+            self.update_variation_data()?;
         }
         Ok(())
     }
@@ -74,21 +81,33 @@ impl<'a> BlendState<'a> {
     /// Returns an iterator yielding scalars for each variation region of
     /// the currently active variation store index.
     pub fn scalars(&self) -> Result<impl Iterator<Item = Result<Fixed, Error>> + '_, Error> {
-        let total_count = self.region_indices.len();
-        let cached = &self.scalars[..MAX_PRECOMPUTED_SCALARS.min(total_count)];
-        let remaining_regions = if total_count > MAX_PRECOMPUTED_SCALARS {
-            &self.region_indices[MAX_PRECOMPUTED_SCALARS..]
-        } else {
-            &[]
-        };
-        Ok(cached.iter().copied().map(Ok).chain(
-            remaining_regions
-                .iter()
-                .map(|region_ix| self.region_scalar(region_ix.get())),
-        ))
+        Ok(self
+            .region_indices
+            .iter()
+            .map(|region_ix| self.region_scalar(region_ix.get())))
     }
 
-    fn update_precomputed_scalars(&mut self) -> Result<(), Error> {
+    /// Replaces the content of `active_regions` with the regions that have
+    /// a non-zero scalar, in order.
+    pub(crate) fn active_regions(&self, active_regions: &mut ActiveRegions) -> Result<(), Error> {
+        active_regions.clear();
+        let regions = self.store.variation_region_list()?.variation_regions();
+        for (position, region_ix) in self.region_indices.iter().enumerate() {
+            let scalar = regions
+                .get(region_ix.get() as usize)
+                .map_err(|_| Error::Malformed)?
+                .compute_scalar(self.coords);
+            if scalar != Fixed::ZERO {
+                active_regions.push(ActiveRegion {
+                    index: position as u16,
+                    scalar,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn update_variation_data(&mut self) -> Result<(), Error> {
         self.data = None;
         self.region_indices = &[];
         let store = &self.store;
@@ -96,21 +115,11 @@ impl<'a> BlendState<'a> {
         let data = variation_data
             .get(self.store_index as usize)
             .ok_or(Error::Malformed)??;
-        let region_indices = data.region_indexes();
-        let regions = self.store.variation_region_list()?.variation_regions();
-        // Precompute scalars for all regions up to MAX_PRECOMPUTED_SCALARS
-        for (region_ix, scalar) in region_indices
-            .iter()
-            .take(MAX_PRECOMPUTED_SCALARS)
-            .zip(&mut self.scalars)
-        {
-            // We can't use region_scalar here because self is already borrowed
-            // as mutable above
-            let region = regions.get(region_ix.get() as usize)?;
-            *scalar = region.compute_scalar(self.coords);
-        }
+        // The scalars are computed when a blend asks for them, but a store
+        // without a readable region list is rejected here.
+        store.variation_region_list()?;
+        self.region_indices = data.region_indexes();
         self.data = Some(data);
-        self.region_indices = region_indices;
         Ok(())
     }
 
@@ -125,10 +134,95 @@ impl<'a> BlendState<'a> {
     }
 }
 
+/// Whether a [`Blender`] has the scalars of the active variation data.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Scalars {
+    /// Not asked for yet.
+    Pending,
+    Ready,
+    /// The variation data names a region that the store does not have.
+    Failed,
+}
+
+/// Applies the blend operator for one charstring or DICT.
+///
+/// A charstring may blend large numbers of elements, so the scalars of the
+/// regions are computed once rather than for each blend: by the first blend,
+/// and again by the first blend that follows a change of the variation
+/// store index. A charstring or DICT that does not blend never pays for
+/// them.
+///
+/// Only the non-zero scalars are kept, each with the position of its region,
+/// so that a blend can pass over the other regions without looking at them:
+/// in a font with many axes, most scalars are zero. The
+/// `INLINE_ACTIVE_REGIONS` constant determines how many are kept without
+/// allocation (currently 64).
+pub(crate) struct Blender<'a> {
+    state: Option<BlendState<'a>>,
+    /// Holds the regions of the active variation data if `scalars` is
+    /// `Ready`.
+    active_regions: ActiveRegions,
+    scalars: Scalars,
+}
+
+impl<'a> Blender<'a> {
+    pub(crate) fn new(state: Option<BlendState<'a>>) -> Self {
+        Self {
+            state,
+            active_regions: SmallVec::new(),
+            scalars: Scalars::Pending,
+        }
+    }
+
+    /// Returns true if there is a blend state, which the operators for
+    /// variations require.
+    pub(crate) fn has_state(&self) -> bool {
+        self.state.is_some()
+    }
+
+    /// Sets the active variation store index.
+    ///
+    /// This should be called with the operand of the `vsindex` operator
+    /// for both DICTs and charstrings.
+    pub(crate) fn set_store_index(&mut self, store_index: u16) -> Result<(), Error> {
+        let state = self.state.as_mut().ok_or(Error::MissingResource)?;
+        if state.store_index != store_index {
+            // The scalars are those of the variation data that is replaced,
+            // also if the new index turns out to be invalid.
+            self.scalars = Scalars::Pending;
+            state.set_store_index(store_index)?;
+        }
+        Ok(())
+    }
+
+    /// Applies the `blend` operator to the given stack.
+    pub(crate) fn blend(&mut self, stack: &mut Stack) -> Result<(), Error> {
+        let state = self.state.as_ref().ok_or(Error::MissingResource)?;
+        let (active_regions, scalars) = (&mut self.active_regions, &mut self.scalars);
+        stack.apply_blend(state.region_count()?, move || {
+            // Moved, so that the list can be returned
+            let active_regions = active_regions;
+            if *scalars == Scalars::Pending {
+                // A failure is kept, so that the blends that follow in a
+                // DICT, which goes on after an error, do not try again.
+                *scalars = Scalars::Failed;
+                state.active_regions(active_regions)?;
+                *scalars = Scalars::Ready;
+            }
+            if *scalars == Scalars::Ready {
+                Ok(&active_regions[..])
+            } else {
+                Err(Error::Malformed)
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
     use crate::{FontData, FontRead};
+    use font_test_data::bebuffer::BeBuffer;
 
     #[test]
     fn example_blends() {
@@ -162,5 +256,217 @@ mod test {
         // ItemVariationStore is at offset 18 in the CFF example table
         let ivs_data = &font_test_data::cff2::EXAMPLE[18..];
         ItemVariationStore::read(FontData::new(ivs_data)).unwrap()
+    }
+
+    /// Builds a store with one axis, the given regions as (start, peak, end),
+    /// and one variation data for each list of region indices.
+    fn make_ivs(regions: &[[f32; 3]], region_indices: &[&[u16]]) -> BeBuffer {
+        let header_len = 8 + 4 * region_indices.len() as u32;
+        let region_list_len = 4 + 6 * regions.len() as u32;
+        let mut buf = BeBuffer::new()
+            .push(1u16) // format
+            .push(header_len) // variationRegionListOffset
+            .push(region_indices.len() as u16); // itemVariationDataCount
+        let mut data_offset = header_len + region_list_len;
+        for indices in region_indices {
+            buf = buf.push(data_offset);
+            data_offset += 6 + 2 * indices.len() as u32;
+        }
+        // VariationRegionList
+        buf = buf.push(1u16).push(regions.len() as u16);
+        for coord in regions.iter().flatten() {
+            buf = buf.push(F2Dot14::from_f32(*coord));
+        }
+        // ItemVariationData, each without items
+        for indices in region_indices {
+            buf = buf
+                .push(0u16) // itemCount
+                .push(0u16) // wordDeltaCount
+                .push(indices.len() as u16) // regionIndexCount
+                .extend(indices.iter().copied());
+        }
+        buf
+    }
+
+    fn active_regions(state: &BlendState) -> Vec<(u16, Fixed)> {
+        let mut regions = ActiveRegions::new();
+        state.active_regions(&mut regions).unwrap();
+        regions
+            .iter()
+            .map(|region| (region.index, region.scalar))
+            .collect()
+    }
+
+    #[test]
+    fn active_regions_leave_out_zero_scalars() {
+        let regions = [[0.0, 1.0, 1.0], [-1.0, -1.0, 0.0], [0.0, 0.5, 1.0]];
+        let buf = make_ivs(&regions, &[&[0, 1, 2]]);
+        let ivs = ItemVariationStore::read(FontData::new(buf.data())).unwrap();
+        let coords = [F2Dot14::from_f32(0.5)];
+        let state = BlendState::new(ivs, &coords, 0).unwrap();
+        let half = Fixed::from_f64(0.5);
+        assert_eq!(
+            active_regions(&state),
+            [(0, half), (2, Fixed::ONE)],
+            "the region on the other side of the axis has no effect"
+        );
+        // Asking again gives the same
+        assert_eq!(active_regions(&state), [(0, half), (2, Fixed::ONE)]);
+        // ... and every region still has a scalar
+        let scalars: Vec<_> = state.scalars().unwrap().map(Result::unwrap).collect();
+        assert_eq!(scalars, [half, Fixed::ZERO, Fixed::ONE]);
+    }
+
+    #[test]
+    fn active_regions_past_inline_capacity() {
+        // More active regions than are stored inline
+        let count = INLINE_ACTIVE_REGIONS as u16 * 2 + 1;
+        let indices: Vec<u16> = (0..count).map(|i| i % 2).collect();
+        let buf = make_ivs(&[[0.0, 1.0, 1.0], [0.0, 0.5, 1.0]], &[&indices]);
+        let ivs = ItemVariationStore::read(FontData::new(buf.data())).unwrap();
+        let coords = [F2Dot14::from_f32(0.25)];
+        let state = BlendState::new(ivs, &coords, 0).unwrap();
+        let expected: Vec<_> = (0..count)
+            .map(|i| (i, Fixed::from_f64(if i % 2 == 0 { 0.25 } else { 0.5 })))
+            .collect();
+        assert_eq!(active_regions(&state), expected);
+    }
+
+    #[test]
+    fn active_regions_follow_store_index() {
+        let regions = [[0.0, 1.0, 1.0], [-1.0, -1.0, 0.0], [0.0, 0.5, 1.0]];
+        let buf = make_ivs(&regions, &[&[0], &[1, 2, 0], &[1]]);
+        let ivs = ItemVariationStore::read(FontData::new(buf.data())).unwrap();
+        let coords = [F2Dot14::from_f32(1.0)];
+        let mut state = BlendState::new(ivs, &coords, 0).unwrap();
+        assert_eq!(active_regions(&state), [(0, Fixed::ONE)]);
+        state.set_store_index(1).unwrap();
+        assert_eq!(state.region_count().unwrap(), 3);
+        // Regions are numbered by their position in the variation data
+        assert_eq!(active_regions(&state), [(2, Fixed::ONE)]);
+        state.set_store_index(2).unwrap();
+        assert_eq!(active_regions(&state), []);
+        state.set_store_index(0).unwrap();
+        assert_eq!(active_regions(&state), [(0, Fixed::ONE)]);
+        assert!(state.set_store_index(3).is_err());
+    }
+
+    /// Pushes the operands and applies the blend operator.
+    fn blend(blender: &mut Blender, stack: &mut Stack, operands: &[i32]) -> Result<(), Error> {
+        for operand in operands {
+            stack.push(*operand).unwrap();
+        }
+        blender.blend(stack)
+    }
+
+    #[test]
+    fn blender_follows_store_index() {
+        let regions = [[0.0, 1.0, 1.0], [-1.0, -1.0, 0.0], [0.0, 0.5, 1.0]];
+        let buf = make_ivs(&regions, &[&[0], &[1, 2, 0]]);
+        let ivs = ItemVariationStore::read(FontData::new(buf.data())).unwrap();
+        let coords = [F2Dot14::from_f32(0.25)];
+        let state = BlendState::new(ivs, &coords, 0).unwrap();
+        let mut blender = Blender::new(Some(state));
+        let mut stack = Stack::new();
+        // One region with scalar 0.25. The second blend takes the result of
+        // the first as its value.
+        blend(&mut blender, &mut stack, &[10, 8, 1]).unwrap();
+        blend(&mut blender, &mut stack, &[20, 1]).unwrap();
+        // Three regions with scalars 0, 0.5 and 0.25
+        blender.set_store_index(1).unwrap();
+        blend(&mut blender, &mut stack, &[100, 1000, 6, 8, 1]).unwrap();
+        // And the first again
+        blender.set_store_index(0).unwrap();
+        blend(&mut blender, &mut stack, &[2, 4, 1]).unwrap();
+        // 10 + 8 * 0.25 + 20 * 0.25, 100 + 6 * 0.5 + 8 * 0.25, 2 + 4 * 0.25
+        let values: Vec<_> = stack.fixed_values().collect();
+        assert_eq!(values, [17.0, 105.0, 3.0].map(Fixed::from_f64));
+    }
+
+    #[test]
+    fn blender_forgets_scalars_of_replaced_store_index() {
+        let buf = make_ivs(&[[0.0, 1.0, 1.0]], &[&[0]]);
+        let ivs = ItemVariationStore::read(FontData::new(buf.data())).unwrap();
+        let coords = [F2Dot14::from_f32(1.0)];
+        let state = BlendState::new(ivs, &coords, 0).unwrap();
+        let mut blender = Blender::new(Some(state));
+        let mut stack = Stack::new();
+        blend(&mut blender, &mut stack, &[10, 8, 1]).unwrap();
+        // There is no such variation data, which leaves no regions at all
+        assert!(matches!(blender.set_store_index(1), Err(Error::Malformed)));
+        blend(&mut blender, &mut stack, &[5, 1]).unwrap();
+        let values: Vec<_> = stack.fixed_values().collect();
+        assert_eq!(values, [18.0, 5.0].map(Fixed::from_f64));
+    }
+
+    #[test]
+    fn blender_reports_missing_region_at_each_blend() {
+        // The second variation data names a region that does not exist
+        let buf = make_ivs(&[[0.0, 1.0, 1.0]], &[&[0], &[0, 1]]);
+        let ivs = ItemVariationStore::read(FontData::new(buf.data())).unwrap();
+        let coords = [F2Dot14::from_f32(1.0)];
+        let state = BlendState::new(ivs, &coords, 1).unwrap();
+        let mut blender = Blender::new(Some(state));
+        let mut stack = Stack::new();
+        // A blend of no values does not need the scalars
+        blend(&mut blender, &mut stack, &[5, 0]).unwrap();
+        assert_eq!(stack.len(), 1);
+        // The others fail, each time
+        for _ in 0..2 {
+            stack.clear();
+            assert!(matches!(
+                blend(&mut blender, &mut stack, &[5, 1, 2, 1]),
+                Err(Error::Malformed)
+            ));
+        }
+        // The other variation data is not affected
+        stack.clear();
+        blender.set_store_index(0).unwrap();
+        blend(&mut blender, &mut stack, &[5, 2, 1]).unwrap();
+        assert_eq!(stack.pop_fixed().unwrap(), Fixed::from_i32(7));
+    }
+
+    #[test]
+    fn blender_without_state() {
+        let mut blender = Blender::new(None);
+        let mut stack = Stack::new();
+        assert!(!blender.has_state());
+        assert!(matches!(
+            blender.set_store_index(0),
+            Err(Error::MissingResource)
+        ));
+        assert!(matches!(
+            blend(&mut blender, &mut stack, &[5, 0]),
+            Err(Error::MissingResource)
+        ));
+        // The operand was not consumed
+        assert_eq!(stack.len(), 2);
+    }
+
+    #[test]
+    fn unreadable_region_list_fails_at_once() {
+        let mut data = make_ivs(&[[0.0, 1.0, 1.0]], &[&[0]]).data().to_vec();
+        // Point the region list past the end of the store
+        data[2..6].copy_from_slice(&0xFFFFu32.to_be_bytes());
+        let ivs = ItemVariationStore::read(FontData::new(&data)).unwrap();
+        let coords = [F2Dot14::from_f32(1.0)];
+        assert!(BlendState::new(ivs, &coords, 0).is_err());
+    }
+
+    #[test]
+    fn missing_region_fails_when_asked_for() {
+        // The second variation data names a region that does not exist
+        let buf = make_ivs(&[[0.0, 1.0, 1.0]], &[&[0], &[0, 1]]);
+        let ivs = ItemVariationStore::read(FontData::new(buf.data())).unwrap();
+        let coords = [F2Dot14::from_f32(1.0)];
+        let mut state = BlendState::new(ivs, &coords, 1).unwrap();
+        assert!(matches!(
+            state.active_regions(&mut ActiveRegions::new()),
+            Err(Error::Malformed)
+        ));
+        assert!(state.scalars().unwrap().any(|scalar| scalar.is_err()));
+        // The other variation data is not affected
+        state.set_store_index(0).unwrap();
+        assert_eq!(active_regions(&state), [(0, Fixed::ONE)]);
     }
 }
