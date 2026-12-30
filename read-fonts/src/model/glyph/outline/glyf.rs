@@ -254,7 +254,7 @@ impl<'a> GlyfContext<'a> {
 impl<'a> OutlineContext<'a> for GlyfContext<'a> {
     fn glyph(&self, glyph: GlyphId) -> Option<LocaGlyph<'a>> {
         let (glyf, loca) = self.tables;
-        loca.get(glyph, glyf)
+        loca.get_in_font(glyph, glyf, self.num_glyphs)
     }
 
     fn glyph_variation_data(&self, glyph: GlyphId) -> Option<GlyphVariationData<'a>> {

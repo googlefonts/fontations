@@ -617,6 +617,7 @@ mod tests {
             os2: None,
             hvar: None,
             units_per_em: 1000,
+            num_glyphs: 0,
             coords: &coords,
             gvar_scalars: &[],
         };

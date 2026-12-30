@@ -445,8 +445,8 @@ impl<'a> GlyphMetrics<'a> {
         if glyph.to_u32() >= self.num_glyphs {
             return None;
         }
-        let outline = loca.get_glyf(glyph, glyf).ok()?;
-        let Some(outline) = outline else {
+        let outline = loca.get_in_font(glyph, glyf, self.num_glyphs)?;
+        let Some(outline) = outline.glyph() else {
             return Some(GlyphExtents::default());
         };
         if outline.number_of_contours() == 0 {
@@ -1356,6 +1356,44 @@ mod tests {
                         assert_eq!(extents.height, F48Dot16::from_i32(80));
                     }
                 }
+            }
+        }
+    }
+
+    /// `LOCA` and `GVAR` may each cover fewer glyphs than the font has. The
+    /// others measure as they do with empty entries.
+    #[test]
+    fn glyphs_past_the_end_of_loca_or_gvar_measure_like_empty_ones() {
+        for (pair, [full, short]) in font_test_data::extended::fonts_with_short_tables()
+            .into_iter()
+            .enumerate()
+        {
+            let [full, short] = [full, short].map(|data| Font::new(data, 0).unwrap());
+            for coord in [0.0, 0.5, 1.0] {
+                let [full, short] = [&full, &short].map(|font| at(font, coord));
+                let measure = |font: &Font, gid| {
+                    let (metrics, gid) = (font.glyph_metrics(), GlyphId::new(gid));
+                    (
+                        metrics.extents_exact(gid),
+                        metrics.h_advance_exact(gid),
+                        metrics.v_advance_exact(gid),
+                        metrics.v_origin_y_exact(gid),
+                    )
+                };
+                for gid in 0..6 {
+                    assert_eq!(
+                        measure(&short, gid),
+                        measure(&full, gid),
+                        "pair {pair}, glyph {gid}, coord {coord}"
+                    );
+                }
+                let empty = Some(GlyphExtents::default());
+                let (extents, advance, ..) = measure(&short, 3);
+                let delta = if pair == 0 { 50.0 * coord as f64 } else { 0.0 };
+                assert_eq!(extents, empty);
+                assert_eq!(advance, F48Dot16::from_f64(1003.0 + delta));
+                assert_eq!(measure(&short, 4).0, empty);
+                assert_eq!(measure(&short, 5).0, None);
             }
         }
     }

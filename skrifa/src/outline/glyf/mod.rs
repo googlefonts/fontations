@@ -26,7 +26,7 @@ use read_fonts::{
         },
         gvar::{DeltaBuffers, SelectedGvar},
         hdmx::Hdmx,
-        loca::Loca,
+        loca::{Loca, LocaGlyph},
     },
     types::{BigEndian, F26Dot6, F2Dot14, Fixed, GlyphId, Point, Tag},
     TableProvider,
@@ -34,6 +34,22 @@ use read_fonts::{
 
 /// Number of phantom points generated at the end of an outline.
 pub const PHANTOM_POINT_COUNT: usize = 4;
+
+/// Looks up a glyph of a font with `glyph_count` glyphs.
+///
+/// The `loca` table may cover fewer glyphs than the font has. Those past its
+/// end are empty.
+pub(crate) fn loca_glyph<'a>(
+    loca: &Loca<'a>,
+    glyf: &Glyf<'a>,
+    glyph_id: GlyphId,
+    glyph_count: u32,
+) -> Option<LocaGlyph<'a>> {
+    loca.get(glyph_id, glyf).or_else(|| {
+        let past_end = glyph_id.to_u32() as usize >= loca.len();
+        (past_end && glyph_id.to_u32() < glyph_count).then_some(LocaGlyph::Empty)
+    })
+}
 
 /// Scaler state for TrueType outlines.
 #[derive(Clone)]
@@ -183,16 +199,18 @@ impl<'a> Outlines<'a> {
         }
     }
 
+    /// Looks up a glyph, which is empty if it is past the end of `loca`.
+    fn glyph(&self, glyph_id: GlyphId) -> Result<LocaGlyph<'a>, DrawError> {
+        loca_glyph(&self.loca, &self.glyf, glyph_id, self.glyph_count).ok_or(DrawError::Malformed)
+    }
+
     pub fn outline(&self, glyph_id: GlyphId) -> Result<Outline<'a>, DrawError> {
         let mut outline = Outline {
             glyph_id,
             has_variations: self.gvar.is_some(),
             ..Default::default()
         };
-        let glyph = self
-            .loca
-            .get(glyph_id, &self.glyf)
-            .ok_or(DrawError::Malformed)?;
+        let glyph = self.glyph(glyph_id)?;
         if let Some(glyph) = glyph.glyph() {
             self.outline_rec(glyph, &mut outline, 0, 0, &mut 0)?;
         }
@@ -255,10 +273,7 @@ impl Outlines<'_> {
                 let point_base = outline.points;
                 for (component, flags) in composite.component_glyphs_and_flags() {
                     outline.has_overlaps |= flags.contains(CompositeGlyphFlags::OVERLAP_COMPOUND);
-                    let component_glyph = self
-                        .loca
-                        .get(component, &self.glyf)
-                        .ok_or(DrawError::Malformed)?;
+                    let component_glyph = self.glyph(component)?;
                     let Some(component_glyph) = component_glyph.glyph() else {
                         continue;
                     };
@@ -907,12 +922,7 @@ impl Scaler for FreeTypeScaler<'_> {
             let phantom = self.phantom;
             // Load the component glyph and keep track of the points range.
             let start_point = self.point_count;
-            let component_glyph = self
-                .outlines
-                .loca
-                .get(component.glyph, &self.outlines.glyf)
-                .ok_or(DrawError::Malformed)?
-                .into_glyph();
+            let component_glyph = self.outlines.glyph(component.glyph)?.into_glyph();
             self.load(&component_glyph, component.glyph, recurse_depth + 1)?;
             let end_point = self.point_count;
             if !component
@@ -1333,12 +1343,7 @@ impl Scaler for HarfBuzzScaler<'_> {
             let phantom = self.phantom;
             // Load the component glyph and keep track of the points range.
             let start_point = self.point_count;
-            let component_glyph = self
-                .outlines
-                .loca
-                .get(component.glyph, &self.outlines.glyf)
-                .ok_or(DrawError::Malformed)?
-                .into_glyph();
+            let component_glyph = self.outlines.glyph(component.glyph)?.into_glyph();
             self.load(&component_glyph, component.glyph, recurse_depth + 1)?;
             let end_point = self.point_count;
             if !component
@@ -1504,6 +1509,29 @@ mod tests {
         let outline = outlines.outline(gid).unwrap();
         assert!(outline.glyph.is_none());
         assert_eq!(outline.points, PHANTOM_POINT_COUNT);
+    }
+
+    /// A font can have more glyphs than `loca` covers. Those are empty, unlike
+    /// a glyph that can't be read or that the font doesn't have.
+    #[test]
+    fn glyphs_of_the_font_past_the_end_of_loca_are_empty() {
+        let font = FontRef::new(font_test_data::GLYF_COMPONENTS).unwrap();
+        let mut outlines = Outlines::new(&font).unwrap();
+        // The range of glyph 1 is not in `glyf`.
+        let loca = font_test_data::bebuffer::BeBuffer::new().extend([0u32, 0, u32::MAX]);
+        outlines.loca = Loca::read(loca.data().into(), true).unwrap();
+        for (gid, is_empty) in [
+            (0, true),
+            (1, false),
+            (2, true),
+            (outlines.glyph_count - 1, true),
+            (outlines.glyph_count, false),
+        ] {
+            match outlines.outline(GlyphId::new(gid)) {
+                Ok(outline) => assert!(is_empty && outline.glyph.is_none(), "glyph {gid}"),
+                Err(error) => assert!(!is_empty, "glyph {gid}: {error}"),
+            }
+        }
     }
 
     // fuzzer overflow for composite glyph with too many components.

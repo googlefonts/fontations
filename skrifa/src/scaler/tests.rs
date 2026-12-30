@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    instance::LocationRef,
+    instance::{LocationRef, NormalizedCoord},
     outline::{
         pen::{NullPen, SvgPen},
         DrawSettings, Engine, HintingInstance, HintingMode, HintingOptions, SmoothMode,
@@ -1266,6 +1266,62 @@ fn autohinter_draws_uppercase_glyf_outlines() {
         let drawn = svg_scaler(&upper, glyph);
         assert!(drawn.is_some(), "glyph {gid}");
         assert_eq!(drawn, svg_scaler(&lower, glyph), "glyph {gid}");
+    }
+}
+
+/// Draws fonts whose `LOCA` and `GVAR` cover fewer glyphs than the font has.
+/// The others have to draw as they do with empty entries.
+fn check_fonts_with_short_tables(hinting: Option<HintOptions>) {
+    let draw = |data: &[u8], coord| {
+        let font = font(data)
+            .instance_builder()
+            .normalized_coords([NormalizedCoord::from_f32(coord)])
+            .build();
+        let scaler = match hinting {
+            Some(hinting) => ScalerFont::hinted(font, 16.0, hinting),
+            None => ScalerFont::unhinted(font, Some(16.0)),
+        };
+        assert_eq!(scaler.is_hinted(), hinting.is_some());
+        [0, 1, 2, 3, 4, 5].map(|gid| svg_scaler(&scaler, GlyphId::new(gid)))
+    };
+    let fonts = font_test_data::extended::fonts_with_short_tables();
+    for (pair, [full, short]) in fonts.iter().enumerate() {
+        for coord in [0.0, 1.0] {
+            let drawn = draw(short, coord);
+            assert_eq!(
+                drawn,
+                draw(full, coord),
+                "pair {pair}, coord {coord}, {hinting:?}"
+            );
+            // Glyph 3 is empty, but its advance varies in the first pair.
+            let (path, metrics) = drawn[3].as_ref().unwrap();
+            let advance = metrics.h_advance.unwrap();
+            let varies = pair == 0 && coord == 1.0;
+            assert_eq!(path, "");
+            assert_eq!(advance.round(), if varies { 17.0 } else { 16.0 });
+            // The font has five glyphs.
+            assert_eq!(drawn[5], None);
+        }
+    }
+}
+
+#[test]
+fn glyphs_past_the_end_of_loca_or_gvar_draw_like_empty_ones() {
+    check_fonts_with_short_tables(None);
+}
+
+#[test]
+fn glyphs_past_the_end_of_loca_or_gvar_draw_like_empty_ones_when_hinted() {
+    for engine in [HintOptions::interpreter(), HintOptions::auto()] {
+        for target in [
+            RasterTarget::Mono,
+            RasterTarget::Normal,
+            RasterTarget::Light,
+        ] {
+            // The classic behavior runs the interpreter without instructions.
+            let hinting = engine.with_target(target).with_classic_cleartype(true);
+            check_fonts_with_short_tables(Some(hinting));
+        }
     }
 }
 

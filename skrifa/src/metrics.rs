@@ -32,7 +32,7 @@ use read_fonts::{
 };
 
 use crate::{
-    outline::{pen::ControlBoundsPen, DrawSettings},
+    outline::{glyf::loca_glyph, pen::ControlBoundsPen, DrawSettings},
     MetadataProvider,
 };
 
@@ -365,7 +365,8 @@ impl<'a> GlyphMetrics<'a> {
             return self.bounds_from_outline(glyph_id);
         }
         let (loca, glyf) = self.loca_glyf.as_ref()?;
-        Some(match loca.get(glyph_id, glyf)?.glyph() {
+        let glyph = loca_glyph(loca, glyf, glyph_id, self.glyph_count)?;
+        Some(match glyph.glyph() {
             Some(glyph) => BoundingBox {
                 x_min: self.fixed_scale.apply(glyph.x_min() as i32),
                 y_min: self.fixed_scale.apply(glyph.y_min() as i32),
@@ -427,6 +428,42 @@ mod tests {
     use super::*;
     use font_test_data::{NOTO_SANS_JP_CFF, SIMPLE_GLYF, VAZIRMATN_VAR};
     use read_fonts::FontRef;
+
+    /// `LOCA` and `GVAR` may each cover fewer glyphs than the font has. The
+    /// others measure as they do with empty entries.
+    #[test]
+    fn glyphs_past_the_end_of_loca_or_gvar_measure_like_empty_ones() {
+        let measure = |data: &[u8], coord| {
+            let font = FontRef::new(data).unwrap();
+            let coords = [NormalizedCoord::from_f32(coord)];
+            let metrics = GlyphMetrics::new(&font, Size::unscaled(), LocationRef::new(&coords));
+            [0, 1, 2, 3, 4, 5].map(|gid| {
+                let gid = GlyphId::new(gid);
+                (
+                    metrics.advance_width(gid),
+                    metrics.left_side_bearing(gid),
+                    metrics.bounds(gid),
+                )
+            })
+        };
+        let fonts = font_test_data::extended::fonts_with_short_tables();
+        for (pair, [full, short]) in fonts.iter().enumerate() {
+            for coord in [0.0, 1.0] {
+                let measured = measure(short, coord);
+                assert_eq!(measured, measure(full, coord), "pair {pair}, coord {coord}");
+                // Glyph 3 is empty, but its advance varies in the first pair.
+                let varies = pair == 0 && coord == 1.0;
+                assert_eq!(measured[3].0, Some(if varies { 1053.0 } else { 1003.0 }));
+                // The font has five glyphs.
+                assert_eq!(measured[5], (None, None, None));
+            }
+        }
+        // The last font has no variations, so its empty glyphs have a box.
+        assert_eq!(
+            measure(&fonts[2][1], 0.0)[3].2,
+            Some(BoundingBox::default())
+        );
+    }
 
     /// Returns Tinos with the sign of its `hhea` descender flipped, as some
     /// fonts store it.

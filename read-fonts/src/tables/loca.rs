@@ -72,6 +72,22 @@ impl<'a> Loca<'a> {
         super::glyf::Glyph::read(data).ok().map(LocaGlyph::Glyph)
     }
 
+    /// Like [`get`][Self::get], for a font with `num_glyphs` glyphs.
+    ///
+    /// This table may cover fewer glyphs than the font has. Those past its end
+    /// are empty.
+    pub(crate) fn get_in_font(
+        &self,
+        gid: GlyphId,
+        glyf: &super::glyf::Glyf<'a>,
+        num_glyphs: u32,
+    ) -> Option<LocaGlyph<'a>> {
+        self.get(gid, glyf).or_else(|| {
+            let past_end = gid.to_u32() as usize >= self.len();
+            (past_end && gid.to_u32() < num_glyphs).then_some(LocaGlyph::Empty)
+        })
+    }
+
     /// The outline for a glyph, `Ok(None)` where the glyph is empty, and an
     /// error where this table says nothing readable about it.
     ///
@@ -139,9 +155,10 @@ impl<'a> FontRead<'a> for Loca<'a> {
 #[cfg(test)]
 mod tests {
     use font_test_data::bebuffer::BeBuffer;
-    use types::Scalar;
+    use types::{GlyphId, Scalar};
 
-    use super::Loca;
+    use super::{Loca, LocaGlyph};
+    use crate::{tables::glyf::Glyf, FontData, FontRead};
 
     fn to_loca_bytes<T: Scalar + Copy>(values: &[T]) -> (BeBuffer, bool) {
         let value_num_bytes = std::mem::size_of::<T>();
@@ -187,5 +204,23 @@ mod tests {
         check_loca_sorting(&[1, 3, 2], false);
         check_loca_sorting(&[2, 1, 3], false);
         check_loca_sorting(&[1, 2, 3, 2, 7], false);
+    }
+
+    /// A font can have more glyphs than the table covers. Those are empty,
+    /// unlike a glyph that can't be read or that the font doesn't have.
+    #[test]
+    fn glyphs_of_the_font_past_the_end_are_empty() {
+        let glyf = Glyf::read(FontData::new(&[])).unwrap();
+        // The range of glyph 1 is not in `glyf`.
+        let (bytes, is_long) = to_loca_bytes(&[0u32, 0, 100]);
+        let loca = Loca::read(bytes.data().into(), is_long).unwrap();
+        let get = |gid| loca.get_in_font(GlyphId::new(gid), &glyf, 3);
+        assert!(matches!(get(0), Some(LocaGlyph::Empty)));
+        assert!(get(1).is_none());
+        assert!(matches!(get(2), Some(LocaGlyph::Empty)));
+        assert!(get(3).is_none());
+        assert!(get(u32::MAX).is_none());
+        // Only the font knows how many glyphs it has.
+        assert!(loca.get(GlyphId::new(2), &glyf).is_none());
     }
 }
