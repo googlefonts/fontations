@@ -10,6 +10,24 @@ pub mod common_builder;
 pub mod ivs_builder;
 pub mod mivs_builder;
 
+impl VariationRegionList {
+    fn check_axis_counts(&self, ctx: &mut ValidationCtx) {
+        let expected = usize::from(self.axis_count);
+        ctx.in_field("variation_regions", |ctx| {
+            let mut index = 0;
+            ctx.with_array_items(self.variation_regions.iter(), |ctx, region| {
+                let actual = region.region_axes.len();
+                if actual != expected {
+                    ctx.report(format_args!(
+                        "Region {index} has {actual} axes, expected {expected}"
+                    ));
+                }
+                index += 1;
+            });
+        });
+    }
+}
+
 /// The influence of a single axis on a variation region.
 ///
 /// The values here end up serialized in peak/start/end tuples in
@@ -688,6 +706,55 @@ impl<T: std::fmt::Display + std::fmt::Debug> std::error::Error
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[test]
+    fn variation_region_list_matching_axis_counts() {
+        let region = VariationRegion::new(vec![RegionAxisCoordinates::default(); 2]);
+        let list = VariationRegionList::new(2, vec![region.clone(), region]);
+
+        assert!(list.validate().is_ok());
+        let bytes = crate::dump_table(&list).unwrap();
+        assert_eq!(
+            VariationRegionList::read(FontData::new(&bytes)).unwrap(),
+            list
+        );
+    }
+
+    #[rstest]
+    #[case::too_few(1)]
+    #[case::too_many(3)]
+    fn variation_region_list_mismatched_axis_count(#[case] axis_count: usize) {
+        let valid = VariationRegion::new(vec![RegionAxisCoordinates::default(); 2]);
+        let invalid = VariationRegion::new(vec![RegionAxisCoordinates::default(); axis_count]);
+        let list = VariationRegionList::new(2, vec![valid, invalid]);
+
+        let error = crate::dump_table(&list).unwrap_err();
+        let crate::error::Error::ValidationFailed(report) = error else {
+            panic!("expected a validation error, got {error}");
+        };
+        let report = report.to_string();
+        assert!(
+            report.contains("in: VariationRegionList.variation_regions[1]"),
+            "{report}"
+        );
+        assert!(
+            report.contains(&format!("Region 1 has {axis_count} axes, expected 2")),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn variation_region_list_empty() {
+        for axis_count in [0, 2, u16::MAX] {
+            let list = VariationRegionList::new(axis_count, vec![]);
+            assert!(list.validate().is_ok());
+            let bytes = crate::dump_table(&list).unwrap();
+            assert_eq!(
+                VariationRegionList::read(FontData::new(&bytes)).unwrap(),
+                list
+            );
+        }
+    }
 
     #[test]
     fn point_pack_words() {
