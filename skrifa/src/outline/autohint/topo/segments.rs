@@ -14,6 +14,7 @@ use super::super::{
     topo::{Axis, Dimension, Segment, TopoFlags},
 };
 use raw::tables::glyf::PointFlags;
+use smallvec::SmallVec;
 
 // Bounds for score, position and coordinate values.
 // See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/autofit/aflatin.c#L1598>
@@ -74,25 +75,39 @@ fn link_segments_default(outline: &Outline, axis: &mut Axis, max_width: Option<i
     // Heuristic value to weight distances (not a latin constant since
     // it works on multiples of stem width)
     let dist_score = 3000;
-    // Compare each segment to the others.. O(n^2)
+    // Pre-collect opposite-direction segments in a compact array (preserving
+    // original index order) so the inner loop skips same-direction segments
+    // and avoids reloading full Segment structs when pairs don't overlap.
     let segments = axis.segments.as_mut_slice();
-    for ix1 in 0..segments.len() {
-        let seg1 = segments[ix1];
-        if seg1.dir != axis.major_dir {
-            continue;
+    let major_dir = axis.major_dir;
+    let mut minor: SmallVec<[(i16, i16, i16, u16); 18]> = SmallVec::new();
+    for (ix, seg) in segments.iter().enumerate() {
+        if major_dir.is_opposite(seg.dir) {
+            minor.push((seg.pos, seg.min_coord, seg.max_coord, ix as u16));
         }
-        let pos1 = seg1.pos as i32;
-        // Search for stems having opposite directions with seg1 to the
-        // "left" of seg2
-        for ix2 in 0..segments.len() {
+    }
+    if !minor.is_empty() {
+        for ix1 in 0..segments.len() {
             let seg1 = segments[ix1];
-            let seg2 = segments[ix2];
-            let pos2 = seg2.pos as i32;
-            if seg1.dir.is_opposite(seg2.dir) && pos2 > pos1 {
+            if seg1.dir != major_dir {
+                continue;
+            }
+            let pos1 = seg1.pos as i32;
+            let min1 = seg1.min_coord;
+            let max1 = seg1.max_coord;
+            let mut score1 = seg1.score;
+            let mut link1 = seg1.link_ix;
+            // Search for stems having opposite directions with seg1 to the
+            // "left" of seg2
+            for &(pos2_i16, min2, max2, ix2_u16) in &minor {
+                let pos2 = pos2_i16 as i32;
+                if pos2 <= pos1 {
+                    continue;
+                }
                 // Compute distance between the segments
                 // Note: the min/max functions chosen here are intentional
-                let min = seg1.min_coord.max(seg2.min_coord) as i32;
-                let max = seg1.max_coord.min(seg2.max_coord) as i32;
+                let min = min1.max(min2) as i32;
+                let max = max1.min(max2) as i32;
                 // Compute maximum coordinate difference or how much they
                 // overlap
                 let len = max - min;
@@ -125,18 +140,20 @@ fn link_segments_default(outline: &Outline, axis: &mut Axis, max_width: Option<i
                         dist
                     };
                     let score = dist_demerit + len_score / len;
-                    if score < seg1.score {
-                        let seg1 = &mut segments[ix1];
-                        seg1.score = score;
-                        seg1.link_ix = Some(ix2 as u16);
+                    if score < score1 {
+                        score1 = score;
+                        link1 = Some(ix2_u16);
                     }
+                    let seg2 = &mut segments[ix2_u16 as usize];
                     if score < seg2.score {
-                        let seg2 = &mut segments[ix2];
                         seg2.score = score;
                         seg2.link_ix = Some(ix1 as u16);
                     }
                 }
             }
+            let seg1 = &mut segments[ix1];
+            seg1.score = score1;
+            seg1.link_ix = link1;
         }
     }
     // Now compute "serif" segments
@@ -161,79 +178,111 @@ fn link_segments_cjk(outline: &Outline, axis: &mut Axis, scale: i32) {
     // Heuristic value to set up a minimum for overlapping
     let len_threshold = derived_constant(outline.units_per_em, 8);
     let dist_threshold = fixed_div(64 * 3, scale);
-    // Compare each segment to the others.. O(n^2)
+    // Pre-collect opposite-direction segments in a compact array (preserving
+    // original index order) so the inner loop skips same-direction segments
+    // and avoids reloading full Segment structs when pairs don't overlap.
     let segments = axis.segments.as_mut_slice();
-    for ix1 in 0..segments.len() {
-        let seg1 = segments[ix1];
-        if seg1.dir != axis.major_dir {
-            continue;
+    let major_dir = axis.major_dir;
+    let mut minor: SmallVec<[(i16, i16, i16, u16); 18]> = SmallVec::new();
+    for (ix, seg) in segments.iter().enumerate() {
+        if major_dir.is_opposite(seg.dir) {
+            minor.push((seg.pos, seg.min_coord, seg.max_coord, ix as u16));
         }
-        let pos1 = seg1.pos as i32;
-        // Search for stems having opposite directions with seg1 to the
-        // "left" of seg2
-        for ix2 in 0..segments.len() {
+    }
+    if !minor.is_empty() {
+        for ix1 in 0..segments.len() {
             let seg1 = segments[ix1];
-            let seg2 = segments[ix2];
-            if ix1 == ix2 || !seg1.dir.is_opposite(seg2.dir) {
+            if seg1.dir != major_dir {
                 continue;
             }
-            let pos2 = seg2.pos as i32;
-            let dist = pos2 - pos1;
-            if dist < 0 {
-                continue;
-            }
-            // Compute distance between the segments
-            // Note: the min/max functions chosen here are intentional
-            let min = seg1.min_coord.max(seg2.min_coord) as i32;
-            let max = seg1.max_coord.min(seg2.max_coord) as i32;
-            // Compute maximum coordinate difference or how much they
-            // overlap
-            let len = max - min;
-            if len >= len_threshold {
-                let check_seg = |seg: &Segment| {
+            let pos1 = seg1.pos as i32;
+            let min1 = seg1.min_coord;
+            let max1 = seg1.max_coord;
+            let mut score1 = seg1.score;
+            let mut len1 = seg1.len;
+            let mut link1 = seg1.link_ix;
+            // Search for stems having opposite directions with seg1 to the
+            // "left" of seg2
+            for &(pos2_i16, min2, max2, ix2_u16) in &minor {
+                let pos2 = pos2_i16 as i32;
+                let dist = pos2 - pos1;
+                if dist < 0 {
+                    continue;
+                }
+                // Compute distance between the segments
+                // Note: the min/max functions chosen here are intentional
+                let min = min1.max(min2) as i32;
+                let max = max1.min(max2) as i32;
+                // Compute maximum coordinate difference or how much they
+                // overlap
+                let len = max - min;
+                if len >= len_threshold {
                     // Some more magic heuristics...
                     // See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/autofit/afcjk.c#L896>
-                    (dist * 8 < seg.score * 9) && (dist * 8 < seg.score * 7 || seg.len < len)
-                };
-                if check_seg(&seg1) {
-                    let seg = &mut segments[ix1];
-                    seg.score = dist;
-                    seg.len = len;
-                    seg.link_ix = Some(ix2 as _);
+                    let dist8 = dist * 8;
+                    if dist8 < score1 * 9 && (dist8 < score1 * 7 || len1 < len) {
+                        score1 = dist;
+                        len1 = len;
+                        link1 = Some(ix2_u16);
+                    }
+                    let seg2 = &mut segments[ix2_u16 as usize];
+                    if dist8 < seg2.score * 9 && (dist8 < seg2.score * 7 || seg2.len < len) {
+                        seg2.score = dist;
+                        seg2.len = len;
+                        seg2.link_ix = Some(ix1 as u16);
+                    }
                 }
-                if check_seg(&seg2) {
-                    let seg = &mut segments[ix2];
-                    seg.score = dist;
-                    seg.len = len;
-                    seg.link_ix = Some(ix1 as _);
-                }
+            }
+            let seg1 = &mut segments[ix1];
+            seg1.score = score1;
+            seg1.len = len1;
+            seg1.link_ix = link1;
+        }
+    }
+    // Now compute "serif" segments.
+    // Both ix1 and ix2 must be mutually-linked stems with link.pos > seg.pos
+    // (since link2.pos >= link1.pos > seg1.pos >= seg2.pos), and the loop only
+    // clears links, never adds them. Pre-collect valid stem indices so both
+    // loops scan only stems rather than all segments.
+    // See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/autofit/afcjk.c#L917>
+    let mut stems: SmallVec<[u16; 18]> = SmallVec::new();
+    for (ix, seg) in segments.iter().enumerate() {
+        if let Some(link_ix) = seg.link_ix {
+            let link = &segments[link_ix as usize];
+            if link.link_ix == Some(ix as u16) && link.pos > seg.pos {
+                stems.push(ix as u16);
             }
         }
     }
-    // Now compute "serif" segments
-    // See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/autofit/afcjk.c#L917>
-    for ix1 in 0..segments.len() {
+    for &ix1_u16 in &stems {
+        let ix1 = ix1_u16 as usize;
         let seg1 = segments[ix1];
         if seg1.score >= dist_threshold {
             continue;
         }
-        let Some(link1) = seg1.link(segments).copied() else {
+        let Some(link1_ix_u16) = seg1.link_ix else {
             continue;
         };
-        // Unwrap is fine because we checked for existence above
-        let link1_ix = seg1.link_ix.unwrap() as usize;
-        if link1.link_ix != Some(ix1 as u16) || link1.pos <= seg1.pos {
+        let link1_ix = link1_ix_u16 as usize;
+        let link1 = segments[link1_ix];
+        if link1.link_ix != Some(ix1_u16) || link1.pos <= seg1.pos {
             continue;
         }
-        for ix2 in 0..segments.len() {
-            let seg2 = segments[ix2];
-            if seg2.pos > seg1.pos || ix1 == ix2 {
+        for &ix2_u16 in &stems {
+            if ix1_u16 == ix2_u16 {
                 continue;
             }
-            let Some(link2) = seg2.link(segments).copied() else {
+            let ix2 = ix2_u16 as usize;
+            let seg2 = segments[ix2];
+            if seg2.pos > seg1.pos {
+                continue;
+            }
+            let Some(link2_ix_u16) = seg2.link_ix else {
                 continue;
             };
-            if link2.link_ix != Some(ix2 as u16) || link2.pos < link1.pos {
+            let link2_ix = link2_ix_u16 as usize;
+            let link2 = segments[link2_ix];
+            if link2.link_ix != Some(ix2_u16) || link2.pos < link1.pos {
                 continue;
             }
             if seg1.pos == seg2.pos && link1.pos == link2.pos {
@@ -243,16 +292,14 @@ fn link_segments_cjk(outline: &Outline, axis: &mut Axis, scale: i32) {
                 continue;
             }
             if seg1.len >= seg2.len * 3 {
-                // Again, we definitely have a valid link2
-                let link2_ix = seg2.link_ix.unwrap() as usize;
                 for seg in segments.iter_mut() {
                     let link_ix = seg.link_ix;
-                    if link_ix == Some(ix2 as u16) {
+                    if link_ix == Some(ix2_u16) {
                         seg.link_ix = None;
-                        seg.serif_ix = Some(link1_ix as u16);
-                    } else if link_ix == Some(link2_ix as u16) {
+                        seg.serif_ix = Some(link1_ix_u16);
+                    } else if link_ix == Some(link2_ix_u16) {
                         seg.link_ix = None;
-                        seg.serif_ix = Some(ix1 as u16);
+                        seg.serif_ix = Some(ix1_u16);
                     }
                 }
             } else {
