@@ -154,7 +154,7 @@ fn split_pair_pos_format_2(graph: &mut Graph, subtable: ObjectId) -> Option<Vec<
 
     let class_def1 = &graph.objects[&class_def1_id];
     let class_def1 = class_def1.reparse::<rlayout::ClassDef>().unwrap();
-    let estimator = ClassDefSizeEstimator::new(coverage, class_def1);
+    let mut estimator = ClassDefSizeEstimator::new(coverage, class_def1);
 
     let class2_count = pp2.class2_count();
     let class1_record_size = class2_count as usize
@@ -162,7 +162,6 @@ fn split_pair_pos_format_2(graph: &mut Graph, subtable: ObjectId) -> Option<Vec<
 
     let mut accumulated = BASE_SIZE;
     let mut coverage_size = 4;
-    let mut class_def_1_size = 4;
 
     let mut split_points = Vec::new();
     let has_device_tables = (pp2.value_format1() | pp2.value_format2())
@@ -173,7 +172,7 @@ fn split_pair_pos_format_2(graph: &mut Graph, subtable: ObjectId) -> Option<Vec<
     for (idx, class1rec) in pp2.class1_records().iter().enumerate() {
         let mut accumulated_delta = class1_record_size;
         coverage_size += estimator.increment_coverage_size(idx as _);
-        class_def_1_size += estimator.increment_class_def_size(idx as _);
+        let class_def_1_size = estimator.add_class(idx as _);
 
         if has_device_tables {
             for class2rec in class1rec.unwrap().class2_records.iter() {
@@ -206,7 +205,8 @@ fn split_pair_pos_format_2(graph: &mut Graph, subtable: ObjectId) -> Option<Vec<
             // split does not include this class, so add it for the next iteration
             accumulated = BASE_SIZE + accumulated_delta;
             coverage_size = 4 + estimator.increment_coverage_size(idx as _);
-            class_def_1_size = 4 + estimator.increment_class_def_size(idx as _);
+            estimator.start_subtable();
+            estimator.add_class(idx as _);
             visited.clear();
         }
     }
@@ -374,79 +374,97 @@ fn copy_value_rec(
     seen_offsets
 }
 
+/// Computes the size of the first class definition table of a new subtable.
+///
+/// The table is written in whichever format is smaller. That depends on all the
+/// classes it contains, so they are added one at a time.
 struct ClassDefSizeEstimator {
-    glyph_size: usize,
-    consecutive_gids: bool,
-    num_ranges_per_class: HashMap<u32, usize>,
     glyphs_per_class: HashMap<u32, BTreeSet<GlyphId>>,
+    has_wide_glyphs: bool,
+    // these describe the subtable that classes are currently being added to
+    n_classes: usize,
+    n_ranges: usize,
+    gid_range: Option<(u32, u32)>,
 }
 
 const GLYPH_SIZE: usize = std::mem::size_of::<u16>();
+const WIDE_GLYPH_SIZE: usize = 3;
 
 impl ClassDefSizeEstimator {
     fn new(coverage: rlayout::CoverageTable, classdef: rlayout::ClassDef) -> Self {
-        let mut consecutive_gids = true;
-        let mut last_gid = None;
         let mut glyphs_per_class = HashMap::new();
+        let mut has_wide_glyphs = false;
         for (gid, class) in coverage.iter().map(|gid| (gid, classdef.get(gid))) {
-            if let Some(last) = last_gid.take() {
-                if last + 1 != gid.to_u32() {
-                    consecutive_gids = false;
-                }
-            }
-            last_gid = Some(gid.to_u32());
+            has_wide_glyphs |= gid.to_u32() > u16::MAX as u32;
             glyphs_per_class
                 .entry(class)
                 .or_insert(BTreeSet::default())
                 .insert(gid);
         }
 
-        // now compute the number of ranges manually, skipping class 0
-        let mut num_ranges_per_class = HashMap::with_capacity(glyphs_per_class.len());
-        for (class, glyphs) in glyphs_per_class.iter().filter(|x| *x.0 != 0) {
-            let num_ranges = count_num_ranges(glyphs);
-            num_ranges_per_class.insert(*class, num_ranges);
-        }
         ClassDefSizeEstimator {
-            glyph_size: if glyphs_per_class
-                .values()
-                .flatten()
-                .any(|g| g.to_u32() > u16::MAX as u32)
-            {
-                3
-            } else {
-                GLYPH_SIZE
-            },
-            consecutive_gids,
-            num_ranges_per_class,
             glyphs_per_class,
+            has_wide_glyphs,
+            n_classes: 0,
+            n_ranges: 0,
+            gid_range: None,
         }
-    }
-
-    fn n_glyphs_in_class(&self, class: u16) -> usize {
-        self.glyphs_per_class
-            .get(&u32::from(class))
-            .map(BTreeSet::len)
-            .unwrap_or_default()
     }
 
     fn increment_coverage_size(&self, class: u16) -> usize {
-        self.glyph_size * self.n_glyphs_in_class(class)
+        let glyph_size = if self.has_wide_glyphs {
+            WIDE_GLYPH_SIZE
+        } else {
+            GLYPH_SIZE
+        };
+        let n_glyphs = self
+            .glyphs_per_class
+            .get(&u32::from(class))
+            .map(BTreeSet::len)
+            .unwrap_or_default();
+        glyph_size * n_glyphs
     }
 
-    fn increment_class_def_size(&self, class: u16) -> usize {
-        // classdef2 uses 6 bytes for each range (start, end, class)
-        let size_per_range = self.glyph_size * 2 + 2;
-        let class_def_2_size = size_per_range
-            * self
-                .num_ranges_per_class
-                .get(&u32::from(class))
-                .copied()
-                .unwrap_or_default();
-        if self.consecutive_gids {
-            class_def_2_size.min(self.n_glyphs_in_class(class) * self.glyph_size)
-        } else {
-            class_def_2_size
+    /// Forget the classes added so far.
+    fn start_subtable(&mut self) {
+        self.n_classes = 0;
+        self.n_ranges = 0;
+        self.gid_range = None;
+    }
+
+    /// Add the next class to the current subtable.
+    ///
+    /// Returns the size of a class definition with all the classes added so far.
+    fn add_class(&mut self, class: u16) -> usize {
+        // the first class of a subtable becomes class 0, which isn't written
+        // unless there are 24-bit glyph ids.
+        let is_written = self.n_classes > 0 || self.has_wide_glyphs;
+        self.n_classes += 1;
+        if let Some(glyphs) = self
+            .glyphs_per_class
+            .get(&u32::from(class))
+            .filter(|_| is_written)
+        {
+            self.n_ranges += count_num_ranges(glyphs);
+            for gid in glyphs.first().into_iter().chain(glyphs.last()) {
+                let gid = gid.to_u32();
+                let (first, last) = self.gid_range.unwrap_or((gid, gid));
+                self.gid_range = Some((first.min(gid), last.max(gid)));
+            }
+        }
+        self.class_def_size()
+    }
+
+    fn class_def_size(&self) -> usize {
+        // each range is a start glyph, an end glyph and a class
+        if self.has_wide_glyphs {
+            return 5 + self.n_ranges * (WIDE_GLYPH_SIZE * 2 + 2);
+        }
+        let format2_size = 4 + self.n_ranges * (GLYPH_SIZE * 2 + 2);
+        match self.gid_range {
+            // format 1 has a class for every glyph between the first and the last
+            Some((first, last)) => format2_size.min(6 + (last - first + 1) as usize * 2),
+            None => format2_size,
         }
     }
 }
@@ -1047,5 +1065,92 @@ mod tests {
         assert_eq!(children_size(c2rec3.value_record1()), 6, "new varidx table");
         assert_eq!(children_size(c2rec3.value_record2()), 0, "a null offset");
         assert_eq!(next_device_offset, 7, "we visited all offsets");
+    }
+
+    fn class_def_estimator(glyphs: &[(GlyphId, u32)]) -> ClassDefSizeEstimator {
+        let coverage = glyphs.iter().map(|(gid, _)| *gid).collect();
+        let coverage = crate::dump_table::<wlayout::CoverageTable>(&coverage).unwrap();
+        let class_def = glyphs.iter().copied().collect();
+        let class_def = crate::dump_table::<wlayout::ClassDef>(&class_def).unwrap();
+        ClassDefSizeEstimator::new(
+            rlayout::CoverageTable::read(FontData::new(&coverage)).unwrap(),
+            rlayout::ClassDef::read(FontData::new(&class_def)).unwrap(),
+        )
+    }
+
+    #[test]
+    fn class_def_size_matches_compiled_table() {
+        // (first glyph, number of glyphs, class)
+        let mixed = [(10, 40, 1), (50, 1, 2), (51, 1, 3), (52, 1, 4), (53, 30, 5)];
+        let gaps = [(1, 3, 0), (10, 1, 1), (20, 1, 2), (22, 1, 1), (900, 5, 3)];
+        let interleaved = [(1, 1, 1), (2, 1, 2), (3, 1, 1), (4, 1, 2), (5, 1, 3)];
+        let wide = [(1, 3, 0), (65_535, 2, 1), (65_540, 1, 2), (65_541, 9, 3)];
+
+        for runs in [&mixed, &gaps, &interleaved, wide.as_slice()] {
+            let glyphs = runs
+                .iter()
+                .flat_map(|&(first, n, class)| {
+                    (first..first + n).map(move |gid| (GlyphId::new(gid), class))
+                })
+                .collect::<Vec<_>>();
+            let mut estimator = class_def_estimator(&glyphs);
+            let n_classes = glyphs.iter().map(|(_, class)| class + 1).max().unwrap();
+            for start in 0..n_classes {
+                estimator.start_subtable();
+                for end in start..n_classes {
+                    // renumber the classes, like split_off_ppf2
+                    let class_def = glyphs
+                        .iter()
+                        .filter(|(_, class)| (start..=end).contains(class))
+                        .map(|(gid, class)| (*gid, class - start))
+                        .collect::<Vec<_>>();
+                    // with only narrow glyphs left this is an upper bound
+                    let is_exact = estimator.has_wide_glyphs
+                        == class_def.iter().any(|(gid, _)| gid.to_u32() > 0xffff);
+                    let class_def = class_def.into_iter().collect::<wlayout::ClassDef>();
+                    let actual = crate::dump_table(&class_def).unwrap().len();
+                    let estimated = estimator.add_class(end as u16);
+                    assert!(estimated >= actual, "{runs:?} {start}..={end}");
+                    assert!(!is_exact || estimated == actual, "{runs:?} {start}..={end}");
+                }
+            }
+        }
+    }
+
+    // The glyphs of the first subtable are interleaved with those of the second,
+    // so each of their class definitions has to cover the glyphs of both.
+    #[test]
+    fn split_pairpos2_with_interleaved_classes() {
+        const N_GLYPHS: u16 = 8000;
+        const N_CLASS1: u16 = 200;
+        const N_CLASS2: u16 = 247;
+
+        let gids = || (0..N_GLYPHS).map(GlyphId16::new);
+        let coverage = gids().collect();
+        let class_def1 = gids()
+            .map(|gid| {
+                let (pair, is_odd) = (gid.to_u16() / 2, gid.to_u16() % 2);
+                (gid, pair % (N_CLASS1 / 2) + is_odd * (N_CLASS1 / 2))
+            })
+            .collect();
+        let class_def2 = gids().map(|gid| (gid, gid.to_u16() % N_CLASS2)).collect();
+        let class1_records = (0..N_CLASS1)
+            .map(|class1| {
+                let class2_records = (0..N_CLASS2)
+                    .map(|class2| {
+                        let kern = (class1 * N_CLASS2 + class2) as i16;
+                        Class2Record::new(
+                            ValueRecord::new().with_x_advance(kern),
+                            ValueRecord::new(),
+                        )
+                    })
+                    .collect();
+                Class1Record::new(class2_records)
+            })
+            .collect();
+        let table = PairPos::format_2(coverage, class_def1, class_def2, class1_records);
+        let lookup = wlayout::Lookup::new(LookupFlag::empty(), vec![table]);
+        let lookup_list = wlayout::LookupList::new(vec![PositionLookup::Pair(lookup)]);
+        crate::dump_table(&lookup_list).unwrap();
     }
 }
