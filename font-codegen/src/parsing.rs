@@ -532,7 +532,10 @@ impl Items {
         for item in self.iter_mut() {
             let fields = match item {
                 Item::Record(item) => &mut item.fields.fields,
-                Item::Table(item) => &mut item.fields.fields,
+                // When FontRead is hand-written, codegen cannot assume MIN_SIZE
+                // was checked at parse time, so leave fields out of FixedHeader
+                // and let getters remain bounds-checked.
+                Item::Table(item) if item.attrs.skip_font_read.is_none() => &mut item.fields.fields,
                 _ => continue,
             };
             // Mark fields as validated_at_parse if they have a known, fixed size
@@ -862,5 +865,35 @@ mod tests {
         };
 
         assert_eq!(input.attrs.tag.unwrap().attr.value(), "hilo");
+    }
+
+    #[test]
+    fn skip_font_read_leaves_fixed_header_empty() {
+        let mut items: Items = parse_quote! {
+            #![parse_module(read_fonts::test)]
+
+            #[skip_font_read]
+            table Short {
+                count: u16,
+                off_size: u8,
+            }
+        };
+        items.sanity_check(Phase::Parse).unwrap();
+        items.resolve_pending().unwrap();
+        items.sanity_check(Phase::Analysis).unwrap();
+
+        let Some(Item::Table(table)) = items.iter().next() else {
+            panic!("expected table");
+        };
+        assert!(table.attrs.skip_font_read.is_some());
+        for field in table.fields.iter() {
+            assert!(!field.validated_at_parse);
+            assert!(!field.in_header);
+        }
+
+        let generated = crate::generate_parse_module(&items).unwrap().to_string();
+        assert!(!generated.contains("FontRead"));
+        assert!(generated.contains("struct ShortFixedHeader { }"));
+        assert!(!generated.contains("self . data . header ()"));
     }
 }

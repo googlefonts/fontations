@@ -1491,4 +1491,37 @@ mod tests {
                 .collect::<Vec<_>>()
         )
     }
+
+    #[test]
+    fn empty_trailing_index2() {
+        // MultiItemVariationData ending with a 4-byte empty delta_sets Index2.
+        let mivd_bytes = [1, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0];
+        let mivd = MultiItemVariationData::read(FontData::new(&mivd_bytes)).unwrap();
+        let delta_sets = mivd.delta_sets().unwrap();
+        assert_eq!(delta_sets.count(), 0);
+        assert_eq!(delta_sets.off_size(), 0);
+        assert_eq!(delta_sets.size_in_bytes(), Some(4));
+
+        // VARC with 4-byte empty axis_indices_list (followed by more data) and
+        // 4-byte empty var_composite_glyphs at EOF.
+        let mut varc_bytes = vec![0u8; 24];
+        varc_bytes[..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        varc_bytes[4..8].copy_from_slice(&24u32.to_be_bytes()); // coverage
+        varc_bytes[16..20].copy_from_slice(&28u32.to_be_bytes()); // axis_indices_list
+        varc_bytes[20..24].copy_from_slice(&32u32.to_be_bytes()); // var_composite_glyphs
+        varc_bytes.extend([0, 1, 0, 0]); // empty coverage format 1
+        varc_bytes.extend([0, 0, 0, 0]); // empty axis_indices_list
+        varc_bytes.extend([0, 0, 0, 0]); // empty var_composite_glyphs at EOF
+
+        let varc = Varc::read(FontData::new(&varc_bytes)).unwrap();
+        let axis_indices = varc.axis_indices_list().unwrap().unwrap();
+        assert_eq!(axis_indices.count(), 0);
+        assert_eq!(axis_indices.off_size(), 0);
+        assert_eq!(axis_indices.size_in_bytes(), Some(4));
+
+        let glyphs = varc.var_composite_glyphs().unwrap();
+        assert_eq!(glyphs.count(), 0);
+        assert_eq!(glyphs.off_size(), 0);
+        assert_eq!(glyphs.size_in_bytes(), Some(4));
+    }
 }

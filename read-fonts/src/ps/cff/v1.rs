@@ -7,6 +7,60 @@ use crate::ps::{
     string::Sid,
 };
 
+#[cold]
+#[inline(never)]
+fn read_short_index<'a>(bytes: &'a [u8]) -> Result<TableDataRef<'a, IndexFixedHeader>, ReadError> {
+    if bytes == [0; u16::RAW_BYTE_LEN] {
+        TableDataRef::new(bytes).ok_or(ReadError::OutOfBounds)
+    } else {
+        Err(ReadError::OutOfBounds)
+    }
+}
+
+impl<'a> FontRead<'a> for Index<'a> {
+    fn read_with_args(data: FontData<'a>, _: ()) -> Result<Self, ReadError> {
+        let bytes = data.as_bytes();
+        let data = if bytes.len() < Self::MIN_SIZE {
+            read_short_index(bytes)?
+        } else {
+            TableDataRef::new(bytes).ok_or(ReadError::OutOfBounds)?
+        };
+        Ok(Self { data })
+    }
+}
+
+impl<'a> Index<'a> {
+    /// Object array element size (`0` when `count() == 0`).
+    pub fn off_size(&self) -> u8 {
+        if self.count() == 0 {
+            return 0;
+        }
+        self.offset_data()
+            .read_at(self.off_size_byte_range().start)
+            .unwrap_or(0)
+    }
+
+    /// Bytes containing `count + 1` offsets each of `off_size` (empty when `count() == 0`).
+    pub fn offsets(&self) -> &'a [u8] {
+        if self.count() == 0 {
+            return &[];
+        }
+        self.offset_data()
+            .read_array(self.offsets_byte_range())
+            .unwrap_or_default()
+    }
+
+    /// Array containing the object data (empty when `count() == 0`).
+    pub fn data(&self) -> &'a [u8] {
+        if self.count() == 0 {
+            return &[];
+        }
+        self.offset_data()
+            .read_array(self.data_byte_range())
+            .unwrap_or_default()
+    }
+}
+
 /// The [Compact Font Format](https://learn.microsoft.com/en-us/typography/opentype/spec/cff) table.
 #[derive(Clone)]
 pub struct Cff<'a> {
@@ -200,6 +254,41 @@ mod tests {
     #[test]
     fn icons_glyph_names() {
         test_glyph_names(font_test_data::MATERIAL_ICONS_SUBSET, &[".notdef", "_10k"]);
+    }
+
+    /// A `CFF` table whose global subr INDEX is empty ends two bytes after
+    /// that INDEX's count, with no offset size or offset array to read.
+    ///
+    /// <https://github.com/googlefonts/fontations/issues/1719>
+    #[test]
+    fn read_trailing_empty_index() {
+        // Header, then four empty INDEXes: names, top dicts, strings and
+        // global subrs.
+        let data = [1u8, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let cff = Cff::read(FontData::new(&data)).unwrap();
+        assert_eq!(cff.names().count(), 0);
+        assert_eq!(cff.top_dicts().count(), 0);
+        assert_eq!(cff.strings().count(), 0);
+        assert_eq!(cff.global_subrs().count(), 0);
+    }
+
+    #[test]
+    fn charset_with_trailing_empty_charstrings() {
+        // Header (0..4), empty names (4..6), 1 top dict (6..15) referencing
+        // charset=0 (ISOAdobe) and charstrings at offset 19, empty strings
+        // (15..17), empty global subrs (17..19), empty charstrings (19..21).
+        let data = [
+            1u8, 0, 4, 1, // header
+            0, 0, // names INDEX
+            0, 1, 1, 1, 5, // top dict INDEX header + offsets
+            139, 15, 158, 17, // charset 0, charstrings 19
+            0, 0, // strings INDEX
+            0, 0, // global subrs INDEX
+            0, 0, // empty charstrings INDEX at EOF
+        ];
+        let cff = Cff::read(FontData::new(&data)).unwrap();
+        let charset = cff.charset(0).unwrap();
+        assert_eq!(charset.num_glyphs(), 0);
     }
 
     fn test_glyph_names(font_data: &[u8], expected_names: &[&str]) {

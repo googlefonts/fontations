@@ -52,6 +52,7 @@ impl<T: ToTokens> ToTokens for Attr<T> {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct TableAttrs {
     pub(crate) docs: Vec<syn::Attribute>,
+    pub(crate) skip_font_read: Option<syn::Path>,
     pub(crate) skip_font_write: Option<syn::Path>,
     pub(crate) skip_from_obj: Option<syn::Path>,
     pub(crate) skip_constructor: Option<syn::Path>,
@@ -279,6 +280,7 @@ static MATCH_IF: &str = "match_if";
 static WRITE_FONTS_ONLY: &str = "write_fonts_only";
 
 static SKIP_FROM_OBJ: &str = "skip_from_obj";
+static SKIP_FONT_READ: &str = "skip_font_read";
 static SKIP_FONT_WRITE: &str = "skip_font_write";
 static SKIP_CONSTRUCTOR: &str = "skip_constructor";
 static READ_ARGS: &str = "read_args";
@@ -372,6 +374,8 @@ impl Parse for TableAttrs {
                 this.docs.push(attr);
             } else if ident == SKIP_FROM_OBJ {
                 this.skip_from_obj = Some(attr.path().clone());
+            } else if ident == SKIP_FONT_READ {
+                this.skip_font_read = Some(attr.path().clone());
             } else if ident == SKIP_FONT_WRITE {
                 this.skip_font_write = Some(attr.path().clone());
             } else if ident == SKIP_CONSTRUCTOR {
