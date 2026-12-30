@@ -42,7 +42,8 @@ pub(super) struct FontDict<'a> {
 pub(super) struct Source<'a> {
     pub font: CffFontRef<'a>,
     pub top: Vec<Entry<'a>>,
-    pub names: Vec<Vec<u8>>,
+    /// Raw bytes of the CFF1 Name INDEX (empty for CFF2).
+    pub names: &'a [u8],
     pub strings: Index<'a>,
     pub fds: Vec<FontDict<'a>>,
     pub cid: bool,
@@ -105,17 +106,21 @@ impl<'a> Source<'a> {
         let (top, names, strings) = if cff2 {
             let table =
                 read_fonts::tables::cff2::Cff2::read(FontData::new(data)).map_err(|_| Error)?;
-            (
-                dict::parse(table.top_dict_data())?,
-                Vec::new(),
-                Index::Empty,
-            )
+            (dict::parse(table.top_dict_data())?, &[][..], Index::Empty)
         } else {
             let table =
                 read_fonts::tables::cff::Cff::read(FontData::new(data)).map_err(|_| Error)?;
+            // `Cff::read` already checked that the Name INDEX fits in `data`.
+            let name_index = table.names();
+            let name_size = name_index.size_in_bytes().ok_or(Error)?;
+            let names = name_index
+                .offset_data()
+                .as_bytes()
+                .get(..name_size)
+                .ok_or(Error)?;
             (
                 dict::parse(table.top_dicts().get(0).ok_or(Error)?)?,
-                vec![table.name(0).ok_or(Error)?.to_vec()],
+                names,
                 table.strings().into(),
             )
         };
