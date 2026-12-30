@@ -330,6 +330,19 @@ impl<'a> CffFontRef<'a> {
         }
     }
 
+    /// Returns true if a glyph that is drawn unhinted at the given
+    /// normalized variation coordinates and optional size in pixels per em
+    /// keeps the fractions of its coordinates until they are scaled.
+    ///
+    /// FreeType keeps them for a `CFF2` glyph drawn at a size and at a
+    /// location other than the default, and truncates the coordinates to
+    /// whole font units otherwise. See [`TransformSink::with_fractions`].
+    ///
+    /// See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/6f7aa4817bfc145dccb2514314d1d6d539ded019/src/psaux/psft.c#L304>
+    pub(crate) fn keeps_fractions(&self, coords: &[F2Dot14], ppem: Option<f32>) -> bool {
+        self.is_cff2 && ppem.is_some() && coords.iter().any(|coord| *coord != F2Dot14::ZERO)
+    }
+
     /// Evaluates the charstring for the requested glyph far enough to read
     /// its advance width, without drawing it.
     ///
@@ -505,6 +518,9 @@ impl<'a> CffFontRef<'a> {
         let mut nop_filter = charstring::NopFilterSink::new(&mut bounds);
         let transform = self.transform(subfont, ppem);
         let mut transformer = charstring::TransformSink::new(&mut nop_filter, transform);
+        if self.keeps_fractions(coords, ppem) {
+            transformer = transformer.with_fractions(self.upem);
+        }
         self.evaluate_charstring(subfont, gid, coords, &mut transformer)?;
         Ok(bounds.bounding_box().map(|b| BoundingBox {
             x_min: b.x_min.to_f32(),
@@ -529,6 +545,9 @@ impl<'a> CffFontRef<'a> {
         let mut nop_filter = NopFilterSink::new(sink);
         let transform = self.transform(subfont, ppem);
         let mut transformer = TransformSink::new(&mut nop_filter, transform);
+        if self.keeps_fractions(coords, ppem) {
+            transformer = transformer.with_fractions(self.upem);
+        }
         let width = self.evaluate_charstring(subfont, gid, coords, &mut transformer)?;
         Ok(width.map(|w| transform.transform_h_metric(w).to_f32().max(0.0)))
     }
@@ -1634,5 +1653,68 @@ mod extents_tests {
             }
         }
         assert!(moved > 0, "no box moved, so the location went unread");
+    }
+
+    #[test]
+    fn a_location_and_a_size_keep_the_fractions_of_a_cff2_glyph() {
+        // A blend leaves fractions of a font unit. FreeType keeps them for a
+        // CFF2 glyph that is drawn at a size and away from the default
+        // location, and cuts the points to whole font units otherwise. The
+        // boxes are FreeType's, at one pixel per font unit.
+        // <https://gitlab.freedesktop.org/freetype/freetype/-/commit/6f7aa4817bfc145dccb2514314d1d6d539ded019>
+        let font = FontRef::new(font_test_data::CANTARELL_VF_TRIMMED).unwrap();
+        let cff =
+            CffFontRef::new_cff2(font.cff2().unwrap().offset_data().as_bytes(), None).unwrap();
+        let boxes = |coords: &[F2Dot14], ppem: Option<f32>| {
+            [1, 3, 4, 5].map(|gid| {
+                let gid = GlyphId::new(gid);
+                let index = cff.subfont_index(gid).unwrap_or(0);
+                let subfont = cff.subfont(index, coords).unwrap();
+                let mut pen = BoundsPen::default();
+                cff.draw(&subfont, gid, coords, ppem, &mut pen).unwrap();
+                let measured = cff.extents(&subfont, gid, coords, ppem).unwrap();
+                assert_eq!(measured.map(corners), pen.0, "glyph {gid} at {ppem:?}");
+                pen.0.unwrap()
+            })
+        };
+        let ppem = Some(1000.0);
+        let location = [F2Dot14::from_f32(-0.2)];
+        assert!(cff.keeps_fractions(&location, ppem));
+        // In 26.6, where 4685 is 73 and 13/64
+        assert_eq!(
+            boxes(&location, ppem),
+            [
+                [4685, 0, 11059, 44864],
+                [-179, -14426, 10982, 44864],
+                [5619, 0, 30976, 47296],
+                [5619, -333, 16704, 47296],
+            ]
+            .map(|corners| corners.map(|corner| corner as f32 / 64.0))
+        );
+        assert!(!cff.keeps_fractions(&location, None));
+        assert_eq!(
+            boxes(&location, None),
+            [
+                [73.0, 0.0, 172.0, 701.0],
+                [-3.0, -226.0, 171.0, 701.0],
+                [87.0, 0.0, 483.0, 739.0],
+                [87.0, -6.0, 261.0, 739.0],
+            ]
+        );
+        for default in [&[][..], &[F2Dot14::ZERO]] {
+            assert!(!cff.keeps_fractions(default, ppem));
+            assert_eq!(
+                boxes(default, ppem),
+                [
+                    [67.0, 0.0, 181.0, 709.0],
+                    [-7.0, -227.0, 180.0, 709.0],
+                    [83.0, 0.0, 494.0, 739.0],
+                    [83.0, -6.0, 268.0, 739.0],
+                ]
+            );
+        }
+        // A CFF glyph has no blends
+        let cff = cff_of(font_test_data::NOTO_SERIF_DISPLAY_TRIMMED);
+        assert!(!cff.keeps_fractions(&location, ppem));
     }
 }

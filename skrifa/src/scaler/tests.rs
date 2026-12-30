@@ -233,6 +233,49 @@ fn unhinted_matches_the_outline_collection() {
 }
 
 #[test]
+fn unhinted_at_a_location_matches_the_outline_collection() {
+    // Away from the default location a CFF2 glyph at a size keeps the
+    // fractions of its blends, so this compares more than whole font units.
+    for data in [
+        font_test_data::VAZIRMATN_VAR,
+        font_test_data::CANTARELL_VF_TRIMMED,
+    ] {
+        let font = FontRef::new(data).unwrap();
+        let outlines = font.outline_glyphs();
+        let location = font.axes().location([("wght", 250.0)]);
+        assert!(!LocationRef::from(&location).is_default());
+        for ppem in [None, Some(16.0), Some(100.5)] {
+            let size = ppem.map_or_else(Size::unscaled, Size::new);
+            let model = self::font(data)
+                .instance_builder()
+                .variations([("wght", 250.0)])
+                .build();
+            let scaler = ScalerFont::unhinted(model, ppem);
+            let mut compared = 0;
+            for gid in 0..font.maxp().unwrap().num_glyphs() {
+                let gid = GlyphId::new(gid as u32);
+                let Some(glyph) = outlines.get(gid) else {
+                    continue;
+                };
+                let mut expected = SvgPen::new();
+                glyph
+                    .draw(DrawSettings::unhinted(size, &location), &mut expected)
+                    .unwrap();
+                let (actual, _) = svg_scaler(&scaler, gid).unwrap();
+                assert_eq!(
+                    actual,
+                    expected.to_string(),
+                    "glyph {gid} at {size:?} in font of {} bytes",
+                    data.len()
+                );
+                compared += 1;
+            }
+            assert!(compared > 0);
+        }
+    }
+}
+
+#[test]
 fn a_location_is_the_fonts() {
     let data = font_test_data::VAZIRMATN_VAR;
     let font = FontRef::new(data).unwrap();

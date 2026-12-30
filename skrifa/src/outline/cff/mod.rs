@@ -258,6 +258,13 @@ impl<'a> Outlines<'a> {
         };
         // Only apply hinting if we have a scale
         let apply_hinting = hint && subfont.scale_requested;
+        // Like FreeType, keep the fractions of the coordinates of an
+        // unhinted CFF2 glyph at a size and at a location other than the
+        // default. Other unhinted glyphs are truncated to whole font units.
+        // See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/6f7aa4817bfc145dccb2514314d1d6d539ded019/src/psaux/psft.c#L304>
+        let keep_fractions = subfont.is_cff2
+            && subfont.scale_requested
+            && coords.iter().any(|coord| *coord != F2Dot14::ZERO);
         let mut pen_sink = PenSink::new(pen);
         let mut simplifying_adapter = NopFilterSink::new(&mut pen_sink);
         let mut transform = Transform {
@@ -278,6 +285,9 @@ impl<'a> Outlines<'a> {
                     matrix,
                     subfont.scale,
                 );
+                if keep_fractions {
+                    transform_sink = transform_sink.with_fractions(self.units_per_em.into());
+                }
                 cs_eval.evaluate(&mut transform_sink)
             }
         } else if apply_hinting {
@@ -290,6 +300,9 @@ impl<'a> Outlines<'a> {
                 FontMatrix::IDENTITY,
                 subfont.scale,
             );
+            if keep_fractions {
+                scaling_adapter = scaling_adapter.with_fractions(self.units_per_em.into());
+            }
             cs_eval.evaluate(&mut scaling_adapter)
         }?;
         Ok(maybe_width
@@ -729,6 +742,134 @@ mod tests {
         );
     }
 
+    /// FreeType keeps the fractions that blends leave in the coordinates of
+    /// a CFF2 glyph when it is drawn unhinted, at a size and away from the
+    /// default location.
+    ///
+    /// The outlines are FreeType's, in the format of the extracted outlines
+    /// of the test fonts.
+    /// See <https://gitlab.freedesktop.org/freetype/freetype/-/commit/6f7aa4817bfc145dccb2514314d1d6d539ded019>
+    #[test]
+    fn cff2_fractions_are_kept_at_a_size_and_a_location() {
+        use super::super::testing;
+        const EXPECTED: &str = "\
+            glyph 1 16 none
+            coords -0.2000122
+            m  1.40625,0.0
+            l  2.5,0.0
+            l  2.5,7.703125
+            l  1.40625,7.703125
+            l  1.40625,0.0
+            m  1.96875,9.625
+            c  2.46875,9.625 2.765625,9.921875 2.765625,10.421875
+            c  2.765625,10.921875 2.46875,11.21875 1.96875,11.21875
+            c  1.46875,11.21875 1.171875,10.921875 1.171875,10.421875
+            c  1.171875,9.921875 1.46875,9.625 1.96875,9.625
+            -
+            glyph 5 50 none
+            coords 0.2999878
+            m  10.078125,-0.328125
+            c  11.546875,-0.328125 13.21875,-0.015625 14.375,0.515625
+            l  13.234375,4.1875
+            c  12.671875,3.96875 12.109375,3.84375 11.609375,3.84375
+            c  10.03125,3.84375 9.1875,4.890625 9.1875,6.65625
+            l  9.1875,36.953125
+            l  3.828125,36.953125
+            l  3.828125,5.984375
+            c  3.828125,2.078125 6.21875,-0.328125 10.078125,-0.328125
+            -
+            glyph 3 16 none
+            coords 1.0
+            m  0.46875,-3.71875
+            c  2.453125,-3.0625 3.765625,-1.40625 3.765625,0.421875
+            l  3.765625,7.84375
+            l  0.984375,7.84375
+            l  0.984375,0.421875
+            c  0.984375,-0.625 0.5,-1.59375 -0.328125,-2.203125
+            l  0.46875,-3.71875
+            m  2.390625,8.90625
+            c  3.328125,8.90625 3.96875,9.546875 3.96875,10.5
+            c  3.96875,11.453125 3.328125,12.09375 2.390625,12.09375
+            c  1.4375,12.09375 0.796875,11.453125 0.796875,10.5
+            c  0.796875,9.546875 1.4375,8.90625 2.390625,8.90625
+            -";
+        let font = FontRef::new(font_test_data::CANTARELL_VF_TRIMMED).unwrap();
+        let glyphs = font.outline_glyphs();
+        for expected in testing::parse_glyph_outlines(EXPECTED) {
+            let mut path = testing::Path::default();
+            let settings = (Size::new(expected.size), LocationRef::new(&expected.coords));
+            glyphs
+                .get(expected.glyph_id)
+                .unwrap()
+                .draw(settings, &mut path)
+                .unwrap();
+            assert_eq!(
+                path.elements, expected.path,
+                "glyph {} at {} ppem and {:?}",
+                expected.glyph_id, expected.size, expected.coords
+            );
+        }
+        // At one pixel per font unit, the first points of a glyph show the
+        // fractions
+        let glyph = glyphs.get(GlyphId::new(1)).unwrap();
+        let coords = [F2Dot14::from_f32(-0.2)];
+        let location = LocationRef::new(&coords);
+        let draw = |size: Size, location: LocationRef| {
+            let mut svg = SvgPen::with_precision(6);
+            glyph.draw((size, location), &mut svg).unwrap();
+            svg.to_string()
+        };
+        assert!(draw(Size::new(1000.0), location)
+            .starts_with("M87.796875,0.000000 L156.000000,0.000000 L156.000000,481.593750"));
+        // Without a size the points are whole font units
+        assert!(draw(Size::unscaled(), location)
+            .starts_with("M87.000000,0.000000 L156.000000,0.000000 L156.000000,481.000000"));
+        // as they are at the default location
+        assert!(draw(Size::new(1000.0), LocationRef::default())
+            .starts_with("M83.000000,0.000000 L163.000000,0.000000 L163.000000,482.000000"));
+        // where they are also scaled as before. At 8 ppem FreeType has the
+        // 83 font units of the first point at 42/64 of a pixel. Rounded to
+        // 26.6 before they are scaled, they would be at 43/64.
+        for coords in [&[][..], &[F2Dot14::ZERO]] {
+            assert!(draw(Size::new(8.0), LocationRef::new(coords))
+                .starts_with("M0.656250,0.000000 L1.296875,0.000000 L1.296875,3.859375"));
+        }
+    }
+
+    /// A font matrix is applied to the points with their fractions.
+    #[test]
+    fn cff2_fractions_are_kept_under_a_font_matrix() {
+        let font = FontRef::new(font_test_data::CANTARELL_VF_TRIMMED).unwrap();
+        let outlines = super::Outlines::new(&font).unwrap();
+        let gid = GlyphId::new(1);
+        let coords = [F2Dot14::from_f32(-0.2)];
+        let draw = |matrix: Option<FontMatrix>| {
+            let mut subfont = outlines
+                .subfont(outlines.subfont_index(gid), Some(1000.0), &coords)
+                .unwrap();
+            subfont.font_matrix = matrix;
+            let mut svg = SvgPen::with_precision(6);
+            outlines
+                .draw(&subfont, gid, &coords, false, &mut svg)
+                .unwrap();
+            svg.to_string()
+        };
+        assert!(draw(None)
+            .starts_with("M87.796875,0.000000 L156.000000,0.000000 L156.000000,481.593750"));
+        // This one moves the glyph by 12 and -7 font units, which are as
+        // many pixels at this size
+        let moved = FontMatrix::from_elements([
+            Fixed::ONE,
+            Fixed::ZERO,
+            Fixed::ZERO,
+            Fixed::ONE,
+            Fixed::from_bits(12),
+            Fixed::from_bits(-7),
+        ]);
+        assert!(draw(Some(moved))
+            .starts_with("M99.796875,-7.000000 L168.000000,-7.000000 L168.000000,474.593750"));
+    }
+
     #[test]
     fn unhinted_ends_with_close() {
         let font = FontRef::new(font_test_data::CANTARELL_VF_TRIMMED).unwrap();
@@ -846,6 +987,23 @@ mod tests {
                     &expected_outline.coords,
                 )
                 .unwrap();
+            // The expected outlines are extracted with a FreeType that
+            // truncates the blended coordinates of a CFF2 glyph to whole
+            // font units. At a size and at a location other than the
+            // default, FreeType has been updated to keep their fractions
+            // (https://gitlab.freedesktop.org/freetype/freetype/-/commit/6f7aa4817bfc145dccb2514314d1d6d539ded019)
+            // and so do we, so there is nothing to compare these outlines
+            // with here. `cff2_fractions_are_kept_at_a_size_and_a_location`
+            // has some from that FreeType.
+            if subfont.is_cff2
+                && size.is_some()
+                && expected_outline
+                    .coords
+                    .iter()
+                    .any(|coord| *coord != F2Dot14::ZERO)
+            {
+                continue;
+            }
             outlines
                 .draw(
                     &subfont,

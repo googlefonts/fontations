@@ -886,9 +886,28 @@ mod tests {
     fn compare_glyphs(font_data: &[u8], expected_outlines: &str) {
         let font = FontRef::new(font_data).unwrap();
         let expected_outlines = testing::parse_glyph_outlines(expected_outlines);
+        let is_cff2 = font.outline_glyphs().format() == Some(OutlineGlyphFormat::Cff2);
         let mut path = testing::Path::default();
         for expected_outline in &expected_outlines {
             if expected_outline.size == 0.0 && !expected_outline.coords.is_empty() {
+                continue;
+            }
+            // The expected outlines are extracted with a FreeType that
+            // truncates the blended coordinates of a CFF2 glyph to whole
+            // font units. At a size and at a location other than the
+            // default, FreeType has been updated to keep their fractions
+            // (https://gitlab.freedesktop.org/freetype/freetype/-/commit/6f7aa4817bfc145dccb2514314d1d6d539ded019)
+            // and so do we, so there is nothing to compare these outlines
+            // with here. See
+            // `cff::tests::cff2_fractions_are_kept_at_a_size_and_a_location`
+            // for some from that FreeType.
+            if is_cff2
+                && expected_outline.size != 0.0
+                && expected_outline
+                    .coords
+                    .iter()
+                    .any(|coord| coord.to_bits() != 0)
+            {
                 continue;
             }
             let size = if expected_outline.size != 0.0 {
