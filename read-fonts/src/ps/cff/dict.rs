@@ -1,7 +1,7 @@
 //! Parsing for PostScript DICTs.
 
 use super::{
-    blend::BlendState,
+    blend::{BlendState, Blender},
     stack::{Number, Stack},
 };
 use crate::model::Error;
@@ -326,10 +326,11 @@ pub(crate) fn unhinted_private_entries<'a>(
 
 fn entries_impl<'a>(
     dict_data: &'a [u8],
-    mut blend_state: Option<BlendState<'a>>,
+    blend_state: Option<BlendState<'a>>,
     unhinted_private: bool,
 ) -> impl Iterator<Item = Result<Entry, Error>> + 'a {
     let mut stack = Stack::new();
+    let mut blender = Blender::new(blend_state);
     let mut last_bcd_components = None;
     let mut cursor = crate::FontData::new(dict_data).cursor();
     let mut cursor_pos = 0;
@@ -392,21 +393,20 @@ fn entries_impl<'a>(
             }
         };
         if op == Operator::Blend || op == Operator::VariationStoreIndex {
-            let state = match blend_state.as_mut() {
-                Some(state) => state,
-                None => return Some(Err(Error::MissingResource)),
-            };
+            if !blender.has_state() {
+                return Some(Err(Error::MissingResource));
+            }
             if op == Operator::VariationStoreIndex {
                 match stack
                     .get_i32(0)
-                    .and_then(|ix| state.set_store_index(ix as u16))
+                    .and_then(|ix| blender.set_store_index(ix as u16))
                 {
                     Ok(_) => {}
                     Err(e) => return Some(Err(e)),
                 }
             }
             if op == Operator::Blend {
-                match stack.apply_blend(state) {
+                match blender.blend(&mut stack) {
                     Ok(_) => continue,
                     Err(e) => return Some(Err(e)),
                 }
