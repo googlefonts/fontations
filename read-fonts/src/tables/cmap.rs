@@ -2,6 +2,8 @@
 
 include!("../../generated/generated_cmap.rs");
 
+use crate::bsearch::{bsearch_by, midpoint};
+
 #[cfg(feature = "std")]
 use crate::{
     collections::IntSet,
@@ -355,7 +357,8 @@ impl<'a> Cmap4<'a> {
         // overlapping segments can.
         let (mut first, mut last) = (u16::MIN, u16::MAX);
         while lo < hi {
-            let i = (lo + hi) / 2;
+            // Finds the same one as HarfBuzz if several match.
+            let i = midpoint(lo, hi);
             let start_code = start_codes.get(i)?.get();
             let end_code = end_codes.get(i)?.get();
             if codepoint < start_code {
@@ -627,7 +630,8 @@ fn cmap1213_find_group<T: AnyMapGroup>(
     // groups never narrow this inside the group found; overlapping ones can.
     let (mut first, mut last) = (u32::MIN, u32::MAX);
     while lo < hi {
-        let i = (lo + hi) / 2;
+        // Finds the same one as HarfBuzz if several match.
+        let i = midpoint(lo, hi);
         let group = groups.get(i)?;
         let (start, end) = (group.start_char_code(), group.end_char_code());
         if codepoint < start {
@@ -1030,30 +1034,29 @@ impl<'a> UvsSubtable<'a> {
         let selector = selector.into();
         // Variation selector records are sorted in order of var_selector. Binary search to find
         // the appropriate record.
-        let selector_record = self
-            .selectors
-            .binary_search_by(|rec| rec.var_selector().to_u32().cmp(&selector))
-            .ok()
-            .and_then(|idx| self.selectors.get(idx))?;
+        let selector_record = bsearch_by(self.selectors.len(), |i| {
+            self.selectors[i].var_selector().to_u32().cmp(&selector)
+        })
+        .and_then(|idx| self.selectors.get(idx))?;
         // If a default UVS table is present in this selector record, binary search on the ranges
         // (start_unicode_value, start_unicode_value + additional_count) to find the requested codepoint.
         // If found, ignore the selector and return a value indicating that the default cmap mapping
         // should be used.
         if let Some(Ok(default_uvs)) = selector_record.default_uvs(self.data) {
             use core::cmp::Ordering;
-            let found_default_uvs = default_uvs
-                .ranges()
-                .binary_search_by(|range| {
-                    let start = range.start_unicode_value().into();
-                    if codepoint < start {
-                        Ordering::Greater
-                    } else if codepoint > (start + range.additional_count() as u32) {
-                        Ordering::Less
-                    } else {
-                        Ordering::Equal
-                    }
-                })
-                .is_ok();
+            let ranges = default_uvs.ranges();
+            let found_default_uvs = bsearch_by(ranges.len(), |i| {
+                let range = &ranges[i];
+                let start = range.start_unicode_value().into();
+                if codepoint < start {
+                    Ordering::Greater
+                } else if codepoint > (start + range.additional_count() as u32) {
+                    Ordering::Less
+                } else {
+                    Ordering::Equal
+                }
+            })
+            .is_some();
             if found_default_uvs {
                 return Some(MapVariant::UseDefault);
             }
@@ -1263,7 +1266,7 @@ impl<'a> NonDefaultUvsIter<'a> {
     fn find(&self, codepoint: u32) -> Option<GlyphId> {
         let (mut lo, mut hi) = (self.range.start, self.range.end);
         while lo < hi {
-            let mid = lo + (hi - lo) / 2;
+            let mid = midpoint(lo, hi);
             let (mid_codepoint, glyph) = self.get(mid)?;
             match mid_codepoint.cmp(&codepoint) {
                 core::cmp::Ordering::Less => lo = mid + 1,
@@ -1349,9 +1352,11 @@ mod tests {
             data.extend_from_slice(&glyph.to_be_bytes());
         }
         let cmap = Cmap12::read(FontData::new(&data)).unwrap();
-        // The search reaches the first group for 65 and the second for 70.
+        // The search reaches the first group for 65 to 75 and the second
+        // from 76, as in HarfBuzz.
         assert_eq!(cmap.map_codepoint(65u32), Some(GlyphId::new(1)));
-        assert_eq!(cmap.map_codepoint(70u32), Some(GlyphId::new(100)));
+        assert_eq!(cmap.map_codepoint(70u32), Some(GlyphId::new(6)));
+        assert_eq!(cmap.map_codepoint(76u32), Some(GlyphId::new(106)));
         for order in OVERLAPPING_ORDERS {
             let mut cached = None;
             for &codepoint in order {
@@ -1361,6 +1366,38 @@ mod tests {
                     "{codepoint} in {order:?}"
                 );
             }
+        }
+    }
+
+    /// HarfBuzz finds the middle segment or group, rounding down, of those
+    /// that all contain a codepoint.
+    #[test]
+    fn repeated_codepoint_matches_harfbuzz() {
+        for n in 1u16..=8 {
+            let expected = Some(GlyphId::new(1 + (n as u32 - 1) / 2));
+
+            // One segment per glyph from 1 that maps `A`.
+            let codes = vec![65u16; n as usize];
+            let data = BeBuffer::new()
+                .extend([4u16, 16 + 8 * n, 0, 2 * n, 0, 0, 0])
+                .extend(codes.iter().copied())
+                .push(0u16)
+                .extend(codes.iter().copied())
+                .extend((0..n as i16).map(|i| i + 1 - 65))
+                .extend(vec![0u16; n as usize])
+                .to_vec();
+            let cmap4 = Cmap4::read(FontData::new(&data)).unwrap();
+            assert_eq!(cmap4.map_codepoint('A'), expected, "{n} segments");
+
+            // One group per glyph from 1 that maps `A`.
+            let n = n as u32;
+            let data = BeBuffer::new()
+                .extend([12u16, 0])
+                .extend([16 + 12 * n, 0, n])
+                .extend((0..n).flat_map(|i| [65, 65, i + 1]))
+                .to_vec();
+            let cmap12 = Cmap12::read(FontData::new(&data)).unwrap();
+            assert_eq!(cmap12.map_codepoint('A'), expected, "{n} groups");
         }
     }
 

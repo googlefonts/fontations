@@ -1,6 +1,7 @@
 //! Additional support for working with OpenType scripts and language systems.
 
 use super::{FeatureList, LangSys, ReadError, Script, ScriptList, Tag, TaggedElement};
+use crate::bsearch::bsearch_by;
 use std::ops::Deref;
 
 /// A script chosen from a set of candidate tags.
@@ -19,10 +20,8 @@ pub struct SelectedScript {
 impl<'a> ScriptList<'a> {
     /// Returns the index of the script with the given tag.
     pub fn index_for_tag(&self, tag: Tag) -> Option<u16> {
-        self.script_records()
-            .binary_search_by_key(&tag, |rec| rec.script_tag())
-            .map(|index| index as u16)
-            .ok()
+        let records = self.script_records();
+        bsearch_by(records.len(), |i| records[i].script_tag().cmp(&tag)).map(|index| index as u16)
     }
 
     /// Returns the tag and script at the given index.
@@ -84,10 +83,8 @@ impl<'a> Script<'a> {
     /// If the script contains a language system with the given tag, returns
     /// the index.
     pub fn lang_sys_index_for_tag(&self, tag: Tag) -> Option<u16> {
-        self.lang_sys_records()
-            .binary_search_by_key(&tag, |rec| rec.lang_sys_tag())
-            .map(|index| index as u16)
-            .ok()
+        let records = self.lang_sys_records();
+        bsearch_by(records.len(), |i| records[i].lang_sys_tag().cmp(&tag)).map(|index| index as u16)
     }
 
     /// Returns the language system with the given index.

@@ -1,6 +1,7 @@
 //! The [Extended Kerning (kerx)](https://developer.apple.com/fonts/TrueType-Reference-Manual/RM06/Chap6kerx.html) table.
 
 use super::aat::{safe_read_array_to_end, ExtendedStateTable, LookupU16, LookupU32};
+use crate::bsearch::bsearch_by;
 
 include!("../../generated/generated_kerx.rs");
 
@@ -114,11 +115,10 @@ pub(crate) fn pair_kerning(pairs: &[Subtable0Pair], left: GlyphId, right: GlyphI
     fn make_key(left: GlyphId16, right: GlyphId16) -> u32 {
         (left.to_u32() << 16) | right.to_u32()
     }
-    let idx = pairs
-        .binary_search_by_key(&make_key(left, right), |pair| {
-            make_key(pair.left(), pair.right())
-        })
-        .ok()?;
+    let key = make_key(left, right);
+    let idx = bsearch_by(pairs.len(), |i| {
+        make_key(pairs[i].left(), pairs[i].right()).cmp(&key)
+    })?;
     pairs.get(idx).map(|pair| pair.value() as i32)
 }
 
@@ -403,6 +403,23 @@ mod tests {
             assert_eq!(
                 subtable0.kerning(pair.0.into(), pair.1.into()),
                 Some(pair.2)
+            );
+        }
+    }
+
+    /// HarfBuzz finds the middle record, rounding down, of a repeated pair.
+    #[test]
+    fn subtable0_repeated_pair_matches_harfbuzz() {
+        for n in 1u16..=8 {
+            let mut buf = BeBuffer::new().extend([n as u32, 0, 0, 0]);
+            for i in 0..n {
+                buf = buf.push(1u16).push(2u16).push(i as i16);
+            }
+            let data = buf.to_vec();
+            let subtable0 = Subtable0::read(FontData::new(&data)).unwrap();
+            assert_eq!(
+                subtable0.kerning(GlyphId::new(1), GlyphId::new(2)),
+                Some((n as i32 - 1) / 2)
             );
         }
     }

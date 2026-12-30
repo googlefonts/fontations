@@ -1,5 +1,7 @@
 //! The [VORG (Vertical Origin)](https://docs.microsoft.com/en-us/typography/opentype/spec/vorg) table.
 
+use crate::bsearch::bsearch_by;
+
 include!("../../generated/generated_vorg.rs");
 
 impl Vorg<'_> {
@@ -7,8 +9,10 @@ impl Vorg<'_> {
     pub fn vertical_origin_y(&self, glyph_id: GlyphId) -> i16 {
         let gid = glyph_id.to_u32();
         let metrics = self.vert_origin_y_metrics();
-        match metrics.binary_search_by(|rec| rec.glyph_index().to_u32().cmp(&gid)) {
-            Ok(ix) => metrics
+        match bsearch_by(metrics.len(), |i| {
+            metrics[i].glyph_index().to_u32().cmp(&gid)
+        }) {
+            Some(ix) => metrics
                 .get(ix)
                 .map(|metric| metric.vert_origin_y())
                 .unwrap_or_default(),
