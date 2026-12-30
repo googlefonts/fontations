@@ -2,8 +2,8 @@
 
 use super::{
     super::{
-        unscaled::UnscaledOutlineSink, DrawError, OutlineGlyph as FontRefGlyph,
-        OutlineGlyphCollection,
+        unscaled::UnscaledOutlineSink, varc::composites_end, DrawError,
+        OutlineGlyph as FontRefGlyph, OutlineGlyphCollection,
     },
     metrics::BlueOutlineBuf,
     outline::Outline,
@@ -161,7 +161,8 @@ impl AutohintContext for FontRefContext<'_> {
 
     fn glyph_count(&self) -> u32 {
         // The style table is sized by the glyph count, which a font can
-        // overstate; it never needs more entries than there are outlines.
+        // overstate; it never needs more entries than there are outlines
+        // and VARC composites, which reach to the end of the coverage table.
         self.font
             .selected_maxp()
             .map(|maxp| maxp.num_glyphs())
@@ -321,7 +322,8 @@ impl AutohintContext for FontContext<'_> {
 
     fn glyph_count(&self) -> u32 {
         // The style table is sized by the glyph count, which a font can
-        // overstate; it never needs more entries than there are outlines.
+        // overstate; it never needs more entries than there are outlines
+        // and VARC composites, which reach to the end of the coverage table.
         let stored = match self.outlines.underlying_source() {
             Some(OutlineSource::Glyf) => self
                 .font
@@ -333,7 +335,18 @@ impl AutohintContext for FontContext<'_> {
             }
             _ => u32::MAX,
         };
-        self.outlines.len().min(stored)
+        // A composite needs no outline in the base source.
+        let composites = if self.outlines.source() == Some(OutlineSource::Varc) {
+            self.font
+                .tables()
+                .varc()
+                .ok()
+                .and_then(|varc| varc.coverage().ok())
+                .map_or(0, |coverage| composites_end(&coverage))
+        } else {
+            0
+        };
+        self.outlines.len().min(stored.max(composites))
     }
 
     fn units_per_em(&self) -> i32 {
@@ -431,6 +444,20 @@ mod tests {
         let base = FontRef::new(font_test_data::MATERIAL_SYMBOLS_SUBSET).unwrap();
         let stored = base.outline_glyphs().stored_glyph_count();
         assert!(context.glyph_count() <= stored);
+    }
+
+    // A composite needs no outline in the base table, so the glyphs that
+    // can have a style reach past the outlines stored there.
+    #[test]
+    fn the_glyph_count_includes_composites_past_the_stored_outlines() {
+        let data = crate::outline::testing::font_with_composite_past_charstrings();
+        let font = FontRef::new(&data).unwrap();
+        let outlines = font.outline_glyphs();
+        let context = FontRefContext::with_outlines(&font, &outlines, &[]);
+        assert_eq!(context.glyph_count(), 7);
+        let font = Font::new(data, 0).unwrap();
+        let context = FontContext::new(&font, font.outline_glyphs());
+        assert_eq!(context.glyph_count(), 7);
     }
 
     /// Returns the Type 1 test font with its dictionary edited by `edit`.
