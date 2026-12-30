@@ -808,7 +808,9 @@ pub(super) fn assemble<F: CffFlavor>(
             )
         })
         .collect::<Result<Vec<_>>>()?;
-    let name_index = encoding::IndexLayout::new(&source.names, false)?;
+    if !F::CFF2 && source.names.is_empty() {
+        return Err(Error);
+    }
     let string_index = encoding::IndexLayout::new(&strings, false)?;
     let global_index = encoding::IndexLayout::new(&programs.globals, F::CFF2)?;
     let char_index = encoding::IndexLayout::new(&programs.chars, F::CFF2)?;
@@ -957,7 +959,7 @@ pub(super) fn assemble<F: CffFlavor>(
     let base = if F::CFF2 {
         5 + dummy.len() + global_index.size
     } else {
-        4 + name_index.size
+        4 + source.names.len()
             + encoding::index(&[dummy], false)?.len()
             + string_index.size
             + global_index.size
@@ -970,7 +972,8 @@ pub(super) fn assemble<F: CffFlavor>(
         out.extend(top);
     } else {
         out.extend([1, 0, 4, 4]);
-        name_index.write(&mut out, &source.names);
+        // Copy the Name INDEX verbatim, matching HarfBuzz's `c->embed(*nameIndex)`.
+        out.extend(source.names);
         out.extend(encoding::index(&[top], false)?);
         string_index.write(&mut out, &strings);
     }
