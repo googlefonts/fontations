@@ -7,7 +7,12 @@ pub(crate) use hint::{HintParams, HintState, HintingSink};
 use read_fonts::{
     model::Error,
     ps::{
-        cff::{blend::BlendState, dict, fd_select::FdSelect, index::Index},
+        cff::{
+            blend::{BlendState, RegionAxes},
+            dict,
+            fd_select::FdSelect,
+            index::Index,
+        },
         charstring::{self, CommandSink, NopFilterSink, TransformSink},
         FontMatrix, ScaledFontMatrix, Transform,
     },
@@ -407,11 +412,14 @@ impl Subfont {
     /// coordinates.
     pub fn blend_state<'a>(
         &self,
-        scaler: &Outlines<'a>,
+        scaler: &'a Outlines<'_>,
         coords: &'a [F2Dot14],
     ) -> Result<Option<BlendState<'a>>, Error> {
         if let Some(var_store) = scaler.top_dict.var_store.clone() {
-            Ok(Some(BlendState::new(var_store, coords, self.store_index)?))
+            let state = BlendState::new(var_store, coords, self.store_index)?;
+            Ok(Some(
+                state.with_region_axes(scaler.top_dict.region_axes.as_ref()),
+            ))
         } else {
             Ok(None)
         }
@@ -504,6 +512,7 @@ struct TopDict<'a> {
     private_dict_range: Range<u32>,
     font_matrix: Option<ScaledFontMatrix>,
     var_store: Option<ItemVariationStore<'a>>,
+    region_axes: Option<RegionAxes>,
 }
 
 impl<'a> TopDict<'a> {
@@ -543,6 +552,7 @@ impl<'a> TopDict<'a> {
                 _ => {}
             }
         }
+        items.region_axes = items.var_store.as_ref().and_then(RegionAxes::new);
         Ok(items)
     }
 }

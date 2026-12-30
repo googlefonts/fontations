@@ -5,8 +5,12 @@ use crate::{
     model::glyph::outline::PathSink,
     ps::{
         cff::{
-            blend::BlendState, charset::Charset, dict, encoding::Encoding as RawEncoding,
-            fd_select::FdSelect, index::Index,
+            blend::{BlendState, RegionAxes},
+            charset::Charset,
+            dict,
+            encoding::Encoding as RawEncoding,
+            fd_select::FdSelect,
+            index::Index,
         },
         charstring::{self, CommandSink, NopFilterSink, TransformSink},
         encoding::PredefinedEncoding,
@@ -535,11 +539,10 @@ impl<'a> CffFontRef<'a> {
 
     /// Returns a blend state for the given variation store index and
     /// normalized coordinates.
-    fn blend_state(&self, vs_index: u16, coords: &'a [F2Dot14]) -> Option<BlendState<'a>> {
-        self.top_dict
-            .var_store
-            .as_ref()
-            .and_then(|store| BlendState::new(store.clone(), coords, vs_index).ok())
+    fn blend_state<'b>(&'b self, vs_index: u16, coords: &'b [F2Dot14]) -> Option<BlendState<'b>> {
+        let store = self.top_dict.var_store.as_ref()?;
+        let state = BlendState::new(store.clone(), coords, vs_index).ok()?;
+        Some(state.with_region_axes(self.top_dict.region_axes.as_ref()))
     }
 }
 
@@ -737,6 +740,7 @@ struct TopDict<'a> {
     encoding_offset: MaybeOffset,
     matrix: Option<ScaledFontMatrix>,
     var_store: Option<ItemVariationStore<'a>>,
+    region_axes: Option<RegionAxes>,
     kind: CffFontKind<'a>,
 }
 
@@ -834,6 +838,7 @@ impl<'a> TopDict<'a> {
             charstrings,
             matrix,
             kind,
+            region_axes: var_store.as_ref().and_then(RegionAxes::new),
             var_store,
         })
     }
