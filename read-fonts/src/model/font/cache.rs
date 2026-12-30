@@ -21,7 +21,7 @@ use crate::tables::{
     ebdt::Ebdt,
     eblc::Eblc,
     glyf::Glyf,
-    gvar::SelectedGvar,
+    gvar::IndexedGvar,
     hmtx::GlyphMetricRecords,
     hvar::Hvar,
     loca::Loca,
@@ -101,11 +101,11 @@ impl<'a> VvarTable<'a> {
 /// Outlines read it at a location away from the default. Metrics read it
 /// where `HVAR` or `VVAR` is absent, from the phantom points of each glyph.
 #[derive(Clone, Default, Yokeable)]
-pub(crate) struct GvarTable<'a>(pub(crate) Option<SelectedGvar<'a>>);
+pub(crate) struct GvarTable<'a>(pub(crate) Option<IndexedGvar<'a>>);
 
 impl<'a> GvarTable<'a> {
     pub(crate) fn read(tables: &impl TableProvider<'a>) -> Self {
-        Self(tables.selected_gvar().ok())
+        Self(IndexedGvar::from_font(tables).ok())
     }
 }
 

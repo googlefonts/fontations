@@ -30,6 +30,7 @@ impl<'a> Cvar<'a> {
         Some(CvtVariationData {
             tuple_count: count,
             axis_count,
+            shared_peaks: &[],
             shared_tuples: None,
             shared_point_numbers,
             header_data,

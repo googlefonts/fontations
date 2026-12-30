@@ -11,13 +11,67 @@ use super::{
     glyf::{CompositeGlyphFlags, Glyf, Glyph, PointCoord},
     loca::{Loca, LocaGlyph},
     variations::{
-        scalar_for, PackedPointNumbers, Tuple, TupleDelta, TupleVariationCount, TupleVariationData,
-        TupleVariationHeader, NOT_COMPUTED,
+        scalar_for, PackedPointNumbers, SharedPeak, Tuple, TupleDelta, TupleIndex,
+        TupleVariationCount, TupleVariationData, TupleVariationHeader, NOT_COMPUTED,
     },
 };
 
 /// Variation data specialized for the glyph variations table.
 pub type GlyphVariationData<'a> = TupleVariationData<'a, GlyphDelta>;
+
+/// A glyph variation table with an optional index of shared tuple peaks.
+///
+/// A `VARC` component supplies its own coordinates, so it cannot reuse the
+/// scalars computed for the font's location. Most shared peaks vary along
+/// one or two axes. Indexing them once lets each component read just those
+/// coordinates and multiply by the same reciprocals at every location.
+#[derive(Clone)]
+pub struct IndexedGvar<'a> {
+    table: SelectedGvar<'a>,
+    peaks: Option<alloc::sync::Arc<[SharedPeak]>>,
+}
+
+impl<'a> IndexedGvar<'a> {
+    /// Selects `GVAR` or `gvar` and builds an index for fonts with `VARC`
+    /// and more than two axes. Clones share the index.
+    pub fn from_font(font: &impl crate::TableProvider<'a>) -> Result<Self, ReadError> {
+        let table = font.selected_gvar()?;
+        let peaks =
+            if table.axis_count() > 2 && table.shared_tuple_count() != 0 && font.varc().is_ok() {
+                table.shared_tuples().ok().map(|shared| {
+                    shared
+                        .tuples()
+                        .iter()
+                        .take(TupleIndex::TUPLE_INDEX_MASK as usize + 1)
+                        .map(|tuple| tuple.map(SharedPeak::new).unwrap_or_default())
+                        .collect()
+                })
+            } else {
+                None
+            };
+        Ok(Self { table, peaks })
+    }
+
+    /// Returns the glyph's variation data with the shared peak index attached.
+    pub fn glyph_variation_data(
+        &self,
+        gid: GlyphId,
+    ) -> Result<Option<GlyphVariationData<'_>>, ReadError> {
+        let mut data = self.table.glyph_variation_data(gid)?;
+        if let Some(data) = &mut data {
+            data.shared_peaks = self.peaks.as_deref().unwrap_or_default();
+        }
+        Ok(data)
+    }
+}
+
+impl<'a> core::ops::Deref for IndexedGvar<'a> {
+    type Target = SelectedGvar<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.table
+    }
+}
 
 /// Glyph variations from GVAR or the original gvar table.
 #[derive(Clone)]
@@ -372,6 +426,7 @@ impl<'a> GlyphVariationData<'a> {
         Ok(GlyphVariationData {
             tuple_count: count,
             axis_count,
+            shared_peaks: &[],
             shared_tuples: Some(shared_tuples.tuples()),
             shared_point_numbers,
             header_data,
@@ -479,6 +534,34 @@ mod tests {
 
     use super::*;
     use crate::{FontRef, TableProvider};
+
+    #[test]
+    fn varc_components_use_indexed_peaks() {
+        let font = FontRef::new(font_test_data::varc::CJK_6868).unwrap();
+        let gvar = IndexedGvar::from_font(&font).unwrap();
+        let coords = vec![F2Dot14::from_f32(0.375); gvar.axis_count() as usize];
+        let mut active = 0;
+        for gid in 0..gvar.glyph_count() {
+            let Some(data) = gvar.glyph_variation_data(GlyphId::new(gid)).unwrap() else {
+                continue;
+            };
+            assert_eq!(data.shared_peaks.len(), gvar.shared_tuple_count() as usize);
+            let scalars = |data: &GlyphVariationData| {
+                data.active_tuples_at(&coords)
+                    .map(|(_, scalar)| scalar)
+                    .collect::<Vec<_>>()
+            };
+            let indexed = scalars(&data);
+            active += indexed.len();
+            let plain = gvar
+                .table
+                .glyph_variation_data(GlyphId::new(gid))
+                .unwrap()
+                .unwrap();
+            assert_eq!(indexed, scalars(&plain));
+        }
+        assert!(active > 0);
+    }
 
     #[test]
     fn extended_gvar_glyph_counts_and_data_offsets() {

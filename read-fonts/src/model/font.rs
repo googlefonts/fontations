@@ -38,7 +38,7 @@ use crate::tables::{
     avar::Avar,
     fvar::Fvar,
     glyf::{Glyf, PHANTOM_POINT_COUNT},
-    gvar::{GlyphVariationData, SelectedGvar},
+    gvar::{GlyphVariationData, IndexedGvar},
     hmtx::GlyphMetricRecords,
     hvar::Hvar,
     layout::SelectedFeatureVariations,
@@ -494,7 +494,7 @@ impl Font {
 
     /// Returns `GVAR`, or `gvar` without it.
     #[inline]
-    pub(crate) fn selected_gvar(&self) -> Option<&SelectedGvar<'_>> {
+    pub(crate) fn selected_gvar(&self) -> Option<&IndexedGvar<'_>> {
         self.shared().selected_gvar()
     }
 
@@ -1386,7 +1386,7 @@ impl SharedFont {
     /// Typically about half a variable font, so nothing should ask for this
     /// that another table can answer.
     #[inline]
-    fn selected_gvar(&self) -> Option<&SelectedGvar<'_>> {
+    fn selected_gvar(&self) -> Option<&IndexedGvar<'_>> {
         let sfnt = self.sfnt()?;
         sfnt.gvar
             .get_or_init(|| {
