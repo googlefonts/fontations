@@ -172,11 +172,19 @@ impl<'a> BitmapStrike<'a> {
                 };
                 let ppem = sbix.ppem() as f32;
                 let png_data = glyph.data();
+                if png_data.get(..8)? != PNG_SIGNATURE {
+                    return None;
+                }
                 // PNG format:
                 // 8 byte header, IHDR chunk (4 byte length, 4 byte chunk type), width, height
                 let reader = FontData::new(png_data);
                 let width = reader.read_at::<u32>(16).ok()?;
                 let height = reader.read_at::<u32>(20).ok()?;
+                // HarfBuzz refuses a dimension that an i32 of pixels would not
+                // hold once scaled.
+                if width >= 1 << 16 || height >= 1 << 16 {
+                    return None;
+                }
                 Some(BitmapGlyph {
                     data: BitmapData::Png(glyph.data()),
                     bearing_x: lsb,
@@ -501,6 +509,9 @@ impl MaskData<'_> {
     }
 }
 
+/// The eight-byte signature at the start of every PNG file.
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
 /// The format (or table) containing the data backing a set of bitmap strikes.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum BitmapFormat {
@@ -609,6 +620,51 @@ mod tests {
         assert_eq!(g0.inner_bearing_x, 4.0);
         assert_eq!(g0.inner_bearing_y, -27.0);
         assert!(matches!(g0.data, BitmapData::Png(_)))
+    }
+
+    /// Returns Noto Handwriting with the first bytes of glyph 7's `sbix`
+    /// image replaced by `header`.
+    fn sbix_with_png_header(header: &[u8]) -> Vec<u8> {
+        use raw::{types::Tag, TableProvider};
+        let mut data = font_test_data::NOTO_HANDWRITING_SBIX.to_vec();
+        let image = {
+            let font = FontRef::new(&data).unwrap();
+            let table = font
+                .table_directory()
+                .table_records()
+                .iter()
+                .find(|record| record.tag() == Tag::new(b"sbix"))
+                .unwrap()
+                .offset() as usize;
+            let sbix = font.sbix().unwrap();
+            let strike = sbix.strike_offsets()[0].get().to_u32() as usize;
+            let entry = sbix.strikes().get(0).unwrap().glyph_data_offsets()[7].get() as usize;
+            // The entry begins with two origin offsets and a graphic type.
+            table + strike + entry + 8
+        };
+        data[image..image + header.len()].copy_from_slice(header);
+        data
+    }
+
+    fn sbix_glyph_7_is_read(data: &[u8]) -> bool {
+        let font = FontRef::new(data).unwrap();
+        let strike = font.bitmap_strikes().get(0).unwrap();
+        strike.get(GlyphId::new(7)).is_some()
+    }
+
+    #[test]
+    fn sbix_png_header_is_checked() {
+        assert!(sbix_glyph_7_is_read(font_test_data::NOTO_HANDWRITING_SBIX));
+        // Data that is not a PNG has no IHDR chunk to take a size from, so
+        // bytes 16 to 24 mean nothing.
+        assert!(!sbix_glyph_7_is_read(&sbix_with_png_header(&[0; 8])));
+        // A width of 65536 is one HarfBuzz refuses.
+        let mut header = super::PNG_SIGNATURE.to_vec();
+        // The IHDR chunk's length and type, then the width.
+        header.extend_from_slice(&[0, 0, 0, 13]);
+        header.extend_from_slice(b"IHDR");
+        header.extend_from_slice(&65536u32.to_be_bytes());
+        assert!(!sbix_glyph_7_is_read(&sbix_with_png_header(&header)));
     }
 
     #[test]
