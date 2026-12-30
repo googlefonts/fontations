@@ -6,7 +6,9 @@
     derive(bytemuck::AnyBitPattern, bytemuck::NoUninit)
 )]
 #[repr(transparent)]
-pub struct Uint24(u32);
+pub struct Uint24(
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "deserialize_in_range"))] u32,
+);
 
 impl Uint24 {
     /// The smallest value that can be represented by this integer type.
@@ -56,6 +58,20 @@ impl From<Uint24> for usize {
     fn from(src: Uint24) -> usize {
         src.0 as usize
     }
+}
+
+#[cfg(feature = "serde")]
+fn deserialize_in_range<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    let raw = <u32 as serde::Deserialize>::deserialize(deserializer)?;
+    if raw > Uint24::MAX.0 {
+        return Err(serde::de::Error::invalid_value(
+            serde::de::Unexpected::Unsigned(raw.into()),
+            &"an unsigned 24-bit integer",
+        ));
+    }
+    Ok(raw)
 }
 
 /// Indicates an error converting an integer value into a Uint24 due to overflow.

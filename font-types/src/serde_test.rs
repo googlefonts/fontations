@@ -37,3 +37,20 @@ fn test_serde() {
     let loaded: MyTypes = serde_json::from_str(&dumped).unwrap();
     assert_eq!(my_instance, loaded)
 }
+
+#[test]
+fn reject_out_of_range_24_bit_values() {
+    use serde_json::from_str;
+
+    assert_eq!(from_str::<Uint24>("16777215").unwrap(), Uint24::MAX);
+    assert!(from_str::<Uint24>("16777216").is_err());
+
+    assert_eq!(from_str::<Int24>("8388607").unwrap(), Int24::MAX);
+    assert_eq!(from_str::<Int24>("-8388608").unwrap(), Int24::MIN);
+    assert!(from_str::<Int24>("8388608").is_err());
+    assert!(from_str::<Int24>("-8388609").is_err());
+
+    // the types that wrap a Uint24
+    assert!(from_str::<Offset24>("16777216").is_err());
+    assert!(from_str::<GlyphId24>("16777216").is_err());
+}
