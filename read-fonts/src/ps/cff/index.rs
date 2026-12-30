@@ -23,12 +23,12 @@ impl<'a> Index<'a> {
     pub fn new(data: &'a [u8], is_cff2: bool) -> Result<Self, Error> {
         let data = FontData::new(data);
         Ok(if is_cff2 {
-            if data.len() == 4 && data.read_at::<u32>(0)? == 0 {
+            if data.read_at::<u32>(0)? == 0 {
                 return Ok(Self::Empty);
             }
             Index2::read(data).map(|ix| ix.into())?
         } else {
-            if data.len() == 2 && data.read_at::<u16>(0)? == 0 {
+            if data.read_at::<u16>(0)? == 0 {
                 return Ok(Self::Empty);
             }
             Index1::read(data).map(|ix| ix.into())?
@@ -111,6 +111,41 @@ impl Default for Index<'_> {
     fn default() -> Self {
         Self::Empty
     }
+}
+
+/// Stand-in bytes for an empty `CFF` INDEX.
+///
+/// The spec gives an empty INDEX a count and nothing else, but the generated
+/// reader always wants an offset size and an offset array. Reading those from
+/// zeroed bytes produces the same empty index without running off the end of
+/// the real data.
+const EMPTY_INDEX1: &[u8] = &[0; 3];
+
+/// Stand-in bytes for an empty `CFF2` INDEX.
+const EMPTY_INDEX2: &[u8] = &[0; 5];
+
+/// Reads a `CFF` INDEX, accepting the two byte empty form.
+///
+/// "An empty INDEX is represented by a count field with a 0 value and no
+/// additional fields. Thus, the total size of an empty INDEX is 4 bytes" (2
+/// bytes here, since a `CFF` count is a `uint16`).
+///
+/// See <https://learn.microsoft.com/en-us/typography/opentype/spec/cff2#5-index-data>
+pub(crate) fn read_index1(data: FontData<'_>) -> Result<Index1<'_>, ReadError> {
+    if data.read_at::<u16>(0)? == 0 {
+        return Index1::read(FontData::new(EMPTY_INDEX1));
+    }
+    Index1::read(data)
+}
+
+/// Reads a `CFF2` INDEX, accepting the four byte empty form.
+///
+/// See <https://learn.microsoft.com/en-us/typography/opentype/spec/cff2#5-index-data>
+pub(crate) fn read_index2(data: FontData<'_>) -> Result<Index2<'_>, ReadError> {
+    if data.read_at::<u32>(0)? == 0 {
+        return Index2::read(FontData::new(EMPTY_INDEX2));
+    }
+    Index2::read(data)
 }
 
 impl<'a> Index1<'a> {
@@ -213,6 +248,47 @@ mod tests {
     enum IndexParams {
         Format1 { off_size: u8, count: usize },
         Format2 { off_size: u8, count: usize },
+    }
+
+    /// An empty INDEX is just a count, so one that ends the data has no
+    /// offset size or offset array to read.
+    ///
+    /// <https://github.com/googlefonts/fontations/issues/1719>
+    #[test]
+    fn empty_index_at_end_of_data() {
+        assert_eq!(read_index1(FontData::new(&[0, 0])).unwrap().count(), 0);
+        assert_eq!(
+            read_index2(FontData::new(&[0, 0, 0, 0])).unwrap().count(),
+            0
+        );
+        assert_eq!(Index::new(&[0, 0], false).unwrap().count(), 0);
+        assert_eq!(Index::new(&[0, 0, 0, 0], true).unwrap().count(), 0);
+    }
+
+    /// An empty INDEX followed by more data must not take the next structure's
+    /// first byte as its offset size.
+    #[test]
+    fn empty_index_ignores_trailing_data() {
+        let index1 = read_index1(FontData::new(&[0, 0, 9, 9, 9])).unwrap();
+        assert_eq!(index1.count(), 0);
+        assert_eq!(index1.off_size(), 0);
+        assert_eq!(index1.size_in_bytes(), Some(2));
+        assert!(index1.get(0).is_none());
+
+        let index2 = read_index2(FontData::new(&[0, 0, 0, 0, 9, 9, 9])).unwrap();
+        assert_eq!(index2.count(), 0);
+        assert_eq!(index2.off_size(), 0);
+        assert_eq!(index2.size_in_bytes(), Some(4));
+        assert!(index2.get(0).is_none());
+
+        for index in [
+            Index::new(&[0, 0, 9, 9, 9], false).unwrap(),
+            Index::new(&[0, 0, 0, 0, 9, 9, 9], true).unwrap(),
+        ] {
+            assert_eq!(index.count(), 0);
+            assert_eq!(index.off_size(), 0);
+            assert!(index.get(0).is_none());
+        }
     }
 
     #[test]

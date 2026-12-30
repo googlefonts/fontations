@@ -3,7 +3,7 @@
 include!("../../../generated/generated_cff.rs");
 
 use crate::ps::{
-    cff::{charset::Charset, dict},
+    cff::{charset::Charset, dict, index::read_index1},
     string::Sid,
 };
 
@@ -99,7 +99,7 @@ impl<'a> Cff<'a> {
                 }
                 Ok(dict::Entry::CharstringsOffset(offset)) => {
                     num_glyphs =
-                        Some(Index::read(offset_data.split_off(offset)?).ok()?.count() as u32);
+                        Some(read_index1(offset_data.split_off(offset)?).ok()?.count() as u32);
                 }
                 // The ROS operator signifies a CID-keyed font and the charset
                 // maps to CIDs rather than SIDs which we don't parse for
@@ -128,19 +128,19 @@ impl<'a> FontRead<'a> for Cff<'a> {
     fn read_with_args(data: FontData<'a>, _: ()) -> Result<Self, ReadError> {
         let header = CffHeader::read(data)?;
         let mut data = FontData::new(header.trailing_data());
-        let names = Index::read(data)?;
+        let names = read_index1(data)?;
         data = data
             .split_off(names.size_in_bytes().ok_or(ReadError::OutOfBounds)?)
             .ok_or(ReadError::OutOfBounds)?;
-        let top_dicts = Index::read(data)?;
+        let top_dicts = read_index1(data)?;
         data = data
             .split_off(top_dicts.size_in_bytes().ok_or(ReadError::OutOfBounds)?)
             .ok_or(ReadError::OutOfBounds)?;
-        let strings = Index::read(data)?;
+        let strings = read_index1(data)?;
         data = data
             .split_off(strings.size_in_bytes().ok_or(ReadError::OutOfBounds)?)
             .ok_or(ReadError::OutOfBounds)?;
-        let global_subrs = Index::read(data)?;
+        let global_subrs = read_index1(data)?;
         Ok(Self {
             header,
             names,
@@ -200,6 +200,22 @@ mod tests {
     #[test]
     fn icons_glyph_names() {
         test_glyph_names(font_test_data::MATERIAL_ICONS_SUBSET, &[".notdef", "_10k"]);
+    }
+
+    /// A `CFF` table whose global subr INDEX is empty ends two bytes after
+    /// that INDEX's count, with no offset size or offset array to read.
+    ///
+    /// <https://github.com/googlefonts/fontations/issues/1719>
+    #[test]
+    fn read_trailing_empty_index() {
+        // Header, then four empty INDEXes: names, top dicts, strings and
+        // global subrs.
+        let data = [1u8, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let cff = Cff::read(FontData::new(&data)).unwrap();
+        assert_eq!(cff.names().count(), 0);
+        assert_eq!(cff.top_dicts().count(), 0);
+        assert_eq!(cff.strings().count(), 0);
+        assert_eq!(cff.global_subrs().count(), 0);
     }
 
     fn test_glyph_names(font_data: &[u8], expected_names: &[&str]) {
