@@ -359,6 +359,9 @@ struct Evaluator<'a> {
     stack: Stack,
     stack_ix: usize,
     in_seac: bool,
+    /// Set when a subroutine ended the charstring with `endchar` so that the
+    /// calling charstring stops as well.
+    subr_seen_endchar: bool,
     /// Number of operators or numbers processed so far
     ops_done: u32,
     /// The transient array that `put` and `get` address.
@@ -392,6 +395,7 @@ impl<'a> Evaluator<'a> {
             wx: Fixed::ZERO,
             stack_ix: 0,
             in_seac: false,
+            subr_seen_endchar: false,
             ops_done: 0,
             storage: [Fixed::ZERO; STORAGE_SIZE],
             build_char: smallvec::SmallVec::new(),
@@ -453,6 +457,7 @@ impl<'a> Evaluator<'a> {
                     if let Some(operator) = Operator::read(&mut cursor, b0) {
                         seen_endchar |= operator == Operator::EndChar;
                         if !self.evaluate_operator(operator, &mut cursor, nesting_depth)? {
+                            seen_endchar |= core::mem::take(&mut self.subr_seen_endchar);
                             break;
                         }
                         // The first stack-clearing operator settles the
@@ -800,7 +805,12 @@ impl<'a> Evaluator<'a> {
                 } else {
                     self.context.global_subr(index)?
                 };
-                self.evaluate_impl(subr_charstring, nesting_depth + 1)?;
+                if self.evaluate_impl(subr_charstring, nesting_depth + 1)? {
+                    // The subroutine ended the charstring with `endchar`
+                    // rather than returning, so the caller stops here too.
+                    self.subr_seen_endchar = true;
+                    return Ok(false);
+                }
             }
             // Sets the left sidebearing point to (sbx, 0) and the character
             // width vector to (wx, 0) in character space. Also sets current
@@ -2331,6 +2341,48 @@ mod tests {
                 Command::LineTo(x, Fixed::ZERO)
             ]
         );
+    }
+
+    /// An `endchar` reached inside a subroutine ends the whole charstring,
+    /// not just the subroutine.
+    /// <https://github.com/googlefonts/fontations/issues/2492>
+    #[test]
+    fn endchar_in_subr_ends_charstring() {
+        /// Context that resolves subroutine 0 to a fixed charstring.
+        struct SubrContext<'a>(CharstringKind, &'a [u8]);
+
+        impl CharstringContext for SubrContext<'_> {
+            fn kind(&self) -> CharstringKind {
+                self.0
+            }
+
+            fn seac_components(
+                &self,
+                _base_code: i32,
+                _accent_code: i32,
+            ) -> Result<[&[u8]; 2], Error> {
+                Err(Error::InvalidOperation)
+            }
+
+            fn global_subr(&self, index: i32) -> Result<&[u8], Error> {
+                self.subr(index)
+            }
+
+            fn subr(&self, index: i32) -> Result<&[u8], Error> {
+                (index == 0).then_some(self.1).ok_or(Error::MissingResource)
+            }
+        }
+
+        // 0 callsubr 100 100 rmoveto 50 hlineto endchar
+        let charstring = &[139u8, 10, 239, 239, 21, 189, 6, 14];
+        // endchar
+        let subr = &[14u8];
+        for kind in [CharstringKind::Type1, CharstringKind::Type2] {
+            let mut commands = CaptureCommandSink::default();
+            evaluate(&SubrContext(kind, subr), None, charstring, &mut commands).unwrap();
+            // Everything after the call is unreachable, so no path is built.
+            assert!(commands.0.is_empty(), "{kind:?} produced {:?}", commands.0);
+        }
     }
 
     #[test]
