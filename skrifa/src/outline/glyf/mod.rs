@@ -69,7 +69,7 @@ impl<'a> Outlines<'a> {
             .flags()
             .contains(read_fonts::tables::head::Flags::FORCE_INTEGER_PPEM);
         let (glyf, loca) = font
-            .selected_glyf_loca(Some(head.index_to_loc_format() == 1))
+            .selected_glyf_loca(Some(head.index_to_loc_format() != 0))
             .ok()?;
         let glyph_metrics = GlyphHMetrics::new(font)?;
         let (
@@ -1462,6 +1462,33 @@ mod tests {
                 .filter(|gid| scaler.outline(GlyphId::from(*gid)).unwrap().has_overlaps)
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// `head.indexToLocFormat` states 0 for short offsets and 1 for long
+    /// ones, and a font that states anything else is malformed. FreeType
+    /// reads any nonzero value as long (`tt_face_load_loca` picks its shift
+    /// with `Index_To_Loc_Format != 0`), and fonts embedded in PDFs state
+    /// 256 over a long table.
+    #[test]
+    fn a_nonzero_loca_format_is_long() {
+        use raw::types::Tag;
+        let mut data = font_test_data::extended::outlines_font(false, true, false, true);
+        let head = FontRef::new(&data)
+            .unwrap()
+            .table_directory()
+            .table_records()
+            .iter()
+            .find(|record| record.tag() == Tag::new(b"head"))
+            .unwrap()
+            .offset() as usize;
+        data[head + 50..head + 52].copy_from_slice(&256u16.to_be_bytes());
+        let font = FontRef::new(&data).unwrap();
+        let outlines = Outlines::new(&font).unwrap();
+        // The one glyph of this fixture has three points; read as short
+        // offsets it comes back empty.
+        let outline = outlines.outline(GlyphId::new(1)).unwrap();
+        assert!(outline.glyph.is_some());
+        assert_eq!(outline.points, 3 + PHANTOM_POINT_COUNT);
     }
 
     #[test]
