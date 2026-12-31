@@ -29,6 +29,38 @@ impl<'a> FontRead<'a> for Metadata<'a> {
     }
 }
 
+impl<'a> Meta<'a> {
+    /// Returns the bytes of the first data map with the given tag, without
+    /// interpreting them.
+    pub fn raw_data(&self, tag: Tag) -> Option<&'a [u8]> {
+        self.data_maps()
+            .iter()
+            .find(|record| record.tag() == tag)?
+            .raw_data(self.offset_data())
+            .ok()
+    }
+}
+
+impl DataMapRecord {
+    /// Returns the bytes of this data map, without interpreting them.
+    ///
+    /// The `data` argument should be retrieved from the parent table
+    /// by calling its `offset_data` method.
+    pub fn raw_data<'a>(&self, data: FontData<'a>) -> Result<&'a [u8], ReadError> {
+        let offset = self.data_offset();
+        if offset.is_null() {
+            return Err(ReadError::NullOffset);
+        }
+        let start = offset.to_u32() as usize;
+        let end = start
+            .checked_add(self.data_length() as usize)
+            .ok_or(ReadError::OutOfBounds)?;
+        data.slice(start..end)
+            .map(|data| data.as_bytes())
+            .ok_or(ReadError::OutOfBounds)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ScriptLangTag<'a>(&'a str);
 
@@ -116,5 +148,13 @@ mod tests {
             rec2.data(table.offset_data()).unwrap(),
             &["latn"]
         ));
+    }
+
+    #[test]
+    fn raw_data() {
+        let table = Meta::read(test_data::SIMPLE_META_TABLE.into()).unwrap();
+        assert_eq!(table.raw_data(DLNG), Some(&b"en-latn, latn"[..]));
+        assert_eq!(table.raw_data(SLNG), Some(&b"latn"[..]));
+        assert_eq!(table.raw_data(Tag::new(b"appl")), None);
     }
 }
