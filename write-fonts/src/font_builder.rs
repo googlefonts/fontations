@@ -287,6 +287,7 @@ fn checksum_and_padding(table: &[u8]) -> (u32, u32) {
 }
 
 impl TTCHeader {
+    #[allow(dead_code)] // compute_version is required by codegen even though sometimes unused
     fn compute_version(&self) -> MajorMinor {
         // the DSIG fields are the only difference between the two versions
         if self.dsig_tag.is_some() || self.dsig_length.is_some() || self.dsig_offset.is_some() {
