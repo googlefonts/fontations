@@ -10,34 +10,32 @@ use crate::sys::{
 use core::ptr;
 use std::ptr::NonNull;
 
+/// Owns one decoder for a single decode operation.
+struct Decoder(NonNull<BrotliDecoderState>);
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        // SAFETY: We uniquely own this successfully initialized decoder.
+        unsafe { BrotliDecoderDestroyInstance(self.0.as_ptr()) }
+    }
+}
+
 pub fn shared_brotli_decode_c(
     encoded: &[u8],
     shared_dictionary: Option<&[u8]>,
     max_uncompressed_length: usize,
 ) -> Result<Vec<u8>, DecodeError> {
-    // Safety: Both `alloc_func` and `free_func` are `None` which is allowed. This also makes the
-    // `opaque` (3rd argument) irrelevant.
+    // SAFETY: Passing no allocator or deallocator selects the default pair.
     let decoder = NonNull::new(unsafe { BrotliDecoderCreateInstance(None, None, ptr::null_mut()) })
+        .map(Decoder)
         .ok_or(DecodeError::InitFailure)?;
-    let res = decode(decoder, encoded, shared_dictionary, max_uncompressed_length);
-    // Safety: decoder points to a valid decoder object.
-    unsafe { BrotliDecoderDestroyInstance(decoder.as_ptr()) }
-    res
-}
 
-#[inline(always)]
-fn decode(
-    decoder: NonNull<BrotliDecoderState>,
-    encoded: &[u8],
-    shared_dictionary: Option<&[u8]>,
-    max_uncompressed_length: usize,
-) -> Result<Vec<u8>, DecodeError> {
     if let Some(shared_dictionary) = shared_dictionary {
-        // Safety: Decoder points to a valid `BrotliDecoderState` object. The shared dictionary
-        // pointer and length are valid as they come from a Rust slice.
+        // SAFETY: The decoder is fresh, and the borrowed dictionary remains
+        // valid until the local decoder is dropped, including on early return.
         let attach_dictionary_succeeded = unsafe {
             BrotliDecoderAttachDictionary(
-                decoder.as_ptr(),
+                decoder.0.as_ptr(),
                 BrotliSharedDictionaryType_BROTLI_SHARED_DICTIONARY_RAW,
                 shared_dictionary.len(),
                 shared_dictionary.as_ptr(),
@@ -57,13 +55,12 @@ fn decode(
     let mut total_out = 0;
 
     loop {
-        // Safety: All pointers are valid and non-null. `next_out` is a pointer with at
-        // `available_in` bytes available within `sink`. This is managed by
-        // `BrotliDecoderDecompressStream` itself and the variables are not mutated outside of this
-        // context.
+        // SAFETY: The decoder is live. The cursors and their respective lengths
+        // start at the input and output slices. Only Brotli advances them, and
+        // neither slice is resized during decoding.
         let result = unsafe {
             BrotliDecoderDecompressStream(
-                decoder.as_ptr(),
+                decoder.0.as_ptr(),
                 &mut available_in,
                 &mut next_in,
                 &mut available_out,
