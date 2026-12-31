@@ -3,7 +3,7 @@ mod extended;
 
 use crate::FastHashMap;
 use crate::{
-    layout::{for_each_intersected_glyph_and_index, map_gsub_glyph},
+    layout::for_each_intersected_glyph_and_index,
     offset::{SerializeSerialize, SerializeSubset},
     offset_array::{IterNullableHelper, SubsetOffsetArray},
     serialize::{ObjIdx, SerializeErrorFlags, SerializeResultEmpty, Serializer},
@@ -153,14 +153,16 @@ impl SubsetTable<'_> for Ligature<'_> {
         coverage_idx: ObjIdx,
     ) -> Result<Self::Output, SerializeErrorFlags> {
         let glyph_map = &plan.glyph_map_gsub;
-        let lig_glyph = map_gsub_glyph(glyph_map, GlyphId::from(self.ligature_glyph()))
+        let lig_glyph = glyph_map
+            .get(GlyphId::from(self.ligature_glyph()))
             .ok_or(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY)?;
         s.embed(lig_glyph.to_u32() as u16)?;
 
         s.embed(self.component_count())?;
 
         for g in self.component_glyph_ids() {
-            let new_g = map_gsub_glyph(glyph_map, GlyphId::from(g.get()))
+            let new_g = glyph_map
+                .get(GlyphId::from(g.get()))
                 .ok_or(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY)?;
 
             s.embed(new_g.to_u32() as u16)?;
@@ -225,7 +227,7 @@ mod test {
         };
         let ligsubst_table = sub_tables.get(0).unwrap();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 1209],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 1209]),
             ..Default::default()
         };
 

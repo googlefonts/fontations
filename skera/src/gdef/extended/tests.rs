@@ -101,7 +101,7 @@ fn store() -> Vec<u8> {
 fn plan() -> Plan {
     let mut plan = Plan {
         font_num_glyphs: 70001,
-        glyph_map_gsub: vec![crate::INVALID_GID; 70001],
+        glyph_map_gsub: crate::GsubGlyphMap::Sparse(Default::default()),
         ..Default::default()
     };
     for (old, new) in [(65536, 1), (70000, 2)] {

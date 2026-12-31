@@ -10,7 +10,7 @@ use extended::{PairSetArray, PairSetData};
 use crate::{
     gpos::value_record::{compute_effective_format, compute_record_len},
     layout::{
-        for_each_intersected_coverage_index, for_each_intersected_glyph_and_index, map_gsub_glyph,
+        for_each_intersected_coverage_index, for_each_intersected_glyph_and_index,
         ClassDefSubsetStruct, ClassMap,
     },
     offset::{SerializeSerialize, SerializeSubset},
@@ -205,10 +205,9 @@ macro_rules! subset_pair_set {
                             } else if glyph_id > g {
                                 hi = mid;
                             } else {
-                                let new_gid =
-                                    map_gsub_glyph(glyph_map, glyph_id).ok_or_else(|| {
-                                        s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)
-                                    })?;
+                                let new_gid = glyph_map.get(glyph_id).ok_or_else(|| {
+                                    s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_OTHER)
+                                })?;
                                 data.embed_glyph(s, new_gid)?;
 
                                 let offset = pair_record_offset + data.width();
@@ -235,7 +234,7 @@ macro_rules! subset_pair_set {
                             s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_READ_ERROR)
                         })?;
 
-                        let Some(new_gid) = map_gsub_glyph(glyph_map, glyph_id) else {
+                        let Some(new_gid) = glyph_map.get(glyph_id) else {
                             continue;
                         };
 
@@ -879,7 +878,7 @@ mod test {
 
         let subset_state = SubsetState::default();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 6299],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 6299]),
             ..Default::default()
         };
 
@@ -923,7 +922,7 @@ mod test {
 
         let subset_state = SubsetState::default();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 6737],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 6737]),
             font_num_glyphs: 6782,
             ..Default::default()
         };
@@ -962,7 +961,7 @@ mod test {
 
         // test case 2: strip hints is enabled
         plan.subset_flags = SubsetFlags::SUBSET_FLAGS_NO_HINTING;
-        plan.glyph_map_gsub.resize(6737, crate::INVALID_GID);
+        plan.glyph_map_gsub = crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 6737]);
         plan.glyph_map_gsub[72] = GlyphId::from(1_u32);
         plan.glyph_map_gsub[168] = GlyphId::from(2_u32);
         plan.glyph_map_gsub[6736] = GlyphId::from(3_u32);
@@ -1237,7 +1236,7 @@ mod test {
         let pairpos = PairPosFormat3::read(FontData::new(&raw)).unwrap();
 
         let mut plan = Plan {
-            glyph_map_gsub: vec![GlyphId::new(0), GlyphId::new(1)],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![GlyphId::new(0), GlyphId::new(1)]),
             subset_flags: SubsetFlags::SUBSET_FLAGS_NO_HINTING,
             ..Default::default()
         };

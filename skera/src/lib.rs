@@ -417,6 +417,69 @@ impl std::ops::BitOrAssign for SubsetFlags {
     }
 }
 
+/// Old-to-new glyph mapping for GSUB-retained glyphs (`Plan::glyphset_gsub`).
+///
+/// Ranges within 16-bit glyph IDs and dense extended ranges use a flat vector
+/// indexed by old glyph ID (with [`INVALID_GID`] for absent glyphs); sparser
+/// ranges above `u16::MAX` use a hash map sized to the retained glyph count.
+pub(crate) enum GsubGlyphMap {
+    Flat(Vec<GlyphId>),
+    Sparse(FastHashMap<GlyphId, GlyphId>),
+}
+
+impl Default for GsubGlyphMap {
+    fn default() -> Self {
+        Self::Flat(Vec::new())
+    }
+}
+
+impl GsubGlyphMap {
+    #[inline]
+    pub(crate) fn get(&self, gid: GlyphId) -> Option<GlyphId> {
+        match self {
+            Self::Flat(flat) => flat
+                .get(gid.to_u32() as usize)
+                .copied()
+                .filter(|&g| g != INVALID_GID),
+            Self::Sparse(map) => Self::get_sparse(map, gid),
+        }
+    }
+
+    // Kept out-of-line and cold so hash-map probing stays out of hot flat-path
+    // loops and does not push surrounding closures past LLVM's inline limit.
+    #[cold]
+    #[inline(never)]
+    fn get_sparse(map: &FastHashMap<GlyphId, GlyphId>, gid: GlyphId) -> Option<GlyphId> {
+        map.get(&gid).copied().filter(|&g| g != INVALID_GID)
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<usize> for GsubGlyphMap {
+    type Output = GlyphId;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        match self {
+            Self::Flat(flat) => &flat[index],
+            Self::Sparse(map) => map
+                .get(&GlyphId::new(u32::try_from(index).unwrap()))
+                .unwrap_or(&INVALID_GID),
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::IndexMut<usize> for GsubGlyphMap {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        match self {
+            Self::Flat(flat) => &mut flat[index],
+            Self::Sparse(map) => map
+                .entry(GlyphId::new(u32::try_from(index).unwrap()))
+                .or_insert(INVALID_GID),
+        }
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Default)]
 pub struct Plan {
@@ -428,8 +491,8 @@ pub struct Plan {
     glyphset: IntSet<GlyphId>,
     /// Old->New glyph id mapping,
     glyph_map: FastHashMap<GlyphId, GlyphId>,
-    // Old->New glyph id (in glyph_set_gsub) mapping
-    glyph_map_gsub: Vec<GlyphId>,
+    // Old->New glyph id (in glyphset_gsub) mapping
+    glyph_map_gsub: GsubGlyphMap,
     /// New->Old glyph id mapping,
     reverse_glyph_map: FastHashMap<GlyphId, GlyphId>,
 
@@ -449,11 +512,11 @@ pub struct Plan {
     layout_features: IntSet<Tag>,
     /// The tables with a walk that ran out of its [`layout::OpsBudget`], which
     /// fail to subset: layout tables, COLR, and cmap and DMAP for their UVS
-    /// tables. Also GSUB/GPOS when lookup closure encounters malformed lookup
-    /// data, GDEF, COLR and BASE when their variation store has a subtable
-    /// that can't be read, glyf when the retained glyphs exceed
-    /// [`MAX_GLYF_BYTES_FACTOR`], and CFF when seac closure exceeds its byte
-    /// or charstring operation budget.
+    /// tables. Also GSUB/GPOS when their major version is not 1 or lookup
+    /// closure encounters malformed lookup data, GDEF, COLR and BASE when
+    /// their variation store has a subtable that can't be read, glyf when the
+    /// retained glyphs exceed [`MAX_GLYF_BYTES_FACTOR`], and CFF when seac
+    /// closure exceeds its byte or charstring operation budget.
     layout_ops_exceeded: IntSet<Tag>,
 
     //active old->new feature index map after removing redundant langsys and prune_features
@@ -1012,15 +1075,23 @@ impl Plan {
     }
 
     fn layout_populate_gids_to_retain(&mut self, font: &FontRef) {
-        if !self.drop_tables.contains(Tag::new(b"GSUB")) {
+        if !self.drop_tables.contains(Gsub::TAG) {
             if let Ok(gsub) = font.gsub() {
-                gsub.closure_glyphs_lookups_features(self);
+                if gsub.version().major == 1 {
+                    gsub.closure_glyphs_lookups_features(self);
+                } else {
+                    self.layout_ops_exceeded.insert(Gsub::TAG);
+                }
             }
         }
 
-        if !self.drop_tables.contains(Tag::new(b"GPOS")) {
+        if !self.drop_tables.contains(Gpos::TAG) {
             if let Ok(gpos) = font.gpos() {
-                gpos.closure_glyphs_lookups_features(self);
+                if gpos.version().major == 1 {
+                    gpos.closure_glyphs_lookups_features(self);
+                } else {
+                    self.layout_ops_exceeded.insert(Gpos::TAG);
+                }
             }
         }
     }
@@ -1097,13 +1168,33 @@ impl Plan {
         let Some(max_gid) = self.glyphset_gsub.last() else {
             return;
         };
-        self.glyph_map_gsub
-            .resize(max_gid.to_u32() as usize + 1, INVALID_GID);
-        for g in self.glyphset_gsub.iter() {
-            if let Some(new_gid) = self.glyph_map.get(&g) {
-                self.glyph_map_gsub[g.to_u32() as usize] = *new_gid;
+        // Use a hash map for sparse ranges beyond 16-bit glyph IDs.
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/65b4c87b14f4b8240ba231b24fb04c01a53a9f85>
+        let flat_size = u64::from(max_gid.to_u32()) + 1;
+        let population = self.glyphset_gsub.len();
+        if flat_size <= 65_536 || flat_size <= population.saturating_mul(4) {
+            if let Ok(flat_size) = usize::try_from(flat_size) {
+                let mut flat = vec![INVALID_GID; flat_size];
+                for g in self.glyphset_gsub.iter() {
+                    if let Some(&new_gid) = self.glyph_map.get(&g) {
+                        flat[g.to_u32() as usize] = new_gid;
+                    }
+                }
+                self.glyph_map_gsub = GsubGlyphMap::Flat(flat);
+                return;
             }
         }
+        let capacity = usize::try_from(population)
+            .unwrap_or(usize::MAX)
+            .min(self.glyph_map.len());
+        let mut map =
+            FastHashMap::with_capacity_and_hasher(capacity, foldhash::fast::FixedState::default());
+        for g in self.glyphset_gsub.iter() {
+            if let Some(&new_gid) = self.glyph_map.get(&g) {
+                map.insert(g, new_gid);
+            }
+        }
+        self.glyph_map_gsub = GsubGlyphMap::Sparse(map);
     }
 
     fn colr_closure(&mut self, font: &FontRef) {
@@ -1251,13 +1342,13 @@ impl Plan {
             }
         }
 
-        if !self.drop_tables.contains(Tag::new(b"GSUB")) {
+        if !self.drop_tables.contains(Gsub::TAG) && !self.layout_ops_exceeded.contains(Gsub::TAG) {
             if let Ok(gsub) = font.gsub() {
                 gsub.collect_name_ids(self);
             }
         }
 
-        if !self.drop_tables.contains(Tag::new(b"GPOS")) {
+        if !self.drop_tables.contains(Gpos::TAG) && !self.layout_ops_exceeded.contains(Gpos::TAG) {
             if let Ok(gpos) = font.gpos() {
                 gpos.collect_name_ids(self);
             }
@@ -1292,36 +1383,40 @@ impl Plan {
             &mut varidx_set,
         ));
 
-        if let Ok(gpos) = font.gpos() {
-            let mut budget = layout::OpsBudget::new(gpos.offset_data());
-            gpos.collect_variation_indices(
-                &mut CollectVariationIndicesContext::new(self, &mut varidx_set)
-                    .with_walk(budget.walk()),
-            );
-            budget.record(Gpos::TAG, self);
-            if let Some(Ok(variations)) = gpos.feature_variations() {
+        if !self.drop_tables.contains(Gpos::TAG) && !self.layout_ops_exceeded.contains(Gpos::TAG) {
+            if let Ok(gpos) = font.gpos() {
                 let mut budget = layout::OpsBudget::new(gpos.offset_data());
-                layout::collect_feature_variation_condition_indices(
-                    &variations,
-                    &self.gpos_features_w_duplicates,
-                    &self.gpos_lookups,
-                    &mut CollectVariationIndicesContext::new(self, &mut varidx_set),
-                    &mut budget,
+                gpos.collect_variation_indices(
+                    &mut CollectVariationIndicesContext::new(self, &mut varidx_set)
+                        .with_walk(budget.walk()),
                 );
                 budget.record(Gpos::TAG, self);
+                if let Some(Ok(variations)) = gpos.feature_variations() {
+                    let mut budget = layout::OpsBudget::new(gpos.offset_data());
+                    layout::collect_feature_variation_condition_indices(
+                        &variations,
+                        &self.gpos_features_w_duplicates,
+                        &self.gpos_lookups,
+                        &mut CollectVariationIndicesContext::new(self, &mut varidx_set),
+                        &mut budget,
+                    );
+                    budget.record(Gpos::TAG, self);
+                }
             }
         }
-        if let Ok(gsub) = font.gsub() {
-            if let Some(Ok(variations)) = gsub.feature_variations() {
-                let mut budget = layout::OpsBudget::new(gsub.offset_data());
-                layout::collect_feature_variation_condition_indices(
-                    &variations,
-                    &self.gsub_features_w_duplicates,
-                    &self.gsub_lookups,
-                    &mut CollectVariationIndicesContext::new(self, &mut varidx_set),
-                    &mut budget,
-                );
-                budget.record(Gsub::TAG, self);
+        if !self.drop_tables.contains(Gsub::TAG) && !self.layout_ops_exceeded.contains(Gsub::TAG) {
+            if let Ok(gsub) = font.gsub() {
+                if let Some(Ok(variations)) = gsub.feature_variations() {
+                    let mut budget = layout::OpsBudget::new(gsub.offset_data());
+                    layout::collect_feature_variation_condition_indices(
+                        &variations,
+                        &self.gsub_features_w_duplicates,
+                        &self.gsub_lookups,
+                        &mut CollectVariationIndicesContext::new(self, &mut varidx_set),
+                        &mut budget,
+                    );
+                    budget.record(Gsub::TAG, self);
+                }
             }
         }
         if !self.drop_tables.contains(Math::TAG) && !self.layout_ops_exceeded.contains(Math::TAG) {
@@ -3659,5 +3754,145 @@ mod test {
             assert_eq!(subset.maxp().unwrap().num_glyphs(), 2);
             assert_eq!(subset.data_for_tag(tag).unwrap().as_bytes(), SYNTHETIC_DATA);
         }
+    }
+
+    #[test]
+    fn glyph_map_gsub_uses_sparse_map_for_sparse_high_gids() {
+        let build_plan = |gids: IntSet<GlyphId>, extra_non_gsub: &[u32]| {
+            let mut plan = Plan::default();
+            for (new_gid, old_gid) in gids.iter().enumerate() {
+                plan.glyph_map.insert(old_gid, GlyphId::new(new_gid as u32));
+            }
+            for (i, &old_gid) in extra_non_gsub.iter().enumerate() {
+                plan.glyph_map
+                    .insert(GlyphId::new(old_gid), GlyphId::new((100_000 + i) as u32));
+            }
+            plan.glyphset_gsub = gids;
+            plan.create_glyph_map_gsub();
+            plan
+        };
+
+        // Empty glyphset leaves an unallocated flat map.
+        let plan = build_plan(IntSet::empty(), &[0]);
+        assert!(matches!(
+            &plan.glyph_map_gsub,
+            GsubGlyphMap::Flat(flat) if flat.is_empty() && flat.capacity() == 0
+        ));
+        assert_eq!(plan.glyph_map_gsub.get(GlyphId::new(0)), None);
+
+        // At max_gid = 65_535 (flat_size = 65_536), always use the flat table.
+        let plan = build_plan(
+            [GlyphId::new(0), GlyphId::new(65_535)]
+                .into_iter()
+                .collect(),
+            &[],
+        );
+        assert!(matches!(
+            &plan.glyph_map_gsub,
+            GsubGlyphMap::Flat(flat) if flat.len() == 65_536
+        ));
+        assert_eq!(
+            plan.glyph_map_gsub.get(GlyphId::new(65_535)),
+            Some(GlyphId::new(1))
+        );
+        assert_eq!(plan.glyph_map_gsub.get(GlyphId::new(1)), None);
+
+        // At max_gid = 65_536 (flat_size = 65_537): 16_384 glyphs (4 * len = 65_536) is sparse.
+        let mut gids: IntSet<GlyphId> = (0..16_383).map(GlyphId::new).collect();
+        gids.insert(GlyphId::new(65_536));
+        let plan = build_plan(gids, &[16_383]);
+        assert!(matches!(
+            &plan.glyph_map_gsub,
+            GsubGlyphMap::Sparse(map) if map.len() == 16_384
+        ));
+        assert_eq!(
+            plan.glyph_map_gsub.get(GlyphId::new(0)),
+            Some(GlyphId::new(0))
+        );
+        assert_eq!(
+            plan.glyph_map_gsub.get(GlyphId::new(65_536)),
+            Some(GlyphId::new(16_383))
+        );
+        // A glyph present in glyph_map (e.g. COLR/glyf-only) but not glyphset_gsub is excluded.
+        assert_eq!(plan.glyph_map_gsub.get(GlyphId::new(16_383)), None);
+        assert_eq!(plan.glyph_map_gsub.get(GlyphId::new(50_000)), None);
+
+        // At max_gid = 65_536 (flat_size = 65_537): 16_385 glyphs (4 * len = 65_540) is flat.
+        let mut gids: IntSet<GlyphId> = (0..16_384).map(GlyphId::new).collect();
+        gids.insert(GlyphId::new(65_536));
+        let plan = build_plan(gids, &[]);
+        assert!(matches!(
+            &plan.glyph_map_gsub,
+            GsubGlyphMap::Flat(flat) if flat.len() == 65_537
+        ));
+        assert_eq!(
+            plan.glyph_map_gsub.get(GlyphId::new(65_536)),
+            Some(GlyphId::new(16_384))
+        );
+
+        // Sparse u32::MAX does not overflow u32 when computing flat_size.
+        let plan = build_plan([GlyphId::new(u32::MAX)].into_iter().collect(), &[]);
+        assert!(matches!(
+            &plan.glyph_map_gsub,
+            GsubGlyphMap::Sparse(map) if map.len() == 1
+        ));
+        assert_eq!(
+            plan.glyph_map_gsub.get(GlyphId::new(u32::MAX)),
+            Some(GlyphId::new(0))
+        );
+        assert_eq!(plan.glyph_map_gsub.get(GlyphId::new(0)), None);
+
+        // A sparse entry holding INVALID_GID is treated as absent, matching Flat.
+        let mut sparse = FastHashMap::default();
+        sparse.insert(GlyphId::new(70_000), INVALID_GID);
+        assert_eq!(GsubGlyphMap::Sparse(sparse).get(GlyphId::new(70_000)), None);
+    }
+
+    #[test]
+    fn subset_sparse_maxp_gdef_uses_sparse_glyph_map_gsub() {
+        // MAXP with 0x20003 glyphs, a format-3 ClassDef assigning glyph 0x20002
+        // mark class 3, and a dummy table so font size exceeds 0x20003 (matching
+        // get_font_num_glyphs's font-length clamp).
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/65b4c87b14f4b8240ba231b24fb04c01a53a9f85>
+        let maxp_ext = [0x00, 0x00, 0x50, 0x00, 0x02, 0x00, 0x03];
+        let gdef = [
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+            0x02, 0x00, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x03,
+        ];
+        let mut builder = FontBuilder::new();
+        builder.add_raw(MaxpExtended::TAG, maxp_ext.to_vec());
+        builder.add_raw(Gdef::TAG, gdef.to_vec());
+        builder.add_raw(Tag::new(b"test"), vec![0u8; 0x20003]);
+        let bytes = builder.build();
+        let font = FontRef::new(&bytes).unwrap();
+
+        let gids: IntSet<GlyphId> = [GlyphId::new(0), GlyphId::new(0x20002)]
+            .into_iter()
+            .collect();
+        let plan = Plan::new(
+            &gids,
+            &IntSet::empty(),
+            &font,
+            SubsetFlags::default(),
+            &IntSet::empty(),
+            &IntSet::all(),
+            &IntSet::all(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+        );
+        assert!(matches!(
+            &plan.glyph_map_gsub,
+            GsubGlyphMap::Sparse(map) if map.len() == 2
+        ));
+        assert_eq!(
+            plan.glyph_map.get(&GlyphId::new(0x20002)),
+            Some(&GlyphId::new(1))
+        );
+
+        let subset_bytes = subset_font(&font, &plan).unwrap();
+        let subset = FontRef::new(&subset_bytes).unwrap();
+        assert_eq!(subset.maxp_extended().unwrap().num_glyphs().to_u32(), 2);
+        let class_def = subset.gdef().unwrap().glyph_class_def().unwrap().unwrap();
+        assert_eq!(class_def.get(GlyphId::new(1)), 3);
     }
 }

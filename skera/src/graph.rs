@@ -272,49 +272,19 @@ pub(crate) struct Vertex {
     virtual_links: Vec<Link>,
 
     distance: u64,
-    // space, start, end and incoming_edges are bounded (by MAX_SPACES, the table size and the
-    // number of links) and are stored as u32 to keep vertices small.
+    // space, start, end, incoming_edges and incoming_virtual_edges are bounded (by MAX_SPACES,
+    // the table size and the number of links) and are stored as u32 to keep vertices small.
     space: u32,
     priority: u8,
     // u32::MAX if the position doesn't fit in a u32; see update_positions().
     start: u32,
     end: u32,
     incoming_edges: u32,
-    has_incoming_virtual_edges: bool,
+    incoming_virtual_edges: u32,
     // The vertex's bytes may also be another vertex's (see Graph::duplicate_vertex), so they
     // have to be copied before they are changed.
     shares_data: bool,
     parents: Parents,
-    virtual_parents: VirtualParents,
-}
-
-/// The set of parents linking to a vertex with virtual links.
-///
-/// Few vertices have virtual parents, so the set is only allocated when needed; an inline
-/// IntSet would add 72 bytes to every vertex.
-#[derive(Default, Debug)]
-struct VirtualParents(Option<Box<IntSet<u32>>>);
-
-impl VirtualParents {
-    fn clear(&mut self) {
-        if let Some(set) = &mut self.0 {
-            set.clear();
-        }
-    }
-
-    fn insert(&mut self, parent_idx: u32) {
-        self.0
-            .get_or_insert_with(Default::default)
-            .insert(parent_idx);
-    }
-
-    fn remove(&mut self, parent_idx: u32) -> bool {
-        self.0.as_mut().is_some_and(|set| set.remove(parent_idx))
-    }
-
-    fn len(&self) -> u64 {
-        self.0.as_ref().map_or(0, |set| set.len())
-    }
 }
 
 impl Vertex {
@@ -352,8 +322,7 @@ impl Vertex {
 
     fn reset_parents(&mut self) {
         self.incoming_edges = 0;
-        self.has_incoming_virtual_edges = false;
-        self.virtual_parents.clear();
+        self.incoming_virtual_edges = 0;
         match &mut self.parents {
             Parents::Multiple(ref mut parents_map) => parents_map.clear(),
             _ => self.parents = Parents::Empty,
@@ -361,9 +330,8 @@ impl Vertex {
     }
 
     fn add_parent(&mut self, parent_idx: ObjIdx, is_virtual: bool) {
-        self.has_incoming_virtual_edges |= is_virtual;
         if is_virtual {
-            self.virtual_parents.insert(parent_idx);
+            self.incoming_virtual_edges += 1;
         }
 
         match &mut self.parents {
@@ -394,18 +362,14 @@ impl Vertex {
         }
     }
 
-    fn remove_parent(
-        &mut self,
-        parent_idx: ObjIdx,
-        num_edges_to_remove: usize,
-        remove_all_edges: bool,
-    ) {
+    fn remove_parent(&mut self, parent_idx: ObjIdx, num_edges_to_remove: usize, is_virtual: bool) {
         match &mut self.parents {
             Parents::Empty => (),
             Parents::Single(single_parent) => {
                 if *single_parent == parent_idx && num_edges_to_remove > 0 {
+                    debug_assert_eq!(self.incoming_virtual_edges > 0, is_virtual);
                     self.incoming_edges = 0;
-                    self.virtual_parents.clear();
+                    self.incoming_virtual_edges = 0;
                     self.parents = Parents::Empty;
                 }
             }
@@ -414,17 +378,20 @@ impl Vertex {
                     return;
                 };
 
-                if remove_all_edges || num_edges_to_remove > *num_edges {
-                    self.incoming_edges -= *num_edges as u32;
+                let removed = num_edges_to_remove.min(*num_edges);
+                self.incoming_edges -= removed as u32;
+                if is_virtual {
+                    debug_assert!(removed as u32 <= self.incoming_virtual_edges);
+                    self.incoming_virtual_edges =
+                        self.incoming_virtual_edges.saturating_sub(removed as u32);
                 } else {
-                    self.incoming_edges -= num_edges_to_remove as u32;
+                    debug_assert!(self.incoming_virtual_edges <= self.incoming_edges);
                 }
 
-                if *num_edges > num_edges_to_remove && !remove_all_edges {
-                    *num_edges -= num_edges_to_remove;
+                if *num_edges > removed {
+                    *num_edges -= removed;
                 } else {
                     parents_map.remove(&parent_idx);
-                    self.virtual_parents.remove(parent_idx);
                 }
             }
         }
@@ -533,14 +500,15 @@ impl Vertex {
         self.incoming_edges as usize
     }
 
-    // return if this vertex is shared by real parents
-    fn is_shared(&self) -> bool {
-        match &self.parents {
-            Parents::Multiple(parents_map) => {
-                parents_map.len() as u64 > self.virtual_parents.len() + 1
-            }
-            _ => false,
-        }
+    // Total real incoming edges, including duplicate links from the same parent.
+    fn real_incoming_edges(&self) -> usize {
+        self.incoming_edges
+            .saturating_sub(self.incoming_virtual_edges) as usize
+    }
+
+    // Return whether this vertex has more than one distinct parent (real or virtual).
+    fn has_multiple_parents(&self) -> bool {
+        matches!(&self.parents, Parents::Multiple(parents_map) if parents_map.len() > 1)
     }
 
     fn is_leaf(&self) -> bool {
@@ -676,6 +644,12 @@ impl Graph {
             if !v.link_positions_valid(count) {
                 return Err(RepackError::GraphErrorInvalidLinkPosition);
             }
+            if v.virtual_links
+                .iter()
+                .any(|l| l.obj_idx() as usize >= count)
+            {
+                return Err(RepackError::GraphErrorInvalidObjIndex);
+            }
             this.vertices.push(v);
         }
 
@@ -772,6 +746,10 @@ impl Graph {
             let next_v = &self.vertices[next_id];
             for link in next_v.all_links() {
                 let child_idx = link.obj_idx() as usize;
+                // ref: <https://github.com/harfbuzz/harfbuzz/commit/7eac03d53c432945c28addc2e162e405e2071e6f>
+                if child_idx >= v_count {
+                    return Err(RepackError::GraphErrorInvalidObjIndex);
+                }
                 removed_edges[child_idx] += 1;
 
                 let child_v = &self.vertices[child_idx];
@@ -862,6 +840,10 @@ impl Graph {
 
             for link in next_v.all_links() {
                 let child_idx = link.obj_idx() as usize;
+                // ref: <https://github.com/harfbuzz/harfbuzz/commit/7eac03d53c432945c28addc2e162e405e2071e6f>
+                if child_idx >= count {
+                    return Err(RepackError::GraphErrorInvalidObjIndex);
+                }
                 if visited[child_idx] {
                     continue;
                 }
@@ -1327,9 +1309,7 @@ impl Graph {
                     return Ok(false);
                 }
 
-                if let Some(v) = vertices.get(child as usize) {
-                    size += v.table_size();
-                };
+                size += vertices[child as usize].table_size();
                 Ok(depth < max_depth as usize)
             },
         )?;
@@ -1528,7 +1508,7 @@ impl Graph {
             let Some(old_v) = vertices.get_mut(*old_idx as usize) else {
                 return Err(RepackError::GraphErrorInvalidObjIndex);
             };
-            old_v.remove_parent(*parent_idx, 1, false);
+            old_v.remove_parent(*parent_idx, 1, *is_virtual);
 
             let Some(new_v) = vertices.get_mut(*new_idx as usize) else {
                 return Err(RepackError::GraphErrorInvalidObjIndex);
@@ -1733,18 +1713,24 @@ impl Graph {
         Ok(true)
     }
 
-    fn find_root_and_space(&self, obj_idx: ObjIdx) -> Result<(usize, ObjIdx), RepackError> {
-        let Some(v) = self.vertices.get(obj_idx as usize) else {
-            return Err(RepackError::GraphErrorInvalidObjIndex);
-        };
-        if v.space > 0 {
-            return Ok((v.space as usize, obj_idx));
-        }
+    fn find_root_and_space(&self, mut obj_idx: ObjIdx) -> Result<(usize, ObjIdx), RepackError> {
+        // Bound the walk to vertices.len() + 1 visits so cycles fail instead of looping forever
+        // while an out-of-bounds parent on the last step still reports GraphErrorInvalidObjIndex.
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/91c449a64a6924afd2aee4d3eb0b80c8c7d9ad07>
+        for _ in 0..=self.vertices.len() {
+            let Some(v) = self.vertices.get(obj_idx as usize) else {
+                return Err(RepackError::GraphErrorInvalidObjIndex);
+            };
+            if v.space > 0 {
+                return Ok((v.space as usize, obj_idx));
+            }
 
-        let Some(parent_idx) = v.iter_parents().nth(0) else {
-            return Ok((0, obj_idx));
-        };
-        self.find_root_and_space(*parent_idx)
+            let Some(&parent_idx) = v.iter_parents().next() else {
+                return Ok((0, obj_idx));
+            };
+            obj_idx = parent_idx;
+        }
+        Err(RepackError::GraphErrorCycleDetected)
     }
 
     fn move_to_new_space(
@@ -1800,7 +1786,7 @@ impl Graph {
 
         self.update_parents()?;
         let child_v = &self.vertices[child_idx as usize];
-        if child_v.has_incoming_virtual_edges {
+        if child_v.incoming_virtual_edges > 0 {
             return Ok(None);
         }
 
@@ -1879,7 +1865,7 @@ impl Graph {
         let mut shared_overflows: FastHashMap<ObjIdx, SharedOverflow> = FastHashMap::default();
         for overflow in overflows {
             let child_v = &self.vertices[overflow.child() as usize];
-            if child_v.is_shared() && !child_v.has_incoming_virtual_edges {
+            if child_v.incoming_virtual_edges == 0 && child_v.has_multiple_parents() {
                 *shared_overflows
                     .entry(overflow.child())
                     .or_default()
@@ -1973,15 +1959,14 @@ impl Graph {
         position: u32,
         is_virtual: bool,
     ) -> Result<(), RepackError> {
-        self.vertices
-            .get_mut(parent_idx as usize)
-            .ok_or(RepackError::GraphErrorInvalidObjIndex)?
-            .add_link(width, child_idx, position, is_virtual);
-
-        self.vertices
-            .get_mut(child_idx as usize)
-            .ok_or(RepackError::GraphErrorInvalidObjIndex)?
-            .add_parent(parent_idx, is_virtual);
+        // Check both endpoints up front so an invalid child does not leave a dangling link.
+        // ref: <https://github.com/harfbuzz/harfbuzz/commit/7eac03d53c432945c28addc2e162e405e2071e6f>
+        let count = self.vertices.len();
+        if parent_idx as usize >= count || child_idx as usize >= count {
+            return Err(RepackError::GraphErrorInvalidObjIndex);
+        }
+        self.vertices[parent_idx as usize].add_link(width, child_idx, position, is_virtual);
+        self.vertices[child_idx as usize].add_parent(parent_idx, is_virtual);
         Ok(())
     }
 
@@ -2006,17 +1991,15 @@ impl Graph {
             .real_links
             .take_mapped(target);
 
+        let count = self.vertices.len();
         for ((new_parent_idx, new_pos), link) in moved {
             let child_idx = link.obj_idx();
-            self.vertices
-                .get_mut(new_parent_idx as usize)
-                .ok_or(RepackError::GraphErrorInvalidObjIndex)?
-                .add_link(width, child_idx, new_pos, false);
+            if new_parent_idx as usize >= count || child_idx as usize >= count {
+                return Err(RepackError::GraphErrorInvalidObjIndex);
+            }
+            self.vertices[new_parent_idx as usize].add_link(width, child_idx, new_pos, false);
 
-            let child_v = self
-                .vertices
-                .get_mut(child_idx as usize)
-                .ok_or(RepackError::GraphErrorInvalidObjIndex)?;
+            let child_v = &mut self.vertices[child_idx as usize];
             child_v.remove_parent(old_parent_idx, 1, false);
             child_v.add_parent(new_parent_idx, false);
         }
@@ -2076,13 +2059,14 @@ impl Graph {
 
     /// Ensures the child vertex is unique for the given parent at specified position.
     ///
-    /// If the child is not shared, returns the original child index.
-    /// If the child is shared, creates a newly duplicated vertex, remaps the
-    /// parent's edge to it, and returns the new index.
+    /// If the child has at most one real incoming edge, returns the original child index.
+    /// If the child has more than one real incoming edge (including duplicate links from
+    /// the same parent), creates a newly duplicated vertex, remaps the parent's edge to it,
+    /// and returns the new index.
     ///
     /// Note:
     /// Must be called with a "real" child index, as sharing logic
-    /// is restricted to real parent nodes.
+    /// is restricted to real incoming edges.
     /// User's responsible to make sure child index at specified position is correct
     fn unshared_child(
         &mut self,
@@ -2090,10 +2074,11 @@ impl Graph {
         child: ObjIdx,
         pos: u32,
     ) -> Result<ObjIdx, RepackError> {
-        if !self
+        if self
             .vertex(child)
             .ok_or(RepackError::GraphErrorInvalidVertex)?
-            .is_shared()
+            .real_incoming_edges()
+            <= 1
         {
             return Ok(child);
         }
@@ -2161,6 +2146,9 @@ where
             };
             for l in v.real_links.iter().chain(virtual_links.iter()) {
                 let child_idx = l.obj_idx();
+                if child_idx as usize >= num_v {
+                    return Err(RepackError::GraphErrorInvalidObjIndex);
+                }
                 if !visit_edge(Some(node_idx), Some(l), child_idx, depth + 1)? {
                     continue;
                 }
@@ -3574,5 +3562,292 @@ pub(crate) mod test {
         assert_eq!(make(max_dist).modified_distance(order), i64::MAX);
         assert_eq!(make(max_dist + 1).modified_distance(order), i64::MAX);
         assert_eq!(make(i64::MAX as u64).modified_distance(order), i64::MAX);
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/7eac03d53c432945c28addc2e162e405e2071e6f>
+    #[test]
+    fn test_invalid_virtual_link_rejected_by_from_serializer() {
+        let mut s = Serializer::new(100).unwrap();
+        s.start_serialize().unwrap();
+        start_object(&mut s, b"ab", 2);
+        add_virtual_offset(&mut s, ObjIdx::MAX);
+        s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        assert!(matches!(
+            Graph::from_serializer(s),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/7eac03d53c432945c28addc2e162e405e2071e6f>
+    #[test]
+    fn test_invalid_link_objidx() {
+        let make_graph = || {
+            let mut s = Serializer::new(100).unwrap();
+            populate_serializer_complex_2(&mut s);
+            Graph::from_serializer(s).unwrap()
+        };
+
+        // update_distances rejects an out-of-bounds link and leaves distance_invalid set.
+        let mut graph = make_graph();
+        let root = graph.root_idx();
+        graph.vertices[root as usize]
+            .real_links
+            .iter_mut()
+            .next()
+            .unwrap()
+            .update_obj_idx(ObjIdx::MAX);
+        assert!(matches!(
+            graph.sort_shortest_distance(),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+        assert!(graph.distance_invalid);
+
+        // sort_shortest_distance rejects an out-of-bounds link even when caches are clean.
+        let mut graph = make_graph();
+        graph.sort_shortest_distance().unwrap();
+        let root = graph.root_idx();
+        let orig_ordering = graph.ordering.clone();
+        graph.vertices[root as usize]
+            .real_links
+            .iter_mut()
+            .next()
+            .unwrap()
+            .update_obj_idx(ObjIdx::MAX);
+        assert!(matches!(
+            graph.sort_shortest_distance(),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+        assert_eq!(graph.ordering, orig_ordering);
+
+        // traverse_directed_bfs rejects an out-of-bounds link before calling visit_edge.
+        let mut subgraph = IntSet::empty();
+        let mut queue = Vec::new();
+        assert!(matches!(
+            graph.find_subgraph_nodes(root, &mut subgraph, &mut queue),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+        assert!(!subgraph.contains(ObjIdx::MAX));
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/7eac03d53c432945c28addc2e162e405e2071e6f>
+    #[test]
+    fn test_invalid_link_add_and_distribute() {
+        let mut s = Serializer::new(100).unwrap();
+        populate_serializer_complex_2(&mut s);
+        let mut graph = Graph::from_serializer(s).unwrap();
+
+        let orig_links = graph.vertices[0].real_links.len();
+        assert!(matches!(
+            graph.add_parent_child_link(0, ObjIdx::MAX, LinkWidth::Two, 0, false),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+        assert_eq!(graph.vertices[0].real_links.len(), orig_links);
+        assert!(matches!(
+            graph.add_parent_child_link(ObjIdx::MAX, 0, LinkWidth::Two, 0, false),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+
+        let root = graph.root_idx();
+        let first_pos = graph.vertices[root as usize].real_links()[0].position();
+        assert!(matches!(
+            graph.distribute_children(root, 2, |pos| (pos == first_pos)
+                .then_some((ObjIdx::MAX, 0))),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+
+        // Moving a poisoned link does not leave a dangling link on the new parent.
+        let target = 0;
+        let target_links = graph.vertices[target as usize].real_links.len();
+        let next_link = graph.vertices[root as usize]
+            .real_links
+            .iter_mut()
+            .next()
+            .unwrap();
+        let next_pos = next_link.position();
+        next_link.update_obj_idx(ObjIdx::MAX);
+        assert!(matches!(
+            graph.distribute_children(root, 2, |pos| (pos == next_pos).then_some((target, 0))),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+        assert_eq!(
+            graph.vertices[target as usize].real_links.len(),
+            target_links
+        );
+    }
+
+    // ref: <https://github.com/harfbuzz/harfbuzz/commit/91c449a64a6924afd2aee4d3eb0b80c8c7d9ad07>
+    #[test]
+    fn test_find_root_and_space_iterative() {
+        let empty = Graph::default();
+        assert!(matches!(
+            empty.find_root_and_space(0),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+
+        // 1-node self-loop vs out-of-bounds parent.
+        let mut single = Graph::default();
+        single.vertices.push(Vertex::default());
+        single.vertices[0].add_parent(0, false);
+        assert!(matches!(
+            single.find_root_and_space(0),
+            Err(RepackError::GraphErrorCycleDetected)
+        ));
+        single.vertices[0].reset_parents();
+        single.vertices[0].add_parent(ObjIdx::MAX, false);
+        assert!(matches!(
+            single.find_root_and_space(0),
+            Err(RepackError::GraphErrorInvalidObjIndex)
+        ));
+
+        // 2-node cycle.
+        let mut cycle = Graph::default();
+        cycle.vertices.push(Vertex::default());
+        cycle.vertices.push(Vertex::default());
+        cycle.vertices[0].add_parent(1, false);
+        cycle.vertices[1].add_parent(0, false);
+        assert!(matches!(
+            cycle.find_root_and_space(0),
+            Err(RepackError::GraphErrorCycleDetected)
+        ));
+
+        // Deep chain that would overflow a recursive walk in debug builds.
+        let depth = 100_000_usize;
+        let mut deep = Graph::default();
+        deep.vertices.resize_with(depth, Vertex::default);
+        for i in 1..depth {
+            deep.vertices[i].add_parent((i - 1) as ObjIdx, false);
+        }
+        let leaf = (depth - 1) as ObjIdx;
+        assert_eq!(deep.find_root_and_space(leaf).unwrap(), (0, 0));
+        deep.vertices[50_000].space = 3;
+        assert_eq!(deep.find_root_and_space(leaf).unwrap(), (3, 50_000));
+    }
+
+    #[test]
+    fn test_unshared_child_real_incoming_edges() {
+        // Same-parent duplicate real links (e.g. MarkArray == BaseArray or Coverage == ClassDef1)
+        // must be unshared before mutation.
+        let mut s = Serializer::new(128).unwrap();
+        s.start_serialize().unwrap();
+        let child = add_object(&mut s, b"abcd", 4, false);
+        s.push().unwrap();
+        add_offset(&mut s, child);
+        add_offset(&mut s, child);
+        let parent = s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        graph.update_parents().unwrap();
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 2);
+        assert!(!graph.vertices[child as usize].has_multiple_parents());
+
+        let copy = graph.unshared_child(parent, child, 0).unwrap();
+        assert_ne!(copy, child);
+        assert_eq!(graph.index_for_position(parent, 0), Some(copy));
+        assert_eq!(graph.index_for_position(parent, 2), Some(child));
+        assert_eq!(graph.vertices[copy as usize].real_incoming_edges(), 1);
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 1);
+
+        graph.update_vertex_data(copy, b"wxyz").unwrap();
+        assert_eq!(graph.vertex_data(copy), Some(b"wxyz".as_slice()));
+        assert_eq!(graph.vertex_data(child), Some(b"abcd".as_slice()));
+
+        // Remaining single real link is no longer shared.
+        assert_eq!(graph.unshared_child(parent, child, 2).unwrap(), child);
+
+        // Virtual incoming links (from another parent or the same parent) do not trigger a copy.
+        let mut s = Serializer::new(128).unwrap();
+        s.start_serialize().unwrap();
+        let child = add_object(&mut s, b"abcd", 4, false);
+        s.push().unwrap();
+        s.embed_bytes(b"vv").unwrap();
+        s.add_virtual_link(child).unwrap();
+        let vparent = s.pop_pack(false).unwrap();
+        s.push().unwrap();
+        add_offset(&mut s, child);
+        add_offset(&mut s, vparent);
+        s.add_virtual_link(child).unwrap();
+        let parent = s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        graph.update_parents().unwrap();
+        assert_eq!(graph.vertices[child as usize].incoming_edges(), 3);
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 1);
+        assert!(graph.vertices[child as usize].has_multiple_parents());
+        assert_eq!(graph.unshared_child(parent, child, 0).unwrap(), child);
+
+        // Removing virtual edges preserves real_incoming_edges and clears incoming_virtual_edges.
+        graph.vertices[child as usize].remove_parent(vparent, 1, true);
+        assert_eq!(graph.vertices[child as usize].incoming_edges(), 2);
+        assert_eq!(graph.vertices[child as usize].incoming_virtual_edges, 1);
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 1);
+        assert!(!graph.vertices[child as usize].has_multiple_parents());
+        graph.vertices[child as usize].remove_parent(parent, 1, true);
+        assert_eq!(graph.vertices[child as usize].incoming_edges(), 1);
+        assert_eq!(graph.vertices[child as usize].incoming_virtual_edges, 0);
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 1);
+
+        // One real parent plus another parent with both real and virtual edges still unshares.
+        let mut s = Serializer::new(128).unwrap();
+        s.start_serialize().unwrap();
+        let child = add_object(&mut s, b"abcd", 4, false);
+        s.push().unwrap();
+        add_offset(&mut s, child);
+        s.add_virtual_link(child).unwrap();
+        let mixed = s.pop_pack(false).unwrap();
+        s.push().unwrap();
+        add_offset(&mut s, child);
+        add_offset(&mut s, mixed);
+        let parent = s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        graph.update_parents().unwrap();
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 2);
+        assert!(graph.vertices[child as usize].has_multiple_parents());
+        let copy = graph.unshared_child(parent, child, 0).unwrap();
+        assert_ne!(copy, child);
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 1);
+        assert_eq!(graph.vertices[child as usize].incoming_edges(), 2);
+
+        // Same-parent duplicate real links plus a virtual parent still unshare once.
+        let mut s = Serializer::new(128).unwrap();
+        s.start_serialize().unwrap();
+        let child = add_object(&mut s, b"abcd", 4, false);
+        s.push().unwrap();
+        s.embed_bytes(b"vv").unwrap();
+        s.add_virtual_link(child).unwrap();
+        let vparent = s.pop_pack(false).unwrap();
+        s.push().unwrap();
+        add_offset(&mut s, child);
+        add_offset(&mut s, child);
+        add_offset(&mut s, vparent);
+        let parent = s.pop_pack(false).unwrap();
+        s.end_serialize();
+
+        let mut graph = Graph::from_serializer(s).unwrap();
+        graph.update_parents().unwrap();
+        assert_eq!(graph.vertices[child as usize].incoming_edges(), 3);
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 2);
+        let copy = graph.unshared_child(parent, child, 0).unwrap();
+        assert_ne!(copy, child);
+        assert_eq!(graph.vertices[copy as usize].real_incoming_edges(), 1);
+        assert_eq!(graph.vertices[child as usize].real_incoming_edges(), 1);
+        assert_eq!(graph.vertices[child as usize].incoming_edges(), 2);
+        assert_eq!(graph.unshared_child(parent, child, 2).unwrap(), child);
+
+        // Removing the sole virtual parent (Parents::Single) clears incoming_virtual_edges.
+        let mut v = Vertex::default();
+        v.add_parent(0, true);
+        assert_eq!(v.incoming_edges(), 1);
+        assert_eq!(v.incoming_virtual_edges, 1);
+        assert_eq!(v.real_incoming_edges(), 0);
+        v.remove_parent(0, 1, true);
+        assert_eq!(v.incoming_edges(), 0);
+        assert_eq!(v.incoming_virtual_edges, 0);
+        assert_eq!(v.real_incoming_edges(), 0);
     }
 }

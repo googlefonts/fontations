@@ -31,7 +31,7 @@ fn subset(bytes: &[u8]) -> Result<Vec<u8>, SerializeErrorFlags> {
     let plan = Plan {
         font_num_glyphs: 2,
         glyphset_gsub: [GlyphId::new(1)].into_iter().collect(),
-        glyph_map_gsub: vec![crate::INVALID_GID, GlyphId::new(1)],
+        glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID, GlyphId::new(1)]),
         ..Default::default()
     };
     let mut s = Serializer::new(1024).unwrap();

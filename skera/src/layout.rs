@@ -1,6 +1,7 @@
 //! impl subset() for layout common tables
 
 mod classdef;
+pub(crate) use classdef::{select_class_def_format_and_size, CLASSDEF_EMPTY_SIZE};
 mod condition;
 pub(crate) use condition::collect_feature_variation_condition_indices;
 use condition::condition_ops_budget;
@@ -21,12 +22,14 @@ use std::{
 use foldhash::fast::FixedState;
 
 use crate::FastHashMap;
+#[cfg(test)]
+use crate::INVALID_GID;
 use crate::{
     offset::SerializeSubset,
     offset_array::SubsetOffsetArray,
     serialize::{OffsetWhence, SerializeErrorFlags, SerializeResultEmpty, Serializer},
-    CollectVariationIndices, CollectVariationIndicesContext, NameIdClosure, Plan, Serialize,
-    SubsetState, SubsetTable, INVALID_GID,
+    CollectVariationIndices, CollectVariationIndicesContext, GsubGlyphMap, NameIdClosure, Plan,
+    Serialize, SubsetState, SubsetTable,
 };
 use read_fonts::{
     collections::IntSet,
@@ -506,13 +509,13 @@ impl<'a> SubsetTable<'a> for CoverageFormat1<'a> {
                         glyph_array
                             .binary_search_by(|g| g.get().to_u32().cmp(&old_gid.to_u32()))
                             .ok()
-                            .and_then(|_| map_gsub_glyph(&plan.glyph_map_gsub, old_gid))
+                            .and_then(|_| plan.glyph_map_gsub.get(old_gid))
                     })
                     .collect()
             } else {
                 glyph_array
                     .iter()
-                    .filter_map(|g| map_gsub_glyph(&plan.glyph_map_gsub, GlyphId::from(g.get())))
+                    .filter_map(|g| plan.glyph_map_gsub.get(GlyphId::from(g.get())))
                     .collect()
             };
 
@@ -563,7 +566,7 @@ impl<'a> SubsetTable<'a> for CoverageFormat2<'a> {
                                 }
                             })
                             .ok()
-                            .and_then(|_| map_gsub_glyph(&plan.glyph_map_gsub, g))
+                            .and_then(|_| plan.glyph_map_gsub.get(g))
                     })
                     .collect()
             } else {
@@ -585,7 +588,7 @@ impl<'a> SubsetTable<'a> for CoverageFormat2<'a> {
                     glyphs_left -= count;
                     retained.extend(
                         (start..start + count as u32)
-                            .filter_map(|g| map_gsub_glyph(&plan.glyph_map_gsub, GlyphId::new(g))),
+                            .filter_map(|g| plan.glyph_map_gsub.get(GlyphId::new(g))),
                     );
                 }
                 retained
@@ -730,14 +733,6 @@ fn sort_coverage_ranges(s: &mut Serializer, pos: usize, num_ranges: usize, range
     data.copy_from_slice(&sorted);
 }
 
-#[inline]
-pub(crate) fn map_gsub_glyph(glyph_map: &[GlyphId], gid: GlyphId) -> Option<GlyphId> {
-    glyph_map
-        .get(gid.to_u32() as usize)
-        .copied()
-        .filter(|&g| g != INVALID_GID)
-}
-
 /// Call `f(coverage_index, new_gid)` for each glyph in the input Coverage table
 /// that intersects with the input glyph set, in increasing glyph id order.
 ///
@@ -762,7 +757,7 @@ pub(crate) fn map_gsub_glyph(glyph_map: &[GlyphId], gid: GlyphId) -> Option<Glyp
 pub(crate) fn for_each_intersected_glyph_and_index<E>(
     coverage: &CoverageTable,
     glyph_set: &IntSet<GlyphId>,
-    glyph_map: &[GlyphId],
+    glyph_map: &GsubGlyphMap,
     array_len: impl Into<u32>,
     f: impl FnMut(u32, GlyphId) -> Result<(), E>,
 ) -> Result<(), E> {
@@ -807,7 +802,7 @@ pub(crate) fn for_each_intersected_coverage_index<E>(
 fn for_each_intersection<E>(
     coverage: &CoverageTable,
     glyph_set: &IntSet<GlyphId>,
-    glyph_map: Option<&[GlyphId]>,
+    glyph_map: Option<&GsubGlyphMap>,
     array_len: u32,
     mut f: impl FnMut(u32, GlyphId) -> Result<(), E>,
 ) -> Result<(), E> {
@@ -838,7 +833,7 @@ fn for_each_intersection<E>(
             }
             next_idx = idx + 1;
             let g = match glyph_map {
-                Some(glyph_map) => match map_gsub_glyph(glyph_map, g) {
+                Some(glyph_map) => match glyph_map.get(g) {
                     Some(new_g) => new_g,
                     None => continue,
                 },
@@ -849,7 +844,7 @@ fn for_each_intersection<E>(
     } else {
         for (i, g) in coverage.iter().take(array_len as usize).enumerate() {
             let g = match glyph_map {
-                Some(glyph_map) => match map_gsub_glyph(glyph_map, g) {
+                Some(glyph_map) => match glyph_map.get(g) {
                     Some(new_g) => new_g,
                     None => continue,
                 },
@@ -2198,7 +2193,7 @@ mod test {
             .extend([1u16, 1, 0, 2, 2, 0, 3, 3, 1, 4, 1000, 3]);
         let coverage = CoverageTable::read(data.data().into()).unwrap();
         let glyph_set: IntSet<GlyphId> = (1..4).map(GlyphId::new).collect();
-        let glyph_map: Vec<GlyphId> = (0..4).map(GlyphId::new).collect();
+        let glyph_map = GsubGlyphMap::Flat((0..4).map(GlyphId::new).collect());
         let mut visited = Vec::new();
         for_each_intersected_glyph_and_index::<()>(
             &coverage,
@@ -2369,7 +2364,7 @@ mod test {
         plan.glyphset_gsub.insert(GlyphId::from(34_u32));
         plan.glyphset_gsub.insert(GlyphId::from(35_u32));
 
-        plan.glyph_map_gsub = vec![INVALID_GID; 36];
+        plan.glyph_map_gsub = GsubGlyphMap::Flat(vec![INVALID_GID; 36]);
         plan.glyph_map_gsub[0] = GlyphId::NOTDEF;
         plan.glyph_map_gsub[34] = GlyphId::from(1_u32);
         plan.glyph_map_gsub[35] = GlyphId::from(2_u32);
@@ -2439,7 +2434,7 @@ mod test {
         let mut plan = Plan::default();
         plan.glyphset_gsub.insert(GlyphId::NOTDEF);
         plan.glyphset_gsub.insert(GlyphId::from(1_u32));
-        plan.glyph_map_gsub = vec![INVALID_GID; 2];
+        plan.glyph_map_gsub = GsubGlyphMap::Flat(vec![INVALID_GID; 2]);
         plan.glyph_map_gsub[0] = GlyphId::NOTDEF;
         plan.glyph_map_gsub[1] = GlyphId::from(1_u32);
 
@@ -2504,7 +2499,7 @@ mod test {
         plan.glyphset_gsub.insert(GlyphId::NOTDEF);
         plan.glyphset_gsub.insert(GlyphId::from(68_u32));
 
-        plan.glyph_map_gsub = vec![INVALID_GID; 69];
+        plan.glyph_map_gsub = GsubGlyphMap::Flat(vec![INVALID_GID; 69]);
         plan.glyph_map_gsub[0] = GlyphId::NOTDEF;
         plan.glyph_map_gsub[68] = GlyphId::from(1_u32);
 
@@ -2549,7 +2544,7 @@ mod test {
         plan.glyphset_gsub.insert(GlyphId::NOTDEF);
         plan.glyphset_gsub.insert(GlyphId::from(68_u32));
 
-        plan.glyph_map_gsub = vec![INVALID_GID; 69];
+        plan.glyph_map_gsub = GsubGlyphMap::Flat(vec![INVALID_GID; 69]);
         plan.glyph_map_gsub[0] = GlyphId::NOTDEF;
         plan.glyph_map_gsub[68] = GlyphId::from(3_u32);
 
@@ -2575,7 +2570,7 @@ mod test {
             font_num_glyphs: 32,
             ..Default::default()
         };
-        plan.glyph_map_gsub = (0..32u32).map(GlyphId::new).collect();
+        plan.glyph_map_gsub = GsubGlyphMap::Flat((0..32u32).map(GlyphId::new).collect());
         for g in 0..32u32 {
             plan.glyphset_gsub.insert(GlyphId::new(g));
         }
@@ -2695,7 +2690,7 @@ mod test {
         plan.glyphset_gsub.insert(GlyphId::from(36_u32));
         plan.glyphset_gsub.insert(GlyphId::from(56_u32));
 
-        plan.glyph_map_gsub = vec![INVALID_GID; 57];
+        plan.glyph_map_gsub = GsubGlyphMap::Flat(vec![INVALID_GID; 57]);
         plan.glyph_map_gsub[0] = GlyphId::NOTDEF;
         plan.glyph_map_gsub[34] = GlyphId::from(1_u32);
         plan.glyph_map_gsub[35] = GlyphId::from(2_u32);
@@ -2948,7 +2943,7 @@ mod test {
         let lookup_list = LookupList::<SubstitutionLookup>::read(FontData::new(&data)).unwrap();
 
         let mut plan = Plan {
-            glyph_map_gsub: (0..3_u32).map(GlyphId::new).collect(),
+            glyph_map_gsub: GsubGlyphMap::Flat((0..3_u32).map(GlyphId::new).collect()),
             ..Default::default()
         };
         plan.glyphset_gsub.extend((0..3_u32).map(GlyphId::new));
@@ -3302,7 +3297,7 @@ mod test {
         // record_count + retained glyphs to Serializer::check_ops and fails
         // once the per-table ops budget is spent.
         let mut plan = Plan {
-            glyph_map_gsub: (0..50u32).map(GlyphId::new).collect(),
+            glyph_map_gsub: GsubGlyphMap::Flat((0..50u32).map(GlyphId::new).collect()),
             ..Default::default()
         };
         plan.glyphset_gsub
@@ -3552,7 +3547,7 @@ mod test {
             ..Default::default()
         };
         plan.glyphset_gsub.extend((0..10).map(GlyphId::new));
-        plan.glyph_map_gsub = (0..10).map(GlyphId::new).collect();
+        plan.glyph_map_gsub = GsubGlyphMap::Flat((0..10).map(GlyphId::new).collect());
         for data in &inputs {
             let coverage = CoverageTable::read(FontData::new(data)).unwrap();
             assert!(coverage.population() > plan.font_num_glyphs);

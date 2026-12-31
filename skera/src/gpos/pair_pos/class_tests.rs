@@ -182,7 +182,7 @@ fn extended_class_pairs_keep_16bit_class_counts_and_large_offsets() {
         .to_vec();
     let mut plan = Plan {
         font_num_glyphs: 131073,
-        glyph_map_gsub: vec![crate::INVALID_GID; 131073],
+        glyph_map_gsub: crate::GsubGlyphMap::Sparse(Default::default()),
         ..Default::default()
     };
     for (old, new) in [(70000, 1), (131072, 2)] {

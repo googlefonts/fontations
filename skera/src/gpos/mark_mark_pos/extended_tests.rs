@@ -56,7 +56,7 @@ fn input() -> Vec<u8> {
 
 fn plan(mapped: [u32; 4]) -> Plan {
     let mut plan = Plan {
-        glyph_map_gsub: vec![crate::INVALID_GID; 70002],
+        glyph_map_gsub: crate::GsubGlyphMap::Sparse(Default::default()),
         ..Default::default()
     };
     for (old, new) in [65536, 65537, 70000, 70001].into_iter().zip(mapped) {
@@ -249,7 +249,7 @@ fn extended_mark_mark_keeps_24bit_mark1_and_16bit_mark2_counts() {
     }
     bytes = bytes.push(1u16).push(789i16).push(123i16);
     let mut plan = Plan {
-        glyph_map_gsub: vec![crate::INVALID_GID; 262144 + base_count],
+        glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 262144 + base_count]),
         ..Default::default()
     };
     for (new, old) in (131072..131072 + mark_count as u32)

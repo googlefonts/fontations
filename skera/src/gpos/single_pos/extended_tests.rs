@@ -41,7 +41,7 @@ fn input(array: bool, devices: bool, constant: bool) -> Vec<u8> {
 
 fn plan(mapped: [u32; 2]) -> Plan {
     let mut plan = Plan {
-        glyph_map_gsub: vec![crate::INVALID_GID; 70001],
+        glyph_map_gsub: crate::GsubGlyphMap::Sparse(Default::default()),
         ..Default::default()
     };
     for (old, new) in [65536, 70000].into_iter().zip(mapped) {
@@ -206,7 +206,7 @@ fn extended_single_positioning_keeps_counts_and_offsets_above_64k() {
         .extend([65536, 131072, 0].map(Uint24::new))
         .to_vec();
     let mut plan = Plan {
-        glyph_map_gsub: vec![crate::INVALID_GID; 131073],
+        glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 131073]),
         ..Default::default()
     };
     for i in 0..count {

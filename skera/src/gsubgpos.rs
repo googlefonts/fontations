@@ -4,13 +4,11 @@ mod extended;
 
 use crate::FastHashMap;
 use crate::{
-    layout::{
-        for_each_intersected_glyph_and_index, map_gsub_glyph, ClassDefSubsetStruct, ClassMap,
-    },
+    layout::{for_each_intersected_glyph_and_index, ClassDefSubsetStruct, ClassMap},
     offset::{SerializeSerialize, SerializeSubset},
     offset_array::{IterNullableHelper, SubsetOffsetArray},
     serialize::{SerializeErrorFlags, SerializeResultEmpty, Serializer},
-    Plan, SubsetState, SubsetTable,
+    GsubGlyphMap, Plan, SubsetState, SubsetTable,
 };
 use read_fonts::{
     tables::layout::{
@@ -145,11 +143,12 @@ impl<'a> SubsetTable<'a> for SequenceRuleSet<'_> {
 
 fn serialize_glyph_sequence(
     sequence: &[BigEndian<GlyphId16>],
-    glyph_map: &[GlyphId],
+    glyph_map: &GsubGlyphMap,
     s: &mut Serializer,
 ) -> Result<(), SerializeErrorFlags> {
     for g in sequence {
-        let new_g = map_gsub_glyph(glyph_map, GlyphId::from(g.get()))
+        let new_g = glyph_map
+            .get(GlyphId::from(g.get()))
             .ok_or(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY)?;
         let new_g = u16::try_from(new_g.to_u32())
             .map_err(|_| s.set_err(SerializeErrorFlags::SERIALIZE_ERROR_INT_OVERFLOW))?;
@@ -917,7 +916,7 @@ mod test {
         };
         let contextsubst_table = sub_tables.get(0).unwrap();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 560],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 560]),
             ..Default::default()
         };
 
@@ -968,7 +967,7 @@ mod test {
         };
         let chainedcontextpos_table = sub_tables.get(0).unwrap();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 52],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 52]),
             ..Default::default()
         };
 
@@ -1022,7 +1021,7 @@ mod test {
         let contextpos_table = sub_tables.get(0).unwrap();
         let mut plan = Plan {
             font_num_glyphs: 1398,
-            glyph_map_gsub: vec![crate::INVALID_GID; 973],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 973]),
             ..Default::default()
         };
 
@@ -1083,7 +1082,7 @@ mod test {
         let contextsubst_table = sub_tables.get(0).unwrap();
         let mut plan = Plan {
             font_num_glyphs: 1398,
-            glyph_map_gsub: vec![crate::INVALID_GID; 1120],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 1120]),
             ..Default::default()
         };
 
@@ -1151,7 +1150,7 @@ mod test {
         let contextsubst_table = sub_tables.get(1).unwrap();
         let mut plan = Plan {
             font_num_glyphs: 1398,
-            glyph_map_gsub: vec![crate::INVALID_GID; 1384],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 1384]),
             ..Default::default()
         };
 
@@ -1205,7 +1204,7 @@ mod test {
         let contextsubst_table = sub_tables.get(1).unwrap();
         let mut plan = Plan {
             font_num_glyphs: 1398,
-            glyph_map_gsub: vec![crate::INVALID_GID; 276],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 276]),
             ..Default::default()
         };
 
@@ -1249,7 +1248,7 @@ mod test {
     fn class_past_rule_set_count_plan() -> (Plan, FastHashMap<u16, u16>) {
         let mut plan = Plan {
             font_num_glyphs: 21,
-            glyph_map_gsub: vec![crate::INVALID_GID; 21],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 21]),
             ..Default::default()
         };
         plan.glyph_map_gsub[10] = GlyphId::from(1_u32);

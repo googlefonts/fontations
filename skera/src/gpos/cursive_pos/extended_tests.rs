@@ -32,7 +32,7 @@ fn input() -> Vec<u8> {
 
 fn plan(mapped: [u32; 3]) -> Plan {
     let mut plan = Plan {
-        glyph_map_gsub: vec![crate::INVALID_GID; 0x1000000],
+        glyph_map_gsub: crate::GsubGlyphMap::Sparse(Default::default()),
         ..Default::default()
     };
     for (old, new) in [65536, 70000, 0xffffff].into_iter().zip(mapped) {
@@ -166,7 +166,7 @@ fn extended_cursive_subsetting_keeps_large_counts_and_anchor_offsets() {
         .extend([65536, 131072, 0].map(Uint24::new))
         .to_vec();
     let mut plan = Plan {
-        glyph_map_gsub: vec![crate::INVALID_GID; 131073],
+        glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 131073]),
         ..Default::default()
     };
     for i in 0..count {

@@ -207,7 +207,7 @@ mod test {
 
         let subset_state = SubsetState::default();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 3099],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 3099]),
             ..Default::default()
         };
 
@@ -255,7 +255,7 @@ mod test {
         let font = FontRef::new(font_test_data::NOTOSERIFHEBREW_AUTOHINT_METRICS).unwrap();
         for keep in [vec![10u32, 20, 30], vec![10]] {
             let mut plan = Plan {
-                glyph_map_gsub: vec![crate::INVALID_GID; 31],
+                glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 31]),
                 ..Default::default()
             };
             for &gid in &keep {

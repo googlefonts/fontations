@@ -3,7 +3,7 @@ mod extended;
 
 use crate::FastHashMap;
 use crate::{
-    layout::{for_each_intersected_glyph_and_index, intersect_coverage, map_gsub_glyph},
+    layout::{for_each_intersected_glyph_and_index, intersect_coverage},
     offset::SerializeSerialize,
     serialize::{SerializeErrorFlags, Serializer},
     Plan, Serialize, SubsetState, SubsetTable,
@@ -74,8 +74,8 @@ impl SubsetTable<'_> for SingleSubstFormat1<'_> {
                 )
             })
             .filter_map(|(g, sub_g)| {
-                let new_g = map_gsub_glyph(glyph_map, g)?;
-                let new_sub_g = map_gsub_glyph(glyph_map, sub_g)?;
+                let new_g = glyph_map.get(g)?;
+                let new_sub_g = glyph_map.get(sub_g)?;
                 Some((new_g, new_sub_g))
             })
         {
@@ -125,7 +125,7 @@ impl SubsetTable<'_> for SingleSubstFormat2<'_> {
             |idx, new_g| {
                 let Some(new_sub_g) = sub_glyph_ids
                     .get(idx as usize)
-                    .and_then(|sub_g| map_gsub_glyph(glyph_map, GlyphId::from(sub_g.get())))
+                    .and_then(|sub_g| glyph_map.get(GlyphId::from(sub_g.get())))
                 else {
                     return Ok(());
                 };
@@ -249,7 +249,7 @@ mod test {
         };
         let singlesubst_table = sub_tables.get(0).unwrap();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 780],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 780]),
             ..Default::default()
         };
 
@@ -292,7 +292,7 @@ mod test {
 
         let singlesubst_table = sub_tables.get(0).unwrap();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 1283],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 1283]),
             ..Default::default()
         };
 
@@ -325,7 +325,7 @@ mod test {
         assert_eq!(subsetted_data, expected_data);
 
         // test that output table is format 2
-        plan.glyph_map_gsub.resize(553, crate::INVALID_GID);
+        plan.glyph_map_gsub = crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 553]);
         plan.glyph_map_gsub[73] = GlyphId::from(1_u32);
         plan.glyph_map_gsub[75] = GlyphId::from(2_u32);
         plan.glyph_map_gsub[485] = GlyphId::from(3_u32);
@@ -370,7 +370,7 @@ mod test {
         ];
         let table = SingleSubstFormat1::read(FontData::new(&raw_table)).unwrap();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 58537],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 58537]),
             ..Default::default()
         };
         plan.glyph_map_gsub[504] = GlyphId::from(1_u32);

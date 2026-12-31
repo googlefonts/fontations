@@ -8,7 +8,7 @@ use crate::{
     gpos::value_record::{compute_effective_format, compute_record_len},
     layout::{
         for_each_intersected_coverage_index, for_each_intersected_glyph_and_index,
-        intersect_coverage, map_gsub_glyph,
+        intersect_coverage,
     },
     offset::SerializeSerialize,
     serialize::{SerializeErrorFlags, Serializer},
@@ -71,7 +71,7 @@ macro_rules! single_value_position {
                 let retained_glyphs: Vec<GlyphId> =
                     intersect_coverage(s, &coverage, &plan.glyphset_gsub)?
                         .iter()
-                        .filter_map(|g| map_gsub_glyph(&plan.glyph_map_gsub, g))
+                        .filter_map(|g| plan.glyph_map_gsub.get(g))
                         .collect();
                 if retained_glyphs.is_empty() {
                     return Err(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY);
@@ -420,7 +420,7 @@ mod test {
 
         let subset_state = SubsetState::default();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 5988],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 5988]),
             ..Default::default()
         };
 
@@ -460,7 +460,7 @@ mod test {
 
         let subset_state = SubsetState::default();
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 2350],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 2350]),
             ..Default::default()
         };
 
@@ -488,7 +488,7 @@ mod test {
         assert_eq!(subsetted_data, expected_data);
 
         // test case 2: subsetted output is optimized to format 1
-        plan.glyph_map_gsub = vec![crate::INVALID_GID; 6180];
+        plan.glyph_map_gsub = crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 6180]);
         plan.glyph_map_gsub[2270] = GlyphId::from(3_u32);
         plan.glyph_map_gsub[6179] = GlyphId::from(4_u32);
 
@@ -566,7 +566,7 @@ mod test {
         let subset_state = SubsetState::default();
 
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 35],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 35]),
             ..Default::default()
         };
         plan.glyph_map_gsub[20] = GlyphId::from(1_u32);
@@ -608,7 +608,7 @@ mod test {
 
         // 4. Test Subsetting: retaining only glyph 20 (output optimized to Format 1)
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 35],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 35]),
             ..Default::default()
         };
         plan.glyph_map_gsub[20] = GlyphId::from(1_u32);
@@ -670,7 +670,7 @@ mod test {
     /// Retains `old_gids`, mapping them to new gids 1..n.
     fn plan_retaining(old_gids: &[u16]) -> Plan {
         let mut plan = Plan {
-            glyph_map_gsub: vec![crate::INVALID_GID; 256],
+            glyph_map_gsub: crate::GsubGlyphMap::Flat(vec![crate::INVALID_GID; 256]),
             ..Default::default()
         };
         for (i, old_gid) in old_gids.iter().enumerate() {

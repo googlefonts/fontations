@@ -5,7 +5,7 @@ use read_fonts::{
     collections::IntSet,
     tables::{gpos::Gpos, gsub::Gsub, layout::SelectedLookupList},
     types::{GlyphId, GlyphId24, MajorMinor, Tag, Uint24},
-    FontData, FontRead, FontRef,
+    FontData, FontRead, FontRef, TopLevelTable,
 };
 use write_fonts::FontBuilder;
 
@@ -94,7 +94,7 @@ fn input(gpos: bool, wide: [bool; 3], large_offsets: bool) -> Vec<u8> {
 
 fn plan() -> Plan {
     let mut plan = Plan {
-        glyph_map_gsub: vec![crate::INVALID_GID; 70001],
+        glyph_map_gsub: crate::GsubGlyphMap::Sparse(Default::default()),
         ..Default::default()
     };
     for (old, new) in [(65536, 1), (70000, 2)] {
@@ -244,5 +244,85 @@ fn legacy_headers_still_serialize_version_1_0() {
             assert_eq!(table.version(), MajorMinor::VERSION_1_0);
             assert_eq!(table.lookup_list().unwrap().lookup_count(), 1);
         }
+    }
+}
+
+#[test]
+fn non_v1_headers_are_rejected_with_serializer_error() {
+    let font = FontRef::new(font_test_data::NOTOSERIFHEBREW_AUTOHINT_METRICS).unwrap();
+    let plan = plan();
+    for gpos in [false, true] {
+        let expected_tag = if gpos { Gpos::TAG } else { Gsub::TAG };
+        for version in [
+            MajorMinor::new(0, 0),
+            MajorMinor::new(0, 1),
+            MajorMinor::new(2, 0),
+        ] {
+            let mut bytes = input(gpos, [false; 3], false);
+            bytes[..4].copy_from_slice(&version.to_be_bytes());
+            let mut state = SubsetState::default();
+            let mut s = Serializer::new(1024).unwrap();
+            s.start_serialize().unwrap();
+            let mut builder = FontBuilder::new();
+            let res = if gpos {
+                Gpos::read(FontData::new(&bytes))
+                    .unwrap()
+                    .subset_with_state(&plan, &font, &mut state, &mut s, &mut builder)
+            } else {
+                Gsub::read(FontData::new(&bytes))
+                    .unwrap()
+                    .subset_with_state(&plan, &font, &mut state, &mut s, &mut builder)
+            };
+            assert!(matches!(res, Err(SubsetError::SubsetTableError(t)) if t == expected_tag));
+            assert!(s.in_error() && !s.only_offset_overflow());
+        }
+    }
+}
+
+#[test]
+fn plan_closure_skips_non_v1_gsub_and_gpos() {
+    let mut maxp = vec![0, 0, 0x50, 0];
+    maxp.extend_from_slice(&Uint24::new(70001).to_be_bytes());
+    let pad = vec![0u8; 70001];
+    let mut gids = IntSet::empty();
+    gids.insert(GlyphId::new(65536));
+
+    for (version, expect_closed) in [
+        (MajorMinor::VERSION_1_0, true),
+        (MajorMinor::new(0, 0), false),
+        (MajorMinor::new(2, 0), false),
+    ] {
+        let mut gsub = input(false, [false; 3], false);
+        let mut gpos = input(true, [false; 3], false);
+        gsub[..4].copy_from_slice(&version.to_be_bytes());
+        gpos[..4].copy_from_slice(&version.to_be_bytes());
+
+        let mut builder = FontBuilder::new();
+        builder.add_raw(Tag::new(b"MAXP"), maxp.as_slice());
+        builder.add_raw(Tag::new(b"test"), pad.as_slice());
+        builder.add_raw(Gsub::TAG, gsub);
+        builder.add_raw(Gpos::TAG, gpos);
+        let font_bytes = builder.build();
+        let font = FontRef::new(&font_bytes).unwrap();
+
+        let plan = Plan::new(
+            &gids,
+            &IntSet::empty(),
+            &font,
+            crate::SubsetFlags::default(),
+            &IntSet::empty(),
+            &IntSet::all(),
+            &IntSet::all(),
+            &IntSet::empty(),
+            &IntSet::empty(),
+        );
+        assert_eq!(!plan.gsub_lookups.is_empty(), expect_closed);
+        assert_eq!(!plan.gpos_lookups.is_empty(), expect_closed);
+        assert_eq!(
+            plan.glyphset_gsub.contains(GlyphId::new(70000)),
+            expect_closed
+        );
+        assert_eq!(plan.layout_ops_exceeded.contains(Gsub::TAG), !expect_closed);
+        assert_eq!(plan.layout_ops_exceeded.contains(Gpos::TAG), !expect_closed);
     }
 }

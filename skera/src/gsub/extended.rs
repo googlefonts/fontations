@@ -1,7 +1,7 @@
 //! Subsetting support for the ISO OFF extended GSUB formats.
 
 use crate::{
-    layout::{for_each_intersected_glyph_and_index, map_gsub_glyph},
+    layout::for_each_intersected_glyph_and_index,
     offset::SerializeSerialize,
     offset_array::SubsetOffsetArray,
     serialize::{SerializeErrorFlags, SerializeResultEmpty, Serializer},
@@ -94,7 +94,7 @@ fn subset_glyph_array(
     let count_pos = s.embed(0u16)?;
     let mut count = 0usize;
     for gid in glyphs {
-        let Some(mapped) = map_gsub_glyph(&plan.glyph_map_gsub, GlyphId::from(gid.get())) else {
+        let Some(mapped) = plan.glyph_map_gsub.get(GlyphId::from(gid.get())) else {
             if all_required {
                 return Err(SerializeErrorFlags::SERIALIZE_ERROR_EMPTY);
             }
@@ -168,7 +168,7 @@ mod tests {
 
     fn plan(mapped: [u32; 4]) -> Plan {
         let mut plan = Plan {
-            glyph_map_gsub: vec![INVALID_GID; 70003],
+            glyph_map_gsub: crate::GsubGlyphMap::Sparse(Default::default()),
             ..Default::default()
         };
         for (old, new) in [65536, 70000, 70001, 70002].into_iter().zip(mapped) {
