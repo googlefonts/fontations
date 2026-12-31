@@ -27,6 +27,9 @@ mod name;
 mod offset;
 mod offset_array;
 mod os2;
+// Shared instancing foundation; consumers follow in separate changes.
+#[allow(dead_code)]
+mod packed_variations;
 mod parsing_util;
 mod post;
 mod priority_queue;
