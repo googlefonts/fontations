@@ -289,17 +289,22 @@ fn checksum_and_padding(table: &[u8]) -> (u32, u32) {
 impl TTCHeader {
     #[allow(dead_code)] // compute_version is required by codegen even though sometimes unused
     fn compute_version(&self) -> MajorMinor {
-        panic!("TTCHeader writing not supported (yet)")
+        // the DSIG fields are the only difference between the two versions
+        if self.dsig_tag.is_some() || self.dsig_length.is_some() || self.dsig_offset.is_some() {
+            MajorMinor::VERSION_2_0
+        } else {
+            MajorMinor::VERSION_1_0
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{RECOMMENDED_TABLE_ORDER_CFF, RECOMMENDED_TABLE_ORDER_TTF};
-    use font_types::Tag;
+    use super::{TTCHeader, RECOMMENDED_TABLE_ORDER_CFF, RECOMMENDED_TABLE_ORDER_TTF};
+    use font_types::{MajorMinor, Tag};
     use read_fonts::FontRef;
 
-    use crate::{font_builder::checksum_and_padding, FontBuilder};
+    use crate::{font_builder::checksum_and_padding, validate::Validate, FontBuilder};
     use rand::seq::SliceRandom;
     use rstest::rstest;
 
@@ -433,5 +438,21 @@ mod tests {
         expected.push(dsig);
 
         assert_eq!(builder.ordered_tags(), expected);
+    }
+
+    #[test]
+    fn ttc_header_version() {
+        let mut header = TTCHeader::default();
+        assert_eq!(header.compute_version(), MajorMinor::VERSION_1_0);
+        assert!(header.validate().is_ok());
+
+        // the three DSIG fields go together
+        header.dsig_tag = Some(0x44534947);
+        assert_eq!(header.compute_version(), MajorMinor::VERSION_2_0);
+        assert!(header.validate().is_err());
+
+        header.dsig_length = Some(0);
+        header.dsig_offset = Some(0);
+        assert!(header.validate().is_ok());
     }
 }
