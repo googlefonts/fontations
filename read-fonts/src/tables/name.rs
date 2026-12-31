@@ -30,7 +30,8 @@ impl NameRecord {
             .get(start..end)
             .ok_or(ReadError::OutOfBounds)?;
 
-        let encoding = Encoding::new(self.platform_id(), self.encoding_id());
+        let encoding =
+            Encoding::for_record(self.platform_id(), self.encoding_id(), self.language_id());
         Ok(NameString { data, encoding })
     }
 
@@ -158,6 +159,14 @@ impl Iterator for CharIter<'_> {
                 let c = self.bump_u8()?;
                 MacRomanMapping.decode(c) as u32
             }
+            Encoding::Ascii => {
+                let c = self.bump_u8()?;
+                if c.is_ascii() {
+                    c as u32
+                } else {
+                    rep as u32
+                }
+            }
             _ => return None,
         };
         Some(std::char::from_u32(raw_c).unwrap_or(rep))
@@ -169,6 +178,11 @@ impl Iterator for CharIter<'_> {
 pub enum Encoding {
     Utf16Be,
     MacRoman,
+    /// ASCII only; other bytes decode to U+FFFD.
+    ///
+    /// Used for Mac Roman-script names in languages whose code pages are
+    /// variants of Mac OS Roman, which are not decoded.
+    Ascii,
     Unknown,
 }
 
@@ -184,7 +198,29 @@ impl Encoding {
             _ => Encoding::Unknown,
         }
     }
+
+    /// Determine the coding of a name record from its platform, encoding
+    /// and language id.
+    ///
+    /// This is [`Self::new`], except that Mac Roman-script names in
+    /// Icelandic, Turkish, Croatian, Faroese, Romanian and the Celtic
+    /// languages are [`Self::Ascii`]: those languages use variants of
+    /// Mac OS Roman under the same encoding id.
+    pub fn for_record(platform_id: u16, encoding_id: u16, language_id: u16) -> Encoding {
+        match Self::new(platform_id, encoding_id) {
+            Encoding::MacRoman if MAC_ROMAN_VARIANT_LANGUAGES.contains(&language_id) => {
+                Encoding::Ascii
+            }
+            encoding => encoding,
+        }
+    }
 }
+
+/// Mac language ids whose Roman-script code pages are variants of Mac OS
+/// Roman: Icelandic, Turkish, Croatian, Faroese, Irish Gaelic, Romanian,
+/// Welsh, Scottish Gaelic, Breton, Manx Gaelic and Irish Gaelic with dot
+/// above.
+const MAC_ROMAN_VARIANT_LANGUAGES: [u16; 11] = [15, 17, 18, 30, 35, 37, 128, 140, 142, 145, 146];
 
 /// A helper for encoding and decoding Mac OS Roman encoded strings.
 pub struct MacRomanMapping;
@@ -280,6 +316,22 @@ mod tests {
             let enc = MacRomanMapping.encode(c).unwrap();
             assert_eq!(MacRomanMapping.decode(enc), c);
         }
+    }
+
+    #[test]
+    fn mac_roman_variants_are_ascii() {
+        // English, then Turkish.
+        assert!(Encoding::for_record(1, 0, 0) == Encoding::MacRoman);
+        assert!(Encoding::for_record(1, 0, 17) == Encoding::Ascii);
+        assert!(Encoding::for_record(3, 1, 17) == Encoding::Utf16Be);
+        let rep = std::char::REPLACEMENT_CHARACTER;
+        let chars = CharIter {
+            // "A©" in Mac OS Roman.
+            data: &[0x41, 0xA9],
+            encoding: Encoding::Ascii,
+            pos: 0,
+        };
+        assert!(chars.eq(['A', rep].into_iter()));
     }
 
     #[test]
