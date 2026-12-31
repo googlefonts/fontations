@@ -22,6 +22,11 @@ pub trait MetadataProvider<'a>: Sized {
     /// Returns the collection of variation axes.
     fn axes(&self) -> AxisCollection<'a>;
 
+    /// Returns true if the font has at least one variation axis.
+    fn is_variable(&self) -> bool {
+        !self.axes().is_empty()
+    }
+
     /// Returns the collection of named variation instances.
     fn named_instances(&self) -> NamedInstanceCollection<'a>;
 
@@ -127,5 +132,23 @@ impl<'a> MetadataProvider<'a> for FontRef<'a> {
     /// Returns a collection of bitmap strikes.
     fn bitmap_strikes(&self) -> BitmapStrikes<'a> {
         BitmapStrikes::new(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::prelude::*;
+    use font_test_data::{NOTO_SANS_JP_CFF, VAZIRMATN_VAR};
+
+    #[test]
+    fn detects_variable_font() {
+        let font = FontRef::new(VAZIRMATN_VAR).unwrap();
+        assert!(font.is_variable());
+    }
+
+    #[test]
+    fn detects_static_font() {
+        let font = FontRef::new(NOTO_SANS_JP_CFF).unwrap();
+        assert!(!font.is_variable());
     }
 }
