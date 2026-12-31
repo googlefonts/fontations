@@ -225,10 +225,10 @@ impl<'a> CmapSubtable<'a> {
     /// in the subtable within the given limits.    
     pub fn iter_with_limits(&self, limits: CmapIterLimits) -> CmapSubtableIter<'a> {
         match self {
-            Self::Format0(item) => CmapSubtableIter::Format0(item.iter()),
-            Self::Format4(item) => CmapSubtableIter::Format4(item.iter()),
-            Self::Format6(item) => CmapSubtableIter::Format6(item.iter()),
-            Self::Format10(item) => CmapSubtableIter::Format10(item.iter()),
+            Self::Format0(item) => CmapSubtableIter::Format0(item.iter_with_limits(limits)),
+            Self::Format4(item) => CmapSubtableIter::Format4(item.iter_with_limits(limits)),
+            Self::Format6(item) => CmapSubtableIter::Format6(item.iter_with_limits(limits)),
+            Self::Format10(item) => CmapSubtableIter::Format10(item.iter_with_limits(limits)),
             Self::Format12(item) => CmapSubtableIter::Format12(item.iter_with_limits(limits)),
             Self::Format13(item) => CmapSubtableIter::Format13(item.iter_with_limits(limits)),
             _ => CmapSubtableIter::None,
@@ -279,9 +279,20 @@ impl<'a> Cmap0<'a> {
     /// Returns an iterator over all (codepoint, glyph identifier) pairs
     /// in the subtable, including mappings to glyph zero.
     pub fn iter(&self) -> Cmap0Iter<'a> {
+        self.iter_impl(None)
+    }
+
+    /// Returns an iterator over all (codepoint, glyph identifier) pairs
+    /// in the subtable within the given limits.
+    pub fn iter_with_limits(&self, limits: CmapIterLimits) -> Cmap0Iter<'a> {
+        self.iter_impl(Some(limits))
+    }
+
+    fn iter_impl(&self, limits: Option<CmapIterLimits>) -> Cmap0Iter<'a> {
         Cmap0Iter {
             glyph_ids: self.glyph_id_array(),
             pos: 0,
+            limits,
         }
     }
 }
@@ -292,16 +303,21 @@ impl<'a> Cmap0<'a> {
 pub struct Cmap0Iter<'a> {
     glyph_ids: &'a [u8],
     pos: u32,
+    limits: Option<CmapIterLimits>,
 }
 
 impl Iterator for Cmap0Iter<'_> {
     type Item = (u32, GlyphId);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let glyph_id = GlyphId::new(*self.glyph_ids.get(self.pos as usize)? as u32);
-        let codepoint = self.pos;
-        self.pos += 1;
-        Some((codepoint, glyph_id))
+        loop {
+            let glyph_id = GlyphId::new(*self.glyph_ids.get(self.pos as usize)? as u32);
+            let codepoint = self.pos;
+            self.pos += 1;
+            if CmapIterLimits::allow(&self.limits, codepoint, glyph_id) {
+                return Some((codepoint, glyph_id));
+            }
+        }
     }
 }
 
@@ -378,7 +394,13 @@ impl<'a> Cmap4<'a> {
     /// Returns an iterator over all (codepoint, glyph identifier) pairs
     /// in the subtable.
     pub fn iter(&self) -> Cmap4Iter<'a> {
-        Cmap4Iter::new(self.clone())
+        Cmap4Iter::new(self.clone(), None)
+    }
+
+    /// Returns an iterator over all (codepoint, glyph identifier) pairs
+    /// in the subtable within the given limits.
+    pub fn iter_with_limits(&self, limits: CmapIterLimits) -> Cmap4Iter<'a> {
+        Cmap4Iter::new(self.clone(), Some(limits))
     }
 
     /// Does the final phase of glyph id lookup.
@@ -412,23 +434,40 @@ impl<'a> Cmap4<'a> {
 
 /// Iterator over all (codepoint, glyph identifier) pairs in
 /// the subtable.
+///
+/// A final segment starting at 0xFFFF is the sentinel that ends the
+/// subtable, and is skipped.
 #[derive(Clone)]
 pub struct Cmap4Iter<'a> {
     subtable: Cmap4<'a>,
     cur_range: Range<u32>,
     cur_start_code: u16,
     cur_range_ix: usize,
+    seg_count: usize,
+    limits: Option<CmapIterLimits>,
 }
 
 impl<'a> Cmap4Iter<'a> {
-    fn new(subtable: Cmap4<'a>) -> Self {
-        let cur_range = subtable.code_range(0).unwrap_or_default();
+    fn new(subtable: Cmap4<'a>, limits: Option<CmapIterLimits>) -> Self {
+        let mut seg_count = subtable.start_code().len();
+        if seg_count > 0
+            && subtable.code_range(seg_count - 1).map(|range| range.start) == Some(0xFFFF)
+        {
+            seg_count -= 1;
+        }
+        let cur_range = if seg_count > 0 {
+            subtable.code_range(0).unwrap_or_default()
+        } else {
+            Range::default()
+        };
         let cur_start_code = cur_range.start as u16;
         Self {
             subtable,
             cur_range,
             cur_start_code,
             cur_range_ix: 0,
+            seg_count,
+            limits,
         }
     }
 }
@@ -446,9 +485,15 @@ impl Iterator for Cmap4Iter<'_> {
                 ) else {
                     continue;
                 };
+                if !CmapIterLimits::allow(&self.limits, codepoint, glyph_id) {
+                    continue;
+                }
                 return Some((codepoint, glyph_id));
             } else {
                 self.cur_range_ix += 1;
+                if self.cur_range_ix >= self.seg_count {
+                    return None;
+                }
                 let next_range = self.subtable.code_range(self.cur_range_ix)?;
                 // Groups should be in order and non-overlapping so make sure
                 // that the start code of next group is at least current_end + 1.
@@ -480,12 +525,23 @@ impl<'a> Cmap6<'a> {
     }
 
     /// Returns an iterator over all (codepoint, glyph identifier) pairs
-    /// in the subtable.    
+    /// in the subtable.
     pub fn iter(&self) -> Cmap6Iter<'a> {
+        self.iter_impl(None)
+    }
+
+    /// Returns an iterator over all (codepoint, glyph identifier) pairs
+    /// in the subtable within the given limits.
+    pub fn iter_with_limits(&self, limits: CmapIterLimits) -> Cmap6Iter<'a> {
+        self.iter_impl(Some(limits))
+    }
+
+    fn iter_impl(&self, limits: Option<CmapIterLimits>) -> Cmap6Iter<'a> {
         Cmap6Iter {
             first: self.first_code() as u32,
             glyph_ids: self.glyph_id_array(),
             pos: 0,
+            limits,
         }
     }
 }
@@ -497,16 +553,21 @@ pub struct Cmap6Iter<'a> {
     first: u32,
     glyph_ids: &'a [BigEndian<u16>],
     pos: u32,
+    limits: Option<CmapIterLimits>,
 }
 
 impl Iterator for Cmap6Iter<'_> {
     type Item = (u32, GlyphId);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let gid = self.glyph_ids.get(self.pos as usize)?.get().into();
-        let codepoint = self.first + self.pos;
-        self.pos += 1;
-        Some((codepoint, gid))
+        loop {
+            let gid = self.glyph_ids.get(self.pos as usize)?.get().into();
+            let codepoint = self.first.checked_add(self.pos)?;
+            self.pos += 1;
+            if CmapIterLimits::allow(&self.limits, codepoint, gid) {
+                return Some((codepoint, gid));
+            }
+        }
     }
 }
 
@@ -520,12 +581,23 @@ impl<'a> Cmap10<'a> {
     }
 
     /// Returns an iterator over all (codepoint, glyph identifier) pairs
-    /// in the subtable.    
+    /// in the subtable.
     pub fn iter(&self) -> Cmap10Iter<'a> {
+        self.iter_impl(None)
+    }
+
+    /// Returns an iterator over all (codepoint, glyph identifier) pairs
+    /// in the subtable within the given limits.
+    pub fn iter_with_limits(&self, limits: CmapIterLimits) -> Cmap10Iter<'a> {
+        self.iter_impl(Some(limits))
+    }
+
+    fn iter_impl(&self, limits: Option<CmapIterLimits>) -> Cmap10Iter<'a> {
         Cmap10Iter {
             first: self.start_char_code(),
             glyph_ids: self.glyph_id_array(),
             pos: 0,
+            limits,
         }
     }
 }
@@ -537,16 +609,21 @@ pub struct Cmap10Iter<'a> {
     first: u32,
     glyph_ids: &'a [BigEndian<u16>],
     pos: u32,
+    limits: Option<CmapIterLimits>,
 }
 
 impl Iterator for Cmap10Iter<'_> {
     type Item = (u32, GlyphId);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let gid = self.glyph_ids.get(self.pos as usize)?.get().into();
-        let codepoint = self.first + self.pos;
-        self.pos += 1;
-        Some((codepoint, gid))
+        loop {
+            let gid = self.glyph_ids.get(self.pos as usize)?.get().into();
+            let codepoint = self.first.checked_add(self.pos)?;
+            self.pos += 1;
+            if CmapIterLimits::allow(&self.limits, codepoint, gid) {
+                return Some((codepoint, gid));
+            }
+        }
     }
 }
 
@@ -643,7 +720,7 @@ fn cmap1213_find_group<T: AnyMapGroup>(
     None
 }
 
-/// Character and glyph limits for iterating format 12 and 13 subtables.
+/// Character and glyph limits for iterating subtables.
 #[derive(Copy, Clone, Debug)]
 pub struct CmapIterLimits {
     /// The maximum valid character.
@@ -669,6 +746,15 @@ impl CmapIterLimits {
             max_char: char::MAX as u32,
             glyph_count,
         }
+    }
+}
+
+impl CmapIterLimits {
+    /// Whether a mapping lies within the limits, if any.
+    fn allow(limits: &Option<Self>, codepoint: u32, glyph_id: GlyphId) -> bool {
+        limits.is_none_or(|limits| {
+            codepoint <= limits.max_char && glyph_id.to_u32() < limits.glyph_count
+        })
     }
 }
 
@@ -1593,6 +1679,39 @@ mod tests {
     }
 
     #[test]
+    fn limits_apply_to_every_format() {
+        let cmap0_data = cmap0_data();
+        let cmap0 = Cmap::read(FontData::new(cmap0_data.data())).unwrap();
+        let vazirmatn = FontRef::new(font_test_data::VAZIRMATN_VAR).unwrap();
+        let cmap4 = vazirmatn.cmap().unwrap();
+        for cmap in [cmap0, cmap4] {
+            for subtable in cmap
+                .encoding_records()
+                .iter()
+                .filter_map(|record| record.subtable(cmap.offset_data()).ok())
+            {
+                let all = subtable.iter().collect::<Vec<_>>();
+                let glyph_count = all.iter().map(|(_, glyph)| glyph.to_u32()).max().unwrap();
+                let max_char = all[all.len() / 2].0;
+                let limits = CmapIterLimits {
+                    max_char,
+                    glyph_count,
+                };
+                let limited = subtable.iter_with_limits(limits).collect::<Vec<_>>();
+                let expected = all
+                    .iter()
+                    .copied()
+                    .filter(|(codepoint, glyph)| {
+                        *codepoint <= max_char && glyph.to_u32() < glyph_count
+                    })
+                    .collect::<Vec<_>>();
+                assert!(limited.len() < all.len());
+                assert_eq!(limited, expected);
+            }
+        }
+    }
+
+    #[test]
     fn cmap0_iter() {
         let data = cmap0_data();
         let cmap = Cmap::read(FontData::new(data.data())).unwrap();
@@ -1634,7 +1753,7 @@ mod tests {
             assert_eq!(cmap4.map_codepoint(codepoint), Some(glyph_id));
             count += 1;
         }
-        assert_eq!(count, 4);
+        assert_eq!(count, 3);
         let font = FontRef::new(font_test_data::SIMPLE_GLYF).unwrap();
         let cmap4 = find_cmap4(&font.cmap().unwrap()).unwrap();
         let mut count = 0;
@@ -1642,18 +1761,46 @@ mod tests {
             assert_eq!(cmap4.map_codepoint(codepoint), Some(glyph_id));
             count += 1;
         }
-        assert_eq!(count, 3);
+        assert_eq!(count, 2);
     }
 
     #[test]
-    fn cmap4_iter_explicit_notdef() {
+    fn cmap4_iter_skips_sentinel_mapping_a_glyph() {
+        // 65..=66 to glyphs 1 and 2, and a final 0xFFFF segment whose delta
+        // maps it to glyph 0xFFFE, as AOTS cmap4_font3.otf has.
+        let segments: [(u16, u16, i16); 2] = [(65, 66, -64), (0xFFFF, 0xFFFF, -1)];
+        let seg_count = segments.len() as u16;
+        let mut data = alloc::vec![0, 4];
+        data.extend_from_slice(&(16 + 8 * seg_count).to_be_bytes());
+        data.extend_from_slice(&0u16.to_be_bytes());
+        data.extend_from_slice(&(2 * seg_count).to_be_bytes());
+        data.extend_from_slice(&[0, 2, 0, 0, 0, 2]);
+        for (_, end, _) in segments {
+            data.extend_from_slice(&end.to_be_bytes());
+        }
+        data.extend_from_slice(&0u16.to_be_bytes());
+        for (start, _, _) in segments {
+            data.extend_from_slice(&start.to_be_bytes());
+        }
+        for (_, _, delta) in segments {
+            data.extend_from_slice(&delta.to_be_bytes());
+        }
+        for _ in segments {
+            data.extend_from_slice(&0u16.to_be_bytes());
+        }
+        let cmap4 = Cmap4::read(FontData::new(&data)).unwrap();
+        assert_eq!(
+            cmap4.iter().collect::<Vec<_>>(),
+            [(65, GlyphId::new(1)), (66, GlyphId::new(2))]
+        );
+        assert_eq!(cmap4.map_codepoint(0xFFFF_u32), Some(GlyphId::new(0xFFFE)));
+    }
+
+    #[test]
+    fn cmap4_iter_skips_sentinel() {
         let font = FontRef::new(font_test_data::VAZIRMATN_VAR).unwrap();
         let cmap4 = find_cmap4(&font.cmap().unwrap()).unwrap();
-        let mut notdef_count = 0;
-        for (_, glyph_id) in cmap4.iter() {
-            notdef_count += (glyph_id == GlyphId::NOTDEF) as i32;
-        }
-        assert!(notdef_count > 0);
+        assert!(cmap4.iter().all(|(codepoint, _)| codepoint != 0xFFFF));
         assert_eq!(cmap4.map_codepoint(0xFFFF_u32), Some(GlyphId::NOTDEF));
     }
 
@@ -1692,7 +1839,7 @@ mod tests {
             .iter()
             .map(|(ch, gid)| (ch, gid.to_u32()))
             .collect::<Vec<_>>();
-        assert_eq!(mappings, &[(259, 236), (262, 326), (65535, 0)]);
+        assert_eq!(mappings, &[(259, 236), (262, 326)]);
     }
 
     // When two segments overlap, the iterator clamps the *iteration* range of
@@ -1757,7 +1904,6 @@ mod tests {
                 (23, 110),
                 (24, 111),
                 (25, 112),
-                (65535, 0),
             ]
         );
     }
